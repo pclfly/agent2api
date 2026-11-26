@@ -1340,7 +1340,7 @@
   "请先填写 {provider} 应用凭据": "Enter {provider} app credentials first",
   "请填一个分组名": "Please enter a group name",
   "请填写管理员账号（64 字符以内）": "Enter an admin account (up to 64 characters)",
-  "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，联系人 qa-ui@mail-fixture.internal / 16000000041，订单 order_id=16000000041": "Please check sk-proj-UNIT-UI-FIXTURE-00000000, contact qa-ui@mail-fixture.internal / 16000000041, order_id=16000000041",
+  "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，联系人 a@example.com / 16000000041，订单 order_id=16000000041": "Please check sk-proj-UNIT-UI-FIXTURE-00000000, contact a@example.com / 16000000041, order_id=16000000041",
   "请求发出后等待上游响应头的最大时间（秒），默认 300 秒，范围 1~3600。": "Maximum time to wait for the upstream's response headers after the request is sent (seconds). Default 300 seconds, range 1–3600.",
   "请求已断开，但恢复仍在后台进行 —— 请等待进度弹窗给出结果": "Request disconnected while restore continues in background — wait for the progress dialog to report the outcome",
   "请求带有不同软件的标识，未自动归类；可用自定义规则明确归属。": "The request contains identifiers for different applications and was not classified automatically. Use a custom rule to assign it.",

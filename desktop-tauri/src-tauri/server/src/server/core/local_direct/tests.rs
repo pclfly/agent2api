@@ -414,7 +414,7 @@ fn resolves_recent_account_with_alias_and_falls_back_for_old_steps() {
         "pluginPublic": {
             "email": "cli.alias@example.com"
         },
-        "refreshToken": "1//dummy-refresh"
+        "refreshToken": "1//UNITc30908d34"
     })
     .to_string();
     db.with_mut(|conn| {

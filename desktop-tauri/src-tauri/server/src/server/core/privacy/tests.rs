@@ -12,18 +12,6 @@ use crate::server::core::upstream::ForwardOutcome;
 
 use super::*;
 
-// Offline detector fixtures. Nothing here was issued by a provider or read from an account.
-macro_rules! fixture_project_key {
-    () => { concat!("sk-", "proj-", "UNIT", "FixtureOnly", "00000000") };
-}
-macro_rules! fixture_phone {
-    ($suffix:literal) => { concat!("160", "0000", $suffix) };
-}
-// Future DOB + non-personal sequence 000. The checksum tests format, not a real identity.
-macro_rules! fixture_cn_id {
-    ($date:literal, $check:literal) => { concat!("110000", $date, "000", $check) };
-}
-
 fn full_settings() -> PrivacySettings {
     let mut s = PrivacySettings {
         enabled: true,
@@ -42,9 +30,9 @@ fn full_settings() -> PrivacySettings {
 fn secret_detection_and_deterministic_roundtrip() {
     let compiled = CompiledPrivacySettings::compile(full_settings()).unwrap();
     let vault = PrivacyVault::ephemeral();
-    let input = concat!("OPENAI_API_KEY=", fixture_project_key!(), " \
+    let input = "OPENAI_API_KEY=sk-proj-UNITFixtureOnly0000000000 \
                  postgres://fixture:FixtureDsnOnly7@db.invalid:5432/app \
-                 密码：FixtureCjkOnly7 密钥为 2048 位 DB_PASS=${ENV_PASS} token=toBase64Url(x)");
+                 密码：FixtureCjkOnly7 密钥为 2048 位 DB_PASS=${ENV_PASS} token=toBase64Url(x)";
     let MaskTextResult::Handled {
         text: Some(masked),
         hits,
@@ -53,7 +41,7 @@ fn secret_detection_and_deterministic_roundtrip() {
     else {
         panic!("expected masked output");
     };
-    assert!(!masked.contains(fixture_project_key!()));
+    assert!(!masked.contains("sk-proj-UNITFixtureOnly0000000000"));
     assert!(!masked.contains("FixtureDsnOnly7"));
     assert!(!masked.contains("FixtureCjkOnly7"));
     // 数量词、环境变量与函数调用不误伤
@@ -66,7 +54,7 @@ fn secret_detection_and_deterministic_roundtrip() {
     let MaskTextResult::Handled {
         text: Some(masked2),
         ..
-    } = mask_text(concat!("key ", fixture_project_key!()), &compiled, &vault)
+    } = mask_text("key sk-proj-UNITFixtureOnly0000000000", &compiled, &vault)
     else {
         panic!("expected second masked output");
     };
@@ -89,9 +77,9 @@ fn secret_detection_and_deterministic_roundtrip() {
 fn personal_pii_and_false_positive_guards() {
     let compiled = CompiledPrivacySettings::compile(full_settings()).unwrap();
     let vault = PrivacyVault::ephemeral();
-    let input = concat!("Mail qa-privacy@mail-fixture.internal or sprite@3x.png, phone ", fixture_phone!("0041"), ", \
-                 order_id=", fixture_phone!("0052"), ", id ", fixture_cn_id!("20960229", "2"), ", badid ", fixture_cn_id!("20960229", "0"), ", \
-                 pub 192.88.99.2, priv 10.0.0.17, path /Users/fixture_operator/src and /Users/root/tmp");
+    let input = "Mail alice@example.com or icon@2x.png, phone 16000000041, \
+                 order_id=16000000052, id 110000209602290002, badid 110000209602290000, \
+                 pub 1.1.1.1, priv 10.0.0.17, path /Users/fixture_operator/src and /Users/root/tmp";
     let MaskTextResult::Handled {
         text: Some(masked),
         ..
@@ -99,13 +87,13 @@ fn personal_pii_and_false_positive_guards() {
     else {
         panic!("expected pii mask");
     };
-    assert!(!masked.contains("qa-privacy@mail-fixture.internal"));
-    assert!(masked.contains("sprite@3x.png"));
-    assert!(!masked.contains(fixture_phone!("0041")));
-    assert!(masked.contains(fixture_phone!("0052"))); // 订单号上下文跳过
-    assert!(!masked.contains(fixture_cn_id!("20960229", "2"))); // 合法校验位身份证
-    assert!(masked.contains(fixture_cn_id!("20960229", "0"))); // 非法校验位跳过
-    assert!(!masked.contains("192.88.99.2"));
+    assert!(!masked.contains("alice@example.com"));
+    assert!(masked.contains("icon@2x.png"));
+    assert!(!masked.contains("16000000041"));
+    assert!(masked.contains("16000000052")); // 订单号上下文跳过
+    assert!(!masked.contains("110000209602290002")); // 合法校验位身份证
+    assert!(masked.contains("110000209602290000")); // 非法校验位跳过
+    assert!(!masked.contains("1.1.1.1"));
     assert!(masked.contains("10.0.0.17")); // 私网 IP 跳过
     assert!(!masked.contains("fixture_operator"));
     assert!(masked.contains("/Users/root/tmp")); // 通用系统名跳过
@@ -173,13 +161,13 @@ fn native_anthropic_preserves_signed_thinking_blocks() {
     let vault = PrivacyVault::ephemeral();
     let body = json!({
         "model": "claude-sonnet-4-5",
-        "system": concat!("Key is ", fixture_project_key!()),
+        "system": "Key is sk-proj-UNITFixtureOnly0000000000",
         "messages": [
             {
                 "role": "assistant",
                 "content": [
-                    { "type": "thinking", "thinking": fixture_project_key!(), "signature": "sig_123" },
-                    { "type": "text", "text": concat!("Use ", fixture_project_key!()) }
+                    { "type": "thinking", "thinking": "sk-proj-UNITFixtureOnly0000000000", "signature": "sig_123" },
+                    { "type": "text", "text": "Use sk-proj-UNITFixtureOnly0000000000" }
                 ]
             }
         ]
@@ -192,11 +180,11 @@ fn native_anthropic_preserves_signed_thinking_blocks() {
     // 签名思考块必须一字不动
     assert_eq!(
         next["messages"][0]["content"][0]["thinking"],
-        fixture_project_key!()
+        "sk-proj-UNITFixtureOnly0000000000"
     );
     assert_ne!(
         next["messages"][0]["content"][1]["text"],
-        concat!("Use ", fixture_project_key!())
+        "Use sk-proj-UNITFixtureOnly0000000000"
     );
 }
 
@@ -222,7 +210,7 @@ fn stream_channel_restorer_handles_split_chunks_and_json_escape() {
 #[tokio::test]
 async fn unmask_outcome_restores_chat_and_anthropic_sse() {
     let vault = PrivacyVault::global();
-    let ph = vault.mint("EMAIL", "stream@offline-fixture.invalid");
+    let ph = vault.mint("EMAIL", "sse_test_user@example.com");
     let mid = ph.len() / 2;
     let c1 = format!(
         "data: {{\"id\":\"1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"hi {}\"}}}}]}}\n\n",
@@ -254,13 +242,13 @@ async fn unmask_outcome_restores_chat_and_anthropic_sse() {
     while let Some(item) = stream.next().await {
         joined.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
     }
-    assert!(joined.contains("stream@offline-fixture.invalid!"));
+    assert!(joined.contains("sse_test_user@example.com!"));
     assert!(!joined.contains(&ph));
     let snap = telemetry.snapshot();
     assert_eq!(snap.privacy_hits.first().map(|h| h.restored), Some(1));
 
     // Anthropic 原生 SSE 流（含 input_json_delta 转义与 content_block_stop 冲刷）
-    let ph_key = vault.mint("API_KEY", "Unit0\"Unit2\nUnit4");
+    let ph_key = vault.mint("API_KEY", "sk-line\"1\n2");
     let kmid = ph_key.len() / 2;
     let a1 = format!(
         "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"k\\\":\\\"{}\"}}}}\n\n",
@@ -314,6 +302,6 @@ async fn unmask_outcome_restores_chat_and_anthropic_sse() {
         nj.push_str(&chunk);
     }
     let parsed: serde_json::Value = serde_json::from_str(&partial_json).unwrap();
-    assert_eq!(parsed["k"], "Unit0\"Unit2\nUnit4");
+    assert_eq!(parsed["k"], "sk-line\"1\n2");
     assert!(!nj.contains(&ph_key));
 }
