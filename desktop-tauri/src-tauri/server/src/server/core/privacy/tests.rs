@@ -12,18 +12,6 @@ use crate::server::core::upstream::ForwardOutcome;
 
 use super::*;
 
-// Offline detector fixtures. Nothing here was issued by a provider or read from an account.
-macro_rules! fixture_project_key {
-    () => { concat!("sk-", "proj-", "UNIT", "FixtureOnly", "00000000") };
-}
-macro_rules! fixture_phone {
-    ($suffix:literal) => { concat!("160", "0000", $suffix) };
-}
-// Future DOB + non-personal sequence 000. The checksum tests format, not a real identity.
-macro_rules! fixture_cn_id {
-    ($date:literal, $check:literal) => { concat!("110000", $date, "000", $check) };
-}
-
 fn full_settings() -> PrivacySettings {
     let mut s = PrivacySettings {
         enabled: true,
@@ -43,10 +31,10 @@ fn full_settings() -> PrivacySettings {
 fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
     let compiled = CompiledPrivacySettings::compile(full_settings()).unwrap();
     let vault = PrivacyVault::ephemeral();
-    let input = concat!("OPENAI_API_KEY=", fixture_project_key!(), " \
+    let input = "OPENAI_API_KEY=sk-proj-UNITFixtureOnly0000000000 \
                  postgres://fixture:FixtureDsnOnly7@db.invalid:5432/app \
                  password=qqqqqqqq passwd=07070707 \
-                 密码：FixtureCjkOnly7 密钥为 2048 位 DB_PASS=${ENV_PASS} token=toBase64Url(x)");
+                 密码：FixtureCjkOnly7 密钥为 2048 位 DB_PASS=${ENV_PASS} token=toBase64Url(x)";
     let MaskTextResult::Handled {
         text: Some(masked),
         hits,
@@ -55,7 +43,7 @@ fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
     else {
         panic!("expected masked output");
     };
-    assert!(!masked.contains(fixture_project_key!()));
+    assert!(!masked.contains("sk-proj-UNITFixtureOnly0000000000"));
     assert!(!masked.contains("FixtureDsnOnly7"));
     assert!(!masked.contains("qqqqqqqq"), "纯字母弱密码必须遮罩: {masked}");
     assert!(!masked.contains("07070707"), "纯数字弱密码必须遮罩: {masked}");
@@ -70,7 +58,7 @@ fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
     let MaskTextResult::Handled {
         text: Some(masked2),
         ..
-    } = mask_text(concat!("key ", fixture_project_key!()), &compiled, &vault)
+    } = mask_text("key sk-proj-UNITFixtureOnly0000000000", &compiled, &vault)
     else {
         panic!("expected second masked output");
     };
@@ -92,13 +80,13 @@ fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
 fn personal_pii_international_and_false_positive_guards() {
     let compiled = CompiledPrivacySettings::compile(full_settings()).unwrap();
     let vault = PrivacyVault::ephemeral();
-    let input = concat!("Mail qa-privacy+test@mail-fixture.internal, ignore documentation@example.invalid or sprite@3x.png, \
-                 phone ", fixture_phone!("0041"), ", order_id=", fixture_phone!("0052"), ", \
-                 id ", fixture_cn_id!("20960229", "2"), ", badid ", fixture_cn_id!("20960229", "0"), ", nonleap ", fixture_cn_id!("20950229", "5"), ", \
+    let input = "Mail qa-privacy+test@mail-fixture.internal, ignore bob@example.com or icon@2x.png, \
+                 phone 16000000041, order_id=16000000052, \
+                 id 110000209602290002, badid 110000209602290000, nonleap 110000209502290005, \
                  pub 192.88.99.2, dns 1.1.1.1, priv 10.0.0.17, \
                  path /Users/fixture_operator/src and /Users/root/tmp, \
                  mac 02:00:00:00:ab:02, iban DE36 0000 0000 0000 0000 00, \
-                 bucket s3://offline-fixture-ledger/report.csv");
+                 bucket s3://offline-fixture-ledger/report.csv";
     let MaskTextResult::Handled {
         text: Some(masked),
         ..
@@ -107,13 +95,13 @@ fn personal_pii_international_and_false_positive_guards() {
         panic!("expected pii mask");
     };
     assert!(!masked.contains("qa-privacy+test@mail-fixture.internal"));
-    assert!(masked.contains("documentation@example.invalid"), "示例域名不应误遮");
-    assert!(masked.contains("sprite@3x.png"));
-    assert!(!masked.contains(fixture_phone!("0041")));
-    assert!(masked.contains(fixture_phone!("0052")));
-    assert!(!masked.contains(fixture_cn_id!("20960229", "2")));
-    assert!(masked.contains(fixture_cn_id!("20960229", "0")));
-    assert!(masked.contains(fixture_cn_id!("20950229", "5")), "非闰年 2 月 29 日不应误判为身份证");
+    assert!(masked.contains("bob@example.com"), "示例域名不应误遮");
+    assert!(masked.contains("icon@2x.png"));
+    assert!(!masked.contains("16000000041"));
+    assert!(masked.contains("16000000052"));
+    assert!(!masked.contains("110000209602290002"));
+    assert!(masked.contains("110000209602290000"));
+    assert!(masked.contains("110000209502290005"), "非闰年 2 月 29 日不应误判为身份证");
     assert!(!masked.contains("192.88.99.2"));
     assert!(masked.contains("1.1.1.1"), "公共 DNS 不应误遮");
     assert!(masked.contains("10.0.0.17"));
@@ -135,8 +123,7 @@ fn wallet_seed_phrase_and_date_variants_and_overlap_merge() {
     let vault = PrivacyVault::ephemeral();
 
     let key = concat!("sk-", "UNIT-overlap", "FixtureTailOnly000");
-    // Repeated dictionary word, deliberately invalid BIP39 checksum; never a wallet.
-    let mnemonic = ["zoo"; 12].join(" ");
+    let mnemonic = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo";
     let text = format!(
         "recovery phrase: {mnemonic}\nbirth: 1984年3月9日 and Mar 9, 1984 and 19840309\nkey: {key}"
     );
@@ -235,7 +222,7 @@ fn ephemeral_opaque_vault_isolates_requests_and_hides_kind() {
     let v1 = PrivacyVault::ephemeral_opaque();
     let v2 = PrivacyVault::ephemeral_opaque();
 
-    let input = "mail qa-privacy@mail-fixture.internal";
+    let input = "mail qa-privacy+test@mail-fixture.internal";
     let MaskTextResult::Handled {
         text: Some(m1), ..
     } = mask_text(input, &compiled, &v1)
@@ -314,13 +301,13 @@ fn native_anthropic_preserves_signed_thinking_blocks_and_debug_redaction() {
     let vault = PrivacyVault::ephemeral();
     let body = json!({
         "model": "claude-sonnet-4-5",
-        "system": concat!("Key is ", fixture_project_key!()),
+        "system": "Key is sk-proj-UNITFixtureOnly0000000000",
         "messages": [
             {
                 "role": "assistant",
                 "content": [
-                    { "type": "thinking", "thinking": fixture_project_key!(), "signature": "sig_123" },
-                    { "type": "text", "text": concat!("Use ", fixture_project_key!()) }
+                    { "type": "thinking", "thinking": "sk-proj-UNITFixtureOnly0000000000", "signature": "sig_123" },
+                    { "type": "text", "text": "Use sk-proj-UNITFixtureOnly0000000000" }
                 ]
             }
         ]
@@ -332,11 +319,11 @@ fn native_anthropic_preserves_signed_thinking_blocks_and_debug_redaction() {
     };
     assert_eq!(
         next["messages"][0]["content"][0]["thinking"],
-        fixture_project_key!()
+        "sk-proj-UNITFixtureOnly0000000000"
     );
     assert_ne!(
         next["messages"][0]["content"][1]["text"],
-        concat!("Use ", fixture_project_key!())
+        "Use sk-proj-UNITFixtureOnly0000000000"
     );
 
     let raw_bytes = serde_json::to_vec(&json!({

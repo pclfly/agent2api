@@ -293,7 +293,7 @@ async fn query_new_api_strips_v1_and_reads_subscription_over_http() {
 
     let query = CustomBalanceQuery {
         user_id: "1001".to_string(),
-        access_token: "test-token".to_string(),
+        access_token: "unit-token-".to_string(),
         username: String::new(),
         password: String::new(),
         token: String::new(),
