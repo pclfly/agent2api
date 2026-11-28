@@ -52,7 +52,15 @@ fn phase() -> Phase {
 }
 
 pub fn is_ready() -> bool {
-    phase() == Phase::Ready
+    if phase() == Phase::Ready {
+        return true;
+    }
+    // 刷新或手动启动后可以恢复；轮询备用不属于此处的固定监听就绪条件。
+    if probe().1 == 0 {
+        set(Phase::Ready);
+        return true;
+    }
+    false
 }
 
 /// 给 `/v1` 的错误文案：把「为什么被拦」和「怎么办」都说清。
@@ -83,17 +91,14 @@ fn probe() -> (usize, usize) {
         return (0, 0);
     }
     let silent = crate::server::core::proxy_pool::silent_listeners(&pool_ids);
-    // 引用了订阅节点、但条目上连端口都没有的那些：它们也会解析失败 → 直连风险
+    let referenced: std::collections::HashSet<&str> =
+        pool_ids.iter().map(String::as_str).collect();
+    let wanted = crate::server::core::proxy_pool::listener_node_keys(&referenced);
+    // 只检查固定引用。轮询的冷节点与备用在发送边界按需准备，不挡全站。
     let missing_ports = crate::server::core::proxy_pool::subscription_entries_with_ports()
         .into_iter()
         .filter(|(_, _, port)| port.is_none())
-        .filter(|(provider_id, node, _)| {
-            // 与 `silent_listeners` 同一口径：只看「被账号引用且启用」的条目
-            let referenced: std::collections::HashSet<&str> =
-                pool_ids.iter().map(String::as_str).collect();
-            crate::server::core::proxy_pool::listener_node_keys(&referenced)
-                .contains(&format!("{provider_id}::{node}"))
-        })
+        .filter(|(provider_id, node, _)| wanted.contains(&format!("{provider_id}::{node}")))
         .count();
     let total = silent.len() + missing_ports;
     if total == 0 {
@@ -134,12 +139,13 @@ pub async fn ensure_ready() {
     // 需要内核才能补端口：没装内核时拉不起来，直接进 Degraded 让用户看到原因
     let status = crate::server::core::sub_kernel::status_json();
     let installed = status.get("installed").and_then(serde_json::Value::as_bool).unwrap_or(false);
-    if !installed {
+    if !installed || crate::server::core::sub_kernel::is_manually_halted() {
         set(Phase::Degraded);
+        let reason = if installed { "已被手动关闭" } else { "未安装" };
         logging::console_line(
             "[Egress]",
-            "⚠️ 有账号绑定了订阅节点，但代理内核未安装：这些账号的转发会被拒绝（不回退直连）。\
-             请到「网络代理 → 订阅」下载内核",
+            &format!("⚠️ 有固定账号引用订阅节点，但代理内核{reason}：请求将被拒绝（不回退直连）。\
+                请到「网络代理 → 订阅」下载或启动内核"),
         );
         return;
     }

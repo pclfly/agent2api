@@ -27,7 +27,9 @@
 //! 中转本身无状态、不落盘、不记录凭据明文（只把 base64 认证串发给 vault）。
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,13 +47,36 @@ pub struct ChainEndpoint {
 
 /// 缓存：`前置代理 | 第二跳代理` → 中转入口。
 ///
-/// 键里**不含密码**（与 egress 的 ClientCache 同一纪律：密码不该在内存里
-/// 多留几份）；同一 host:port 不同密码会共用同一个中转，而每跳的认证串
-/// 在建立隧道时才从传入的 `ResolvedProxy` 取，因此不影响正确性 —— 代价只是
-/// 同 host 不同密码时后到的请求会复用先建好的监听器。
-static CHAINS: OnceLock<Mutex<HashMap<String, ChainEndpoint>>> = OnceLock::new();
+/// 缓存键是完整两跳身份的哈希（含认证及临时节点代次），不保留凭据明文。
+/// 同地址换密码或复用临时端口后不得继续使用旧中转。
+const MAX_CHAIN_ENDPOINTS: usize = 128;
+const CHAIN_IDLE: Duration = Duration::from_secs(300);
 
-fn chains() -> &'static Mutex<HashMap<String, ChainEndpoint>> {
+struct ChainActivity {
+    active: AtomicUsize,
+    last_used: Mutex<Instant>,
+    closed: AtomicBool,
+}
+impl ChainActivity {
+    fn idle(&self) -> bool {
+        self.active.load(Ordering::Acquire) == 0
+            && self.last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= CHAIN_IDLE
+    }
+}
+struct ChainEntry {
+    endpoint: ChainEndpoint,
+    activity: Arc<ChainActivity>,
+}
+struct ActiveConnection(Arc<ChainActivity>);
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        *self.0.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+static CHAINS: OnceLock<Mutex<HashMap<String, ChainEntry>>> = OnceLock::new();
+
+fn chains() -> &'static Mutex<HashMap<String, ChainEntry>> {
     CHAINS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -71,12 +96,19 @@ fn chain_key(first: &ResolvedProxy, second: &ResolvedProxy) -> String {
 /// 直接走 `egress::client_for` 即可。
 pub fn chain_endpoint(front: &ResolvedProxy, back: &ResolvedProxy) -> Option<ChainEndpoint> {
     let key = chain_key(front, back);
-    {
-        let guard = chains().lock().ok()?;
-        if let Some(found) = guard.get(&key) {
-            return Some(found.clone());
-        }
+    let mut guard = chains().lock().ok()?;
+    guard.retain(|_, entry| !entry.activity.closed.load(Ordering::Acquire));
+    if let Some(found) = guard.get(&key) {
+        *found.activity.last_used.lock().ok()? = Instant::now();
+        return Some(found.endpoint.clone());
     }
+    // 不因临时节点换代无限增加中转线程。容量满时拒绝，不回退其他出口。
+    if guard.len() >= MAX_CHAIN_ENDPOINTS { return None; }
+    let activity = Arc::new(ChainActivity {
+        active: AtomicUsize::new(0), last_used: Mutex::new(Instant::now()),
+        closed: AtomicBool::new(false),
+    });
+    let worker_activity = activity.clone();
 
     // 同步阻塞地起监听器：调用点都在 tokio runtime 内，这里用 std 监听器
     // 拿端口后立刻转成 tokio 监听器（避免 0.0.0.0 抢端口时序问题）
@@ -113,17 +145,23 @@ pub fn chain_endpoint(front: &ResolvedProxy, back: &ResolvedProxy) -> Option<Cha
                     Err(_) => return,
                 };
                 loop {
-                    let (client, _) = match listener.accept().await {
-                        Ok(pair) => pair,
-                        Err(_) => break,
+                    let accepted = tokio::time::timeout(Duration::from_secs(30), listener.accept()).await;
+                    let (client, _) = match accepted {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(_)) => break,
+                        Err(_) if worker_activity.idle() => break,
+                        Err(_) => continue,
                     };
+                    worker_activity.active.fetch_add(1, Ordering::AcqRel);
+                    let connection = ActiveConnection(worker_activity.clone());
                     let f = front_owned.clone();
                     let b = back_owned.clone();
                     tokio::spawn(async move {
-                        // 单条连接失败不影响监听器：错误只写日志由调用方看
+                        let _connection = connection;
                         let _ = serve_one(client, &f, &b).await;
                     });
                 }
+                worker_activity.closed.store(true, Ordering::Release);
             });
         })
         .ok()?;
@@ -131,8 +169,7 @@ pub fn chain_endpoint(front: &ResolvedProxy, back: &ResolvedProxy) -> Option<Cha
     drop(spawned);
 
     let endpoint = ChainEndpoint { local_addr, label };
-    let mut guard = chains().lock().ok()?;
-    guard.insert(key, endpoint.clone());
+    guard.insert(key, ChainEntry { endpoint: endpoint.clone(), activity });
     Some(endpoint)
 }
 
@@ -207,16 +244,50 @@ fn base64_user_pass(user: &str, pass: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
 }
 
-/// 处理一条客户端连接：两跳建隧道后双向转发。
+/// 普通 HTTP 代理请求转成隧道内的 origin-form，不把代理认证带给目标。
+fn http_request(head: &[u8]) -> Option<(String, Vec<u8>)> {
+    let end = head.windows(4).position(|part| part == b"\r\n\r\n")?;
+    let text = std::str::from_utf8(&head[..end]).ok()?;
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next()?.split_whitespace();
+    let method = first.next()?;
+    let uri = first.next()?;
+    let version = first.next()?;
+    if first.next().is_some() || !version.starts_with("HTTP/1.") { return None; }
+    let url = url::Url::parse(uri).ok()?;
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let target = format!("{host}:{}", url.port_or_known_default()?);
+    let mut path = url.path().to_string();
+    if path.is_empty() { path.push('/'); }
+    if let Some(query) = url.query() { path.push('?'); path.push_str(query); }
+    let mut request = format!("{method} {path} {version}\r\n");
+    for line in lines {
+        let (name, _) = line.split_once(':')?;
+        if ["proxy-authorization", "proxy-connection", "connection"]
+            .iter().any(|key| name.eq_ignore_ascii_case(key)) { continue; }
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    // 一条连接只服务本目标，避免同一代理连接的后续请求跨 origin 串路。
+    request.push_str("Connection: close\r\n\r\n");
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(&head[end + 4..]);
+    Some((target, bytes))
+}
+
+/// 处理一条客户端连接：HTTPS CONNECT 与明文 HTTP 都通过两级 CONNECT。
 async fn serve_one(mut client: TcpStream, front: &ResolvedProxy, back: &ResolvedProxy) -> Option<()> {
     let (first_line, head) = read_headers(&mut client).await?;
-    let target = connect_target(&first_line)?;
-    // CONNECT 之后客户端可能已经多发了字节：head 里头部终止符之后的部分
-    // 属于「发往目标」的后续数据，回 200 之后要原样补进去，否则会丢包。
-    let terminator: [u8; 4] = [b'\r', b'\n', b'\r', b'\n'];
-    let tail_of_head: Vec<u8> = match head.windows(4).position(|w| w == terminator) {
-        Some(idx) => head[idx + 4..].to_vec(),
-        None => Vec::new(),
+    let tunnel_target = connect_target(&first_line);
+    let (target, initial) = if let Some(target) = tunnel_target.as_ref() {
+        let end = head.windows(4).position(|part| part == b"\r\n\r\n")?;
+        (target.clone(), head[end + 4..].to_vec())
+    } else {
+        http_request(&head)?
     };
 
     // 第一跳：经前置代理连到第二跳代理
@@ -228,12 +299,13 @@ async fn serve_one(mut client: TcpStream, front: &ResolvedProxy, back: &Resolved
     // 第二跳：在隧道内对 vault 发 CONNECT（带认证）
     let hop2 = open_tunnel(hop1, back, &target).await?;
 
-    let established: [u8; 39] = *b"HTTP/1.1 200 Connection Established\r\n\r\n";
-    client.write_all(&established).await.ok()?;
+    if tunnel_target.is_some() {
+        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.ok()?;
+    }
     let (mut cr, mut cw) = client.into_split();
     let (mut sr, mut sw) = hop2.into_split();
-    if !tail_of_head.is_empty() {
-        sw.write_all(&tail_of_head).await.ok()?;
+    if !initial.is_empty() {
+        sw.write_all(&initial).await.ok()?;
     }
     let up = async {
         let _ = tokio::io::copy(&mut cr, &mut sw).await;

@@ -97,7 +97,15 @@ impl AccountStore {
             rows.remove(&rowid);
             if let Some(raw) = raw {
                 match read_rows::decode(raw) {
-                    Ok((_, record)) => { rows.insert(rowid, Arc::new(route_account(&self.public_account(&record)))); }
+                    Ok((_, record)) => {
+                        let mut account = route_account(&self.public_account(&record));
+                        // 自定义公开DTO不含rateLimits；选路仍需读取真实存量冷却。
+                        // 只补内部投影，不改UI形态、不迁移或重写账号数据。
+                        if record.provider().starts_with(crate::server::core::custom_providers::ID_PREFIX) {
+                            if let Some(limits) = record.get("rateLimits") { account["rateLimits"] = limits.clone(); }
+                        }
+                        rows.insert(rowid, Arc::new(account));
+                    }
                     Err(_) => failed += 1,
                 }
             }
@@ -158,16 +166,40 @@ fn route_account(account: &Value) -> Value {
         "id", "provider", "name", "nickname", "email", "userId", "uid", "account",
         "displayName", "priority", "addedAt", "enabled", "hasCredentials", "nameCustom",
         "needsRelogin", "allowRouteSkip", "maxConcurrent", "rateLimits", "limiterGroups",
-        "upstreamCooldownUntil", "zcodePlan", "pool", "quotaChannel",
+        "upstreamCooldownUntil", "zcodePlan", "pool", "quotaChannel", "baseUrl",
+        // 仅凭证形态布尔值；历史免费出口429读兼容不能靠hasCredentials猜匿名。
+        "noAuth", "hasApiKey",
     ] {
         if let Some(value) = account.get(key) { public.insert(key.to_string(), value.clone()); }
     }
-    let source = account.pointer("/proxy/config/source").and_then(Value::as_str).unwrap_or("");
-    public.insert("proxy".to_string(), json!({ "config": { "source": source } }));
+    // 保留完整配置：rotate 的 all/proxyIds/failureMode 与固定出口的认证信息
+    // 都由异步出网准备消费；不能只留 source，否则请求会悄悄扩大到整个池。
+    public.insert("proxy".to_string(), account.get("proxy").cloned().unwrap_or(Value::Null));
     // 前置跳：键恒在（null = 没配），与公开投影同一口径
     public.insert(
         "frontProxy".to_string(),
         account.get("frontProxy").cloned().unwrap_or(Value::Null),
     );
     Value::Object(public)
+}
+
+#[cfg(test)]
+mod proxy_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn route_snapshot_keeps_both_complete_proxy_configs() {
+        for config in [
+            json!({"source":"rotate","all":false,"proxyIds":["a","b"],"failureMode":"all_errors"}),
+            json!({"source":"rotate","all":true,"failureMode":"smart"}),
+        ] {
+            let account = json!({"id":"a", "baseUrl":"https://account.invalid/v1", "accessToken":"must-not-copy", "proxy":{"config":config},
+                "frontProxy":{"config":{"source":"pool","proxyId":"front"}}});
+            let route = route_account(&account);
+            assert_eq!(route["baseUrl"], account["baseUrl"]);
+            assert_eq!(route["proxy"], account["proxy"]);
+            assert_eq!(route["frontProxy"], account["frontProxy"]);
+            assert!(route.get("accessToken").is_none());
+        }
+    }
 }

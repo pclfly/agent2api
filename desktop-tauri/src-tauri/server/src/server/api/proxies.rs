@@ -5,8 +5,8 @@ use axum::body::Bytes;
 use axum::response::Response;
 use serde_json::{json, Value};
 
-use crate::server::core::egress;
-use crate::server::core::proxies::normalize_account_proxy;
+use crate::server::core::{custom_providers, egress};
+use crate::server::core::proxies::{normalize_account_proxy, ResolvedProxy};
 use crate::server::core::{proxy_pool, proxy_settings};
 use crate::server::errors::management_error;
 use crate::server::http::{ok_json, parse_body};
@@ -51,6 +51,8 @@ pub(super) enum ListenerReconcile {
     Settled,
     /// 发现 N 个缺口，已请求内核补建
     Requested(usize),
+    /// 只有过期常驻端口需要回收，不冒充「缺少 0 个端口」。
+    Reclaimed(usize),
     /// 有缺口但**不能**补：内核没装 / 没有启用订阅 / 用户手动关闭了内核
     Blocked,
 }
@@ -77,17 +79,13 @@ pub(super) fn reconcile_listeners(
     store: &crate::server::core::account_store::AccountStore,
 ) -> ListenerReconcile {
     let pool_ids = store.referenced_pool_ids();
-    if pool_ids.is_empty() {
-        return ListenerReconcile::Settled;
-    }
     let borrowed: std::collections::HashSet<&str> = pool_ids.iter().map(String::as_str).collect();
     // 口径与内核侧完全一致：该开监听器的节点集合减去已经有端口的那些
     let wanted = proxy_pool::listener_node_keys(&borrowed);
-    let missing = missing_listener_count(
-        &wanted,
-        proxy_pool::subscription_entries_with_ports(),
-    );
-    if missing == 0 {
+    let entries = proxy_pool::subscription_entries_with_ports();
+    let missing = missing_listener_count(&wanted, entries.clone());
+    let stale = stale_listener_count(&wanted, &entries);
+    if missing == 0 && stale == 0 {
         return ListenerReconcile::Settled;
     }
     // 缺口先算出来再判能不能补：即使这次补不了，也要如实说出「有几个缺」
@@ -103,10 +101,11 @@ pub(super) fn reconcile_listeners(
     }
     logging::log(
         "[Proxies]",
-        &format!("发现 {missing} 个账号引用的订阅节点还没有监听端口，正在请求内核补建"),
+        &format!("监听器对账：缺少 {missing} 个固定引用，闲置 {stale} 个常驻监听器，正在请求内核重建"),
     );
     crate::server::core::sub_kernel::request_restart(providers);
-    ListenerReconcile::Requested(missing)
+    if missing == 0 { ListenerReconcile::Reclaimed(stale) }
+    else { ListenerReconcile::Requested(missing) }
 }
 
 /// 把对账结果写进响应：`listenersMissing` 是缺口数，`listenerBlocked` 说明
@@ -118,6 +117,9 @@ pub(super) fn annotate_listener_reconcile(data: &mut Value, outcome: ListenerRec
             ListenerReconcile::Settled => {}
             ListenerReconcile::Requested(missing) => {
                 object.insert("listenersMissing".to_string(), json!(missing));
+            }
+            ListenerReconcile::Reclaimed(stale) => {
+                object.insert("listenersStale".to_string(), json!(stale));
             }
             ListenerReconcile::Blocked => {
                 object.insert("listenerBlocked".to_string(), Value::Bool(true));
@@ -153,6 +155,7 @@ pub async fn list_proxies(state: &ServerState) -> Response {
             "priority": account.get("priority"),
             "enabled": account.get("enabled"),
             "proxy": account.get("proxy"),
+            "frontProxy": account.get("frontProxy"),
         })).collect()).unwrap_or_default();
     ok_json(json!({
         "accounts": accounts,
@@ -166,11 +169,41 @@ pub async fn test_proxy(state: &ServerState, body: &Bytes) -> Response {
         Ok(value) => value,
         Err(_) => return management_error(400, "请求内容不是有效 JSON"),
     };
+    if payload.get("accountId").is_some() {
+        return test_account_proxy(state, &payload).await;
+    }
     let mut proxy = None;
     // 前置跳（`frontProxy`）：只有按账号测试时才可能带出来 —— 它是账号级配置，
     // 不属于代理池条目。
     let mut front = None;
     if let Some(id) = payload.get("id").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        let snapshot = state.store().list_accounts();
+        if let Some(account) = snapshot.get("accounts").and_then(Value::as_array).into_iter().flatten()
+            .find(|account| account.get("id").and_then(Value::as_str) == Some(id)) {
+            if let Some(config) = account.pointer("/proxy/config").filter(|config| crate::server::core::proxies::is_rotate_config(config)) {
+                // 老 id 入口也不能把尚未准备的 rotate 当成 None/直连。
+                let front = match crate::server::core::upstream::resolve_front_proxy(Some(account)) {
+                    Ok(front) => front,
+                    Err(error) => return management_error(400, error),
+                };
+                let (origin, tls) = if let Some(provider) = account.get("provider").and_then(Value::as_str).and_then(custom_providers::get) {
+                    match account_test_target(account, &provider) {
+                        Ok(target) => target,
+                        Err(error) => return management_error(400, error),
+                    }
+                } else { ("https://www.cloudflare.com/".to_string(), false) };
+                let route = match crate::server::core::proxy_rotate::prepare_test_route(
+                    id, config, front.as_ref(), &origin, &std::collections::HashSet::new(),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                ).await {
+                    Ok(route) => route,
+                    Err(error) => return management_error(400, format!("轮询出口等待准备/不可用：{error}")),
+                };
+                let data = egress::test_account_route_with_tls(route.front.as_ref(), Some(&route.proxy), &origin, tls).await;
+                drop(route);
+                return ok_json(data);
+            }
+        }
         let Some(creds) = state.store().get_credentials_by_id(id) else {
             return management_error(404, "账号不存在");
         };
@@ -239,6 +272,175 @@ pub async fn test_proxy(state: &ServerState, body: &Bytes) -> Response {
     ok_json(data)
 }
 
+/// 新模式只测试该自定义账号的实际上游根地址，不发送模型请求或账号凭证。
+async fn test_account_proxy(state: &ServerState, payload: &Value) -> Response {
+    let Some(id) = payload.get("accountId").and_then(Value::as_str).filter(|id| !id.trim().is_empty()) else {
+        return management_error(400, "accountId 必须是非空字符串");
+    };
+    // 不用 custom_credential_by_id：其代理解析失败会丢失错误并返回 None。
+    // 公开形态保留原始 config，且未启用/未填 Key 的账号也可以做连通性测试。
+    let snapshot = state.store().list_accounts();
+    let Some(account) = snapshot.get("accounts").and_then(Value::as_array)
+        .and_then(|accounts| accounts.iter().find(|account| account.get("id").and_then(Value::as_str) == Some(id))) else {
+        return management_error(404, "账号不存在");
+    };
+    let Some(provider_id) = state.store().custom_account_provider(id) else {
+        return management_error(400, "accountId 必须指向自定义提供商账号");
+    };
+    let Some(provider) = custom_providers::get(&provider_id) else {
+        return management_error(404, "该账号的自定义提供商不存在");
+    };
+    let (target_url, accept_any_cert) = match account_test_target(account, &provider) {
+        Ok(target) => target,
+        Err(error) => return management_error(400, error),
+    };
+    let resolve = |key| -> Result<Option<ResolvedProxy>, String> {
+        let config = account_test_proxy_config(payload, account, key)?;
+        let Some(config) = config else { return Ok(None) };
+        use crate::server::core::proxies::{resolve_account_proxy, ProxyResolution};
+        if config.get("source").and_then(Value::as_str) == Some("direct") { return Ok(None) }
+        if crate::server::core::proxies::is_rotate_config(&config) {
+            return Err(format!("{key}: 前置跳不支持轮询，请选择固定代理"));
+        }
+        match resolve_account_proxy(Some(&config)) {
+            Some(ProxyResolution::Resolved(proxy)) => Ok(Some(proxy)),
+            Some(ProxyResolution::Failed(error)) => Err(format!("{key}: {error}")),
+            None => Err(format!("{key}: 已配置代理但未解析出出口，测试已停止")),
+        }
+    };
+    let config = match account_test_proxy_config(payload, account, "proxy") {
+        Ok(config) => config,
+        Err(error) => return management_error(400, error),
+    };
+    let front = match resolve("frontProxy") {
+        Ok(proxy) => proxy,
+        Err(error) => return management_error(400, error),
+    };
+    if let Some(config) = config.as_ref().filter(|config| crate::server::core::proxies::is_rotate_config(config)) {
+        // 使用真实账号容量 owner，但测试不发布主备、不改变已保存的出口配置。
+        let prepared = match crate::server::core::proxy_rotate::prepare_test_route(
+            id, config, front.as_ref(), &target_url, &std::collections::HashSet::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        ).await {
+            Ok(route) => route,
+            Err(error) => return management_error(400, error.to_string()),
+        };
+        let data = egress::test_account_route_with_tls(prepared.front.as_ref(), Some(&prepared.proxy), &target_url, accept_any_cert).await;
+        drop(prepared); // lease 必须覆盖严格探针的整个请求。
+        return ok_json(data);
+    }
+    let proxy = match resolve("proxy") {
+        Ok(proxy) => proxy,
+        Err(error) => return management_error(400, error),
+    };
+    if let Err(error) = egress::validate_account_route(proxy.as_ref(), front.as_ref()) {
+        return management_error(400, error);
+    }
+    ok_json(egress::test_account_route_with_tls(front.as_ref(), proxy.as_ref(), &target_url, accept_any_cert).await)
+}
+
+/// 纯函数：草稿按「是否有键」覆盖存量；null 清除，缺键才读公开形态的 config。
+/// 非 null 的公开代理必须携带非空 config，绝不把「未知/解析失败」当成直连。
+fn account_test_proxy_config(payload: &Value, account: &Value, key: &str) -> Result<Option<Value>, String> {
+    let input = if let Some(draft) = payload.get(key) {
+        draft
+    } else {
+        match account.get(key) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(public) => {
+                let config = public.get("config").filter(|config| !config.is_null())
+                    .ok_or_else(|| format!("{key}: 存量代理缺少原始 config，测试已停止"))?;
+                config
+            }
+        }
+    };
+    if input.is_null() {
+        return Ok(None);
+    }
+    // normalize 的旧语义接受空字符串作直连；新模式只有显式 null 能清除代理。
+    if !input.is_object() {
+        return Err(format!("{key}: 代理配置必须是对象或 null"));
+    }
+    normalize_account_proxy(input).map_err(|error| format!("{key}: {error}"))
+}
+
+/// 纯函数：与 forward 的 baseUrl 覆盖优先级和 Vertex TLS 开关一致。
+/// 只保留 origin + '/'，丢掉 URL userinfo/path/query/fragment，避免携带凭证。
+fn account_test_target(account: &Value, provider: &Value) -> Result<(String, bool), String> {
+    let base = match account.get("baseUrl") {
+        None | Some(Value::Null) => provider.get("baseUrl"),
+        Some(Value::String(value)) if value.is_empty() => provider.get("baseUrl"),
+        Some(value) => Some(value),
+    }.and_then(Value::as_str).ok_or_else(|| "该账号或提供商没有有效的 baseUrl".to_string())?;
+    let url = url::Url::parse(base.trim()).map_err(|_| "baseUrl 不是合法的 HTTP/HTTPS URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() || url.port() == Some(0) {
+        return Err("baseUrl 必须是有效的 HTTP/HTTPS URL".to_string());
+    }
+    let insecure = provider.get("protocol").and_then(Value::as_str) == Some(custom_providers::PROTOCOL_VERTEX)
+        && provider.get("insecureTls").and_then(Value::as_bool) == Some(true);
+    Ok((format!("{}/", url.origin().ascii_serialization()), insecure))
+}
+
+#[cfg(test)]
+mod account_route_config_tests {
+    use super::*;
+
+    fn config(port: u16) -> Value {
+        json!({"source": "custom", "protocol": "http", "host": "127.0.0.1", "port": port})
+    }
+
+    #[test]
+    fn draft_presence_overrides_saved_config_independently() {
+        let account = json!({"proxy": {"config": config(8001)}, "frontProxy": {"config": config(8002)}});
+        for key in ["proxy", "frontProxy"] {
+            assert_eq!(account_test_proxy_config(&json!({}), &account, key).unwrap().unwrap()["port"], account[key]["config"]["port"]);
+            assert!(account_test_proxy_config(&json!({key: null}), &account, key).unwrap().is_none());
+            assert_eq!(account_test_proxy_config(&json!({key: config(8003)}), &account, key).unwrap().unwrap()["port"], 8003);
+        }
+        assert!(account_test_proxy_config(&json!({"proxy": null}), &account, "frontProxy").unwrap().is_some());
+        assert!(account_test_proxy_config(&json!({}), &json!({}), "proxy").unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_saved_and_draft_values_fail_closed() {
+        for key in ["proxy", "frontProxy"] {
+            for public in [json!({}), json!({"error": "missing pool"}), json!({"config": null}), json!({"config": ""}), json!({"config": {"source": "unknown"}})] {
+                assert!(account_test_proxy_config(&json!({}), &json!({key: public}), key).is_err());
+                // 草稿能修复损坏的存量，不能先被存量 error 拦住。
+                assert!(account_test_proxy_config(&json!({key: config(8080)}), &json!({key: public}), key).is_ok());
+            }
+            for draft in [json!(""), json!(false), json!([]), json!({}), json!({"source": "custom", "host": "127.0.0.1", "port": 0})] {
+                assert!(account_test_proxy_config(&json!({key: draft}), &json!({}), key).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn target_is_origin_only_and_tls_is_provider_vertex_bool_only() {
+        for (protocol, flag, expected) in [("vertex", json!(true), true), ("vertex", json!("true"), false), ("vertex", json!(false), false), ("anthropic", json!(true), false), ("VERTEX", json!(true), false)] {
+            let provider = json!({"protocol": protocol, "insecureTls": flag, "baseUrl": "https://provider.invalid/v1?key=secret"});
+            assert_eq!(account_test_target(&json!({}), &provider).unwrap(), ("https://provider.invalid/".to_string(), expected));
+            let account = json!({"baseUrl": "http://user:secret@[::1]:8080/v1?token=secret#fragment", "insecureTls": true});
+            assert_eq!(account_test_target(&account, &provider).unwrap(), ("http://[::1]:8080/".to_string(), expected));
+        }
+        let provider = json!({"baseUrl": "https://provider.invalid/v1"});
+        for base in [json!(true), json!("invalid"), json!("file:///tmp/test"), json!("https://host.invalid:0/")] {
+            assert!(account_test_target(&json!({"baseUrl": base}), &provider).is_err());
+        }
+        assert!(!account_test_target(&json!({"insecureTls": true}), &provider).unwrap().1);
+    }
+}
+
+
+fn stale_listener_count(
+    wanted: &std::collections::HashSet<String>,
+    entries: &[(String, String, Option<u16>)],
+) -> usize {
+    entries.iter().filter(|(provider, node, port)| {
+        port.is_some() && !wanted.contains(&format!("{provider}::{node}"))
+    }).count()
+}
+
 fn pool_references(state: &ServerState) -> std::collections::HashMap<String, Vec<Value>> {
     let mut references: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
     let snapshot = state.store().list_accounts();
@@ -246,12 +448,16 @@ fn pool_references(state: &ServerState) -> std::collections::HashMap<String, Vec
         return references;
     };
     for account in accounts {
-        let Some(config) = account.get("proxy").and_then(|proxy| proxy.get("config")) else { continue };
-        let ids: Vec<String> = if crate::server::core::proxies::is_rotate_config(config) {
-            crate::server::core::proxy_rotate::candidate_ids(config)
-        } else {
-            proxy_pool::usage::pool_reference_id(config).map(|id| vec![id.to_string()]).unwrap_or_default()
-        };
+        let mut ids = std::collections::HashSet::new();
+        for key in ["proxy", "frontProxy"] {
+            let Some(public) = account.get(key) else { continue };
+            let config = public.get("config").unwrap_or(public);
+            if crate::server::core::proxies::is_rotate_config(config) {
+                ids.extend(crate::server::core::proxy_rotate::candidate_ids(config));
+            } else if let Some(id) = proxy_pool::usage::pool_reference_id(config) {
+                ids.insert(id.to_string());
+            }
+        }
         let entry = json!({
             "id": account.get("id"),
             "name": account.get("displayName").filter(|value| value.as_str().is_some_and(|text| !text.is_empty()))
@@ -439,17 +645,8 @@ async fn pool_test_subscription(
     provider_id: &str,
     node: &str,
 ) -> Response {
-    let proxy = match crate::server::core::sub_kernel::runtime::select_test_node(provider_id, node).await {
-        Ok(port) => crate::server::core::proxies::ResolvedProxy {
-            // 内核统一测试口是本机 http 监听器，与订阅节点在池里的形态一致
-            source: "custom".to_string(),
-            protocol: "http".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: Some(port),
-            username: String::new(),
-            password: String::new(),
-            label: node.to_string(),
-        },
+    let lease = match crate::server::core::sub_kernel::runtime::select_test_node(provider_id, node).await {
+        Ok(lease) => lease,
         Err(message) => {
             // 测试结论本身有效（「测不了」也是结论）—— 按失败返回 200，
             // 与手动条目的失败口径一致（界面读 success:false 显示原因）。
@@ -473,7 +670,20 @@ async fn pool_test_subscription(
             return ok_json(data);
         }
     };
+    let proxy = crate::server::core::proxies::ResolvedProxy {
+        // 内核统一测试口是本机 http 监听器，与订阅节点在池里的形态一致
+        source: "custom".to_string(),
+        protocol: "http".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: Some(lease.port()),
+        username: String::new(),
+        password: String::new(),
+        label: node.to_string(),
+    };
     let result = egress::test_proxy(Some(&proxy)).await;
+    // 租约必须覆盖「切组 → 发请求 → 读出口 IP」整段：提前 drop 会让下一条测试
+    // 抢走测试口，本次读到的是别人的节点。
+    drop(lease);
     let write_error = proxy_pool::record_test(id, &proxy_pool::TestOutcome {
         success: result.success,
         ip: result.ip.clone(),
@@ -554,6 +764,13 @@ pub async fn clear_rotate_cooldowns(_state: &ServerState, body: &Bytes) -> Respo
 mod reconcile_tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn stale_resident_listeners_are_reclaimed_even_when_no_references_remain() {
+        let entries = vec![("sub".to_string(), "old".to_string(), Some(19000)), ("sub".to_string(), "unused".to_string(), None)];
+        assert_eq!(stale_listener_count(&HashSet::new(), &entries), 1);
+        assert_eq!(stale_listener_count(&wanted(&["sub::old"]), &entries), 0);
+    }
 
     fn wanted(keys: &[&str]) -> HashSet<String> {
         keys.iter().map(|key| (*key).to_string()).collect()

@@ -185,7 +185,7 @@ windows = { version = "0.61", features = [
 # 且仅 Windows 目标编译，Linux / Docker 构建完全不受影响。
 windows-service = "0.8"
 
-# 全局内存分配器（Issue #420）：**仅 Linux 目标**换成 jemalloc。
+# 全局内存分配器（Issue #420）：**仅 Linux gnu 目标**换成 jemalloc。
 #
 # ── 为什么只在 Linux ────────────────────────────────────────
 # 受益的是长时间运行、多账号并发转发的部署形态（Docker 容器 / Linux 服务端），
@@ -210,10 +210,20 @@ windows-service = "0.8"
 # 落的代码只有 bin/agent2api-server.rs 里那两行 `#[global_allocator]`：桌面端
 # 与 headless 链接的都是本 crate 的库，库不引用这个符号，所以桌面端产物里这份
 # 依赖会被链接器扔掉（仅多花几秒编译）。
+#
+# ── 为什么排除 musl ─────────────────────────────────────────
+# OpenWrt / 静态分发用 aarch64-unknown-linux-musl 构建。tikv-jemalloc-sys 的
+# build.rs 走 `configure` + `make`，交叉到 musl 时对工具链的假设最多、最容易
+# 翻车；musl 自带的 mallocng 在这类小内存设备上已经够用。排除后 musl 构建
+# 只需要一套 C 编译器（cc / zig cc）编 SQLite 与 ring，不再需要 make。
+# gnu 目标（Docker / 现有发布包）行为逐字不变。
 [target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = "0.7"
 # systemd 升级通道的对端身份与进程级文件锁，不开放通用提权入口。
+# 这个模块按 target_os 编译，musl 上同样需要，不能并进下面的 gnu 段。
 libc = "0.2"
+
+[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
+tikv-jemallocator = "0.7"
 
 [dev-dependencies]
 # 路由级测试用 `ServiceExt::oneshot` 直接打 Router（不占端口、不跑 serve），

@@ -1,5 +1,5 @@
 import {
-  errorMessage, POOL_VALUE_PREFIX, poolItemSelectable, shared, toast,
+  accountProxyField, errorMessage, POOL_VALUE_PREFIX, poolItemSelectable, shared, toast,
   type AccountRecord,
   type UsageEntry,
 } from './accounts-shared'
@@ -264,6 +264,17 @@ export async function applyProxyPick(id: string, value: string, fallback: string
   // 当前自定义配置的显示项：选它自己不是一次修改
   if (value === PROXY_CUSTOM_CURRENT) return
   if (value === fallback) return
+  const account = findAccount(id)
+  if (!account) {
+    toast(t('账号不存在，请刷新后重试。'), 'err')
+    return
+  }
+  const field = accountProxyField(account)
+  if (value === PROXY_ROTATE_ALL && field === 'frontProxy') {
+    toast(t('链式代理的第一跳不支持轮询，请选择固定代理'), 'err')
+    return
+  }
+  if (value !== '' && value !== PROXY_ROTATE_ALL && !value.startsWith(POOL_VALUE_PREFIX)) return
   if (value.startsWith(POOL_VALUE_PREFIX)) {
     const poolId = value.slice(POOL_VALUE_PREFIX.length)
     const item = (proxyPoolSnapshot() || []).find(entry => entry.id === poolId)
@@ -292,7 +303,7 @@ export async function applyProxyPick(id: string, value: string, fallback: string
       : value === PROXY_ROTATE_ALL
         ? { source: 'rotate', all: true, failureMode: 'smart' }
         : { source: 'pool', proxyId: value.slice(POOL_VALUE_PREFIX.length) }
-    const { changes } = await updateAccountWithChanges(id, { proxy })
+    const { changes } = await updateAccountWithChanges(id, { [field]: proxy })
     if (picked?.enabled === false) {
       toast(t('✅ 代理已更新，并启用了「{name}」', { name: picked.name || picked.id }))
       void refreshProxyPool()

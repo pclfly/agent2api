@@ -4,6 +4,7 @@ import { t } from '../i18n'
 import { RouteIcon, formatDuration } from './routing-ui'
 import { attemptDuration, attemptLabel, attemptState, errorText, relativeTime, traceProvider, type TraceAttempt } from './routing-trace-model'
 import type { ReplayRow } from './routing-types'
+import { AttemptNodeSequence } from './node-visibility-view'
 
 export function RoutingReplayAttempt({ row, attempt }: { row: ReplayRow; attempt: TraceAttempt }) {
   const state = attemptState(row, attempt)
@@ -21,6 +22,7 @@ export function RoutingReplayAttempt({ row, attempt }: { row: ReplayRow; attempt
         {attempt.responseAt != null ? <span>{t('响应到达')} +{relativeTime(row, attempt.responseAt)}</span> : null}
         {attempt.startedAt != null ? <span>{t('开始于 +{time}', { time: relativeTime(row, attempt.startedAt) })}</span> : null}
       </div>
+      <AttemptNodeSequence attempt={attempt} />
       {attempt.inferred ? <p className='routing-exec-note'>{t('未保存完整尝试明细，仅显示请求记录中的承载信息。')}</p> : null}
       {detail ? <Collapsible className='routing-attempt-detail'>
         <p>{errorText(detail, 180)}</p>

@@ -114,6 +114,11 @@ pub struct ConnectionGuard {
 }
 
 impl ConnectionGuard {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new(Connections::new())
+    }
+
     pub(super) fn new(connections: Connections) -> Self {
         Self { connections, account_id: None }
     }

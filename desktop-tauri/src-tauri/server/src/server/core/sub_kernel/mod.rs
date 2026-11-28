@@ -43,10 +43,18 @@ use crate::server::logging;
 
 pub mod download;
 pub mod runtime;
+pub(crate) mod temporary;
 
-/// 内核版本（pin 死：换版本时改这里并同步 4 份 sha256 —— 不追 latest，
-/// 避免上游发版悄悄改行为）
-pub const KERNEL_VERSION: &str = "v1.19.32";
+/// 内核**pin 的**版本：决定下载哪一版、校验哪一份 sha256。
+///
+/// ── 这是「我们下载的版本」，不是「用户机器上那个二进制的版本」──────
+/// `installed()` 只认「二进制文件存在」，不管它是哪一版：用户可能把
+/// `kernelDir` 指到别处、手放一个自编 / 更新的 mihomo，或从旧版本升级上来。
+/// 界面上的「版本」必须报**实际在跑的那个**，否则「我用的是 1.19.33，界面
+/// 写着 1.19.32」这种困惑就无解 —— 所以 `status_json` 的 `version` 取内核
+/// 上报的真实版本（启动时探到并存进 [`StatusSnapshot::version`]），这个常量
+/// 只在「还没探到 / 内核没在跑」时兜底，以及下载与日志里使用。
+pub const KERNEL_VERSION: &str = "v1.19.33";
 
 /// 内核目录名（`config_dir` 下的子目录，与日志 / updates 同级）
 pub const KERNEL_DIR_NAME: &str = "proxy-kernel";
@@ -91,31 +99,34 @@ pub(crate) fn account_store() -> Option<&'static AccountStore> {
 ///
 /// 不支持的平台返回 None（界面提示「暂不支持的平台」；内核是 Go 预编译
 /// 二进制，官方 Release 只出这几组）。
+///
+/// sha256 取自官方 Release 的资产 digest（GitHub `expanded_assets` 页的
+/// `sha256:` 值），不是本地自算 —— 换版本时逐条核对，别凭印象填。
 pub fn asset_for_current_platform() -> Option<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some((
-            "mihomo-windows-amd64-v1.19.32.zip",
-            "1ac84e795b5b915446e20139677fb6cc013a0778e876e8d4c96f994750b4c4a3",
+            "mihomo-windows-amd64-v1.19.33.zip",
+            "6ab2180875f9f6fff8b19386d760daec257f66b45f72b3afc650634272fa837a",
         )),
         ("windows", "aarch64") => Some((
-            "mihomo-windows-arm64-v1.19.32.zip",
-            "7a4f6e58af9a120920935f2150cf642d945085fdb3e753314505b334234e1d1e",
+            "mihomo-windows-arm64-v1.19.33.zip",
+            "a2a26869a14634c49f3fbcecc593b498ed8591fbdd7616b24475b3d60b148da3",
         )),
         ("macos", "x86_64") => Some((
-            "mihomo-darwin-amd64-v1.19.32.gz",
-            "b7de9fc46af2ca985ecfb302a6362170e04ff2023dee1e82addc54133e669bc9",
+            "mihomo-darwin-amd64-v1.19.33.gz",
+            "551ae54ef8d77a5e21f7a8185a59b441fb13a0fb0514fcdef5ca2816f6f50015",
         )),
         ("macos", "aarch64") => Some((
-            "mihomo-darwin-arm64-v1.19.32.gz",
-            "3312a6780652c622890fd4357c6a853bbf865464fd047ac7b7f52dab8de18652",
+            "mihomo-darwin-arm64-v1.19.33.gz",
+            "060b64b0f2c9a310831db0fe4adb2878de67bfa606c311813c1f13966aa504b6",
         )),
         ("linux", "x86_64") => Some((
-            "mihomo-linux-amd64-v1.19.32.gz",
-            "8451100836c9eda194331c2babfad490b2faf30cebc1a04b0e76fd8ac2d35d10",
+            "mihomo-linux-amd64-v1.19.33.gz",
+            "132f6f3edf9a65e62f04853aed3358472e0b2b7666daa8419edfa2ddf5bb6323",
         )),
         ("linux", "aarch64") => Some((
-            "mihomo-linux-arm64-v1.19.32.gz",
-            "9dd862e28b46ff7d775f169cceebc28deccaa0a9e804237d421cd2571e0caba0",
+            "mihomo-linux-arm64-v1.19.33.gz",
+            "ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187",
         )),
         _ => None,
     }
@@ -197,6 +208,13 @@ pub struct StatusSnapshot {
     pub controller_port: Option<u16>,
     pub listener_count: usize,
     pub last_error: Option<String>,
+    /// 内核**自己上报**的版本（启动时 `GET /version` 拿到，如 `v1.19.33`）。
+    ///
+    /// `None` = 还没探到（内核没在跑 / 刚启动还没就绪）。别拿 `KERNEL_VERSION`
+    /// 当前缀兜底：那是「我们下载的版本」，用户手放别的二进制时它是错的。
+    /// 界面显示 `None` 时回落到 pin 值（`status_json` 负责），并只在真的
+    /// 探到时才覆盖 —— 报错方向是「可能过时」而不是「编一个版本号」。
+    pub version: Option<String>,
     /// 各订阅最后一次成功同步：`subId → {name, count, at}`
     pub provider_sync: Map<String, Value>,
     pub download: DownloadProgress,
@@ -224,6 +242,7 @@ impl Default for StatusSnapshot {
             controller_port: None,
             listener_count: 0,
             last_error: None,
+            version: None,
             provider_sync: Map::new(),
             download: DownloadProgress {
                 state: "idle",
@@ -311,11 +330,9 @@ pub fn spawn_worker() {
 async fn execute(command: Command) {
     match command {
         Command::Restart(providers) => {
-            // 启动 / 重启 = 用户明确要内核起来，手动关闭闩在此清零
-            patch_status(|snapshot| {
-                snapshot.halted = false;
-                snapshot.download.error = None;
-            });
+            // Automatic reconciliation must not undo an explicit manual stop.
+            if is_manually_halted() { return; }
+            patch_status(|snapshot| snapshot.download.error = None);
             if let Err(error) = runtime::run_restart(&providers).await {
                 patch_status(|snapshot| {
                     snapshot.last_error = Some(error.clone());
@@ -325,7 +342,9 @@ async fn execute(command: Command) {
             }
         }
         Command::Refresh { sub_id, providers, reply } => {
-            let result = runtime::run_refresh(&sub_id, &providers).await;
+            let result = if is_manually_halted() {
+                Err("内核已手动关闭，请先启动内核".to_string())
+            } else { runtime::run_refresh(&sub_id, &providers).await };
             match &result {
                 // 同步成功且这次真拉到了新内容：清掉上一条错误，免得界面还挂着
                 // 上一次失败的文案
@@ -362,7 +381,7 @@ async fn execute(command: Command) {
                         &format!("✅ 代理内核 {KERNEL_VERSION} 下载完成"),
                     );
                     // 下完自动拉起（有启用的订阅才有意义；没有时用户之后点重启）
-                    if !providers.is_empty() {
+                    if !providers.is_empty() && !is_manually_halted() {
                         if let Err(error) = runtime::run_restart(&providers).await {
                             patch_status(|snapshot| {
                                 snapshot.last_error = Some(error.clone());
@@ -394,6 +413,8 @@ async fn execute(command: Command) {
             }
         }
         Command::Remove => {
+            temporary::halt_temporary_nodes();
+            crate::server::core::proxy_rotate::kernel_halted();
             // 先停进程再动文件：Windows 上运行中的 exe 删不掉（共享冲突）。
             // 两步都做：cleanup_stale_kernel 收拾上次运行遗留的（pid 从状态文件里来，
             // 控制器的 secret 对上才杀），stop_kernel 收当前这个子进程句柄 ——
@@ -422,6 +443,7 @@ async fn execute(command: Command) {
                     // 保留 last_error 才是错的（那说的是已经不在磁盘上的内核）
                     patch_status(|snapshot| {
                         *snapshot = StatusSnapshot::default();
+                        snapshot.halted = true;
                     });
                     logging::log(
                         "[Subscription]",
@@ -454,7 +476,8 @@ async fn execute(command: Command) {
                 // 手动「关闭内核」置闩（测试 / 保存引用不再悄悄重启内核）；
                 // 自动停（clear_pool=true）不置 —— 那是「没订阅了」，不是用户
                 // 要内核一直停着。
-                snapshot.halted = !clear_pool;
+                // The request-side latch is authoritative. A later explicit
+                // request_start may already have cleared an older queued Stop.
             });
         }
     }
@@ -500,6 +523,13 @@ pub fn request_cancel_download() -> bool {
 
 /// 请求启动 / 重启内核（重建配置：订阅增删改、手动重启都走它）。
 pub fn request_restart(providers: Vec<ProviderInput>) {
+    if !is_manually_halted() { send(Command::Restart(providers)); }
+}
+
+/// Only the explicit Start action may clear the manual halt latch.
+pub fn request_start(providers: Vec<ProviderInput>) {
+    patch_status(|snapshot| snapshot.halted = false);
+    crate::server::core::proxy_rotate::kernel_started();
     send(Command::Restart(providers));
 }
 
@@ -537,6 +567,11 @@ pub fn request_stop() {
 /// 池条目与端口注册表原样保留，「启动内核」（`request_restart`）后原位恢复。
 /// 已停止时是幂等的 no-op（stop_kernel 没有子进程可停，直接落状态）。
 pub fn request_halt() {
+    // Set synchronously: a queued restart or a new request must see this before
+    // the worker reaches Stop. In-flight leases are retired, not killed.
+    patch_status(|snapshot| snapshot.halted = true);
+    temporary::halt_temporary_nodes();
+    crate::server::core::proxy_rotate::kernel_halted();
     send(Command::Stop { clear_pool: false });
 }
 
@@ -554,6 +589,9 @@ pub fn is_manually_halted() -> bool {
 /// 走命令队列而不是直接在 handler 里删文件：删除与重启 / 下载会互相踩
 /// （删到一半来个 Restart 会按半截目录启动），串行化是这一模块的唯一约定。
 pub fn request_remove() {
+    patch_status(|snapshot| snapshot.halted = true);
+    temporary::halt_temporary_nodes();
+    crate::server::core::proxy_rotate::kernel_halted();
     send(Command::Remove);
 }
 
@@ -563,6 +601,7 @@ pub fn request_remove() {
 /// running，内核进程在两次操作之间崩溃时快照还是 true —— 这里补一次
 /// 本地端口探活（connect 到控制端口，毫秒级），状态不符时如实报 false。
 pub fn status_json() -> Value {
+    let temporary_status = temporary::status_json();
     with_status(|snapshot| {
         let controller_port = snapshot.controller_port;
         let snapshot_running = snapshot.running;
@@ -574,13 +613,22 @@ pub fn status_json() -> Value {
         let download_total = snapshot.download.total;
         let download_error = snapshot.download.error.clone();
         let halted = snapshot.halted;
+        // 真实版本优先：内核自己上报过就用它（用户手放的二进制可能是新版），
+        // 没探到（没在跑 / 刚启动）才回落到 pin 值 —— 那时我们确实不知道。
+        let version = snapshot
+            .version
+            .clone()
+            .unwrap_or_else(|| KERNEL_VERSION.to_string());
         let running = snapshot_running
             && controller_port
                 .map(|port| controller_alive(port))
                 .unwrap_or(false);
         json!({
             "installed": installed(),
-            "version": KERNEL_VERSION,
+            "version": version,
+            // 我们 pin 的版本（下载 / 校验用的那一版），与上一行的「实际在跑的」
+            // 分开报：两者不一致时界面可以说明「装的不是仓库推荐的那版」
+            "pinnedVersion": KERNEL_VERSION,
             "asset": asset_for_current_platform().map(|(name, _)| name),
             "running": running,
             "controllerPort": controller_port,
@@ -599,6 +647,7 @@ pub fn status_json() -> Value {
             "lastError": last_error,
             // 手动关闭闩（前端用它把停止态的文案从「已停止」换成「已手动关闭」）
             "halted": halted,
+            "temporary": temporary_status,
             "providerSync": provider_sync,
             "download": {
                 "state": download_state,
@@ -625,6 +674,9 @@ fn controller_alive(port: u16) -> bool {
 /// worker 可能正阻塞在下一条命令上（收不到 Stop 也要杀），所以这里直接
 /// 碰 runtime 里的子进程句柄，不走命令队列。
 pub fn shutdown() {
+    patch_status(|snapshot| snapshot.halted = true);
+    crate::server::core::proxy_rotate::kernel_halted();
+    temporary::shutdown_temporary_nodes();
     runtime::kill_child();
     logging::log("[Subscription]", "🛑 已停止代理内核");
 }
@@ -656,6 +708,21 @@ pub fn record_running(controller_port: Option<u16>, listener_count: usize, error
         snapshot.controller_port = controller_port;
         snapshot.listener_count = listener_count;
         snapshot.last_error = error;
+        // 内核停了 = 版本未知；下一次启动会重新探（见 record_version）。
+        // 不清的话「删掉旧的、换上别的版本」时会显示上一任的版本号。
+        if controller_port.is_none() {
+            snapshot.version = None;
+        }
+    });
+}
+
+/// 记录内核**自己上报**的版本（runtime 在控制器就绪后调用）。
+///
+/// 与 `KERNEL_VERSION` 的区别见该常量的说明：那个是「我们下载的版本」，
+/// 这个是「用户机器上真的在跑的那一版」。界面报后者。
+pub fn record_version(version: Option<String>) {
+    patch_status(|snapshot| {
+        snapshot.version = version;
     });
 }
 

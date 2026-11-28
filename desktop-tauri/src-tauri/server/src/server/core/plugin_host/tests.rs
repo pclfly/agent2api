@@ -22,6 +22,55 @@ use crate::server::core::providers::adapter::ProviderAdapter;
 use crate::server::core::upstream::usage::RequestTelemetry;
 use crate::server::core::upstream::ForwardOutcome;
 
+#[tokio::test]
+async fn pending_route_owner_outlives_timeout_and_receiver_cancellation() {
+    // Pure host-state mock: no plugin binary, real proxy, or production data.
+    let host = Host::new(HostOptions::new("unused-plugin"), Arc::new(TestCallbacks));
+    let route = host.maintenance.begin(1);
+    let scope = route.maintenance_scope();
+    let (tx, rx) = oneshot::channel();
+    host.pending.lock().unwrap().insert(100, PendingCall {
+        tx, _lease: host.activity.acquire(), _route: Some(route),
+    });
+    assert!(tokio::time::timeout(Duration::from_millis(1), rx).await.is_err());
+    assert!(scope.active(), "timeout/drop of receiver must not release the plugin's route");
+    host.settle(proto::Frame { id: 100, result: Some(serde_json::Value::Null), ..Default::default() });
+    assert!(!scope.active(), "terminal frame releases the exact owner");
+
+    let route = host.maintenance.begin(1);
+    let scope = route.maintenance_scope();
+    let (tx, rx) = oneshot::channel();
+    host.pending.lock().unwrap().insert(101, PendingCall {
+        tx, _lease: host.activity.acquire(), _route: Some(route),
+    });
+    drop(rx);
+    assert!(scope.active());
+    // fail_pending drains this same table on process failure / final shutdown.
+    host.pending.lock().unwrap().clear();
+    assert!(!scope.active());
+}
+
+#[test]
+fn unsent_preflight_cancellation_removes_only_its_pending_owner() {
+    let host = Host::new(HostOptions::new("unused-plugin"), Arc::new(TestCallbacks));
+    let first = host.maintenance.begin(1);
+    let first_scope = first.maintenance_scope();
+    let second = host.maintenance.begin(1);
+    let second_scope = second.maintenance_scope();
+    for (id, route) in [(100, first), (101, second)] {
+        let (tx, _rx) = oneshot::channel();
+        host.pending.lock().unwrap().insert(id, PendingCall {
+            tx, _lease: host.activity.acquire(), _route: Some(route),
+        });
+    }
+    drop(super::maintenance::UnsentCall::new(&host, 100));
+    assert!(!first_scope.active());
+    assert!(second_scope.active());
+    assert_eq!(host.pending.lock().unwrap().len(), 1);
+    host.settle(proto::Frame { id: 101, result: Some(serde_json::Value::Null), ..Default::default() });
+    assert!(!second_scope.active());
+}
+
 /// 找到插件二进制（相对 workspace 根）。
 fn plugin_exe() -> Option<std::path::PathBuf> {
     // 测试进程的 cwd 是 crate 根（`server/`），往上是 `src-tauri/`、再上是仓库根

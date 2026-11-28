@@ -222,37 +222,11 @@ impl AccountStore {
     /// listeners 只剩「测试钉住」在撑，统一测试口上线、pinned 退役后暴露
     /// （所有被引用的节点都拿不到监听端口，地址列全红）。
     ///
-    /// ── 轮询档（rotate）怎么算 ──────────────────────────────────
-    /// 它引用的条目**随时可能被取用**，所以整个候选集合都算「在用」：
-    /// `all: true` 时把池里全部启用条目的 id 都返回（轮询的语义就是「池里每个
-    /// 启用的出口都可能轮到」，漏掉的那部分会在取用时因「未分配端口」被跳过，
-    /// 等于轮询范围被悄悄缩小）；指定档返回它列出的 id（不存在的条目查不出
-    /// 节点，天然跳过）。这一条判据实现复用 `proxy_rotate::candidate_ids` ——
-    /// 「哪些条目可能被用到」在取用与预建监听器两处必须是同一个答案。
+    /// 只统计两跳中的固定 pool 引用。轮询候选由异步租约按需开启监听器，
+    /// 不展开整个候选池；禁用账号的固定引用仍保留，方便恢复时立即使用。
     pub fn referenced_pool_ids(&self) -> std::collections::HashSet<String> {
         let state = self.read_state();
-        let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for record in &state.accounts {
-            let proxy = record.proxy();
-            // 原始形态优先；带 `config` 包装的（老版本落库的展示形态）取里层
-            let config = proxy
-                .get("config")
-                .filter(|value| value.is_object())
-                .unwrap_or(&proxy);
-            if config.get("source").and_then(Value::as_str) == Some("pool") {
-                if let Some(id) = config
-                    .get("proxyId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                {
-                    ids.insert(id.to_string());
-                }
-            }
-            if crate::server::core::proxies::is_rotate_config(config) {
-                ids.extend(crate::server::core::proxy_rotate::candidate_ids(config));
-            }
-        }
-        ids
+        fixed_pool_ids(&state.accounts)
     }
 
     /// 账号 id → 该记录最近一次改动的时刻（`max(addedAt, updatedAt)`，毫秒）。
@@ -511,6 +485,31 @@ impl AccountStore {
                         &record.get("frontProxy").cloned().unwrap_or(Value::Null),
                     )),
                 );
+                // ── 出网代理（`proxy`）同样在这里统一注入 ────────────────
+                // 理由与上面 `frontProxy` 完全一致：各家形状自己那份 `proxy`
+                // 只是**原始配置**，没经过 `describe_account_proxy` —— 池引用
+                // 没有 `label`，界面就只能显示「已设置」，看不到节点名。
+                // 实测漏过的是 LobsterAI / AtomCode / ModelScope（它们自己的
+                // `to_*_public_account` 没调描述函数），而 Loomy / Command Code
+                // 之前同样漏、已单独修过。放在公共段之后，「谁拼的形状」不再
+                // 影响这个键，新家也不必记得补一次。
+                fields.insert(
+                    "proxy".to_string(),
+                    describe_account_proxy(Some(&record.proxy())),
+                );
+                let config = record.proxy();
+                if crate::server::core::proxies::is_rotate_config(&config) {
+                    let current = crate::server::core::proxy_rotate::peek(&config, record.id());
+                    let standby = crate::server::core::proxy_rotate::peek_standby(&config, record.id());
+                    if let Some(proxy) = fields.get_mut("proxy").and_then(Value::as_object_mut) {
+                        let current = json!(current);
+                        let standby = json!(standby);
+                        proxy.insert("currentId".to_string(), current.get("proxyId").cloned().unwrap_or(Value::Null));
+                        proxy.insert("standbyId".to_string(), standby.get("proxyId").cloned().unwrap_or(Value::Null));
+                        proxy.insert("current".to_string(), current);
+                        proxy.insert("standby".to_string(), standby);
+                    }
+                }
                 // 「需要重新登录」标记（issue #215）：上游注销了会话、refresh token
                 // 一并作废时由刷新链路落。界面据此把「刷新失败」显示成「需要重新
                 // 登录」—— 两者对用户的下一步动作完全不同（前者再点一次，后者必须
@@ -811,9 +810,11 @@ impl AccountStore {
         // 「模型来源」下拉里（界面按 `available !== false` 过滤，见 models-fetch-modal）
         // ——它去拉清单必然报「请先添加账号」，那条选项本身就是误导。
         // 现在按 `has_credentials` 如实给：这类账号在界面上显示为「未配置凭证」。
+        // **不看 `enabled`**：禁用只表示不参与转发，余额查询 / 签到 / 续期照常
+        // （见 `usage_query` 与 `billing::checkin` 的模块头）。
         public.insert(
             "available".to_string(),
-            Value::Bool(record.enabled() && record.has_credentials()),
+            Value::Bool(record.has_credentials()),
         );
         Value::Object(public)
     }
@@ -960,12 +961,133 @@ fn identifier_key_of(provider: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{json, Value};
 
-    use super::display_name_of;
+    use super::{display_name_of, fixed_pool_ids, AccountStore, StoredAccount};
+
+    #[test]
+    fn references_include_fixed_front_and_back_but_not_rotation_candidates() {
+        let accounts: Vec<_> = [
+            json!({"id":"one","enabled":false,"proxy":{"source":"pool","proxyId":"back"},"frontProxy":{"config":{"source":"pool","proxyId":"front"}}}),
+            json!({"id":"two","proxy":{"source":"rotate","all":true},"frontProxy":null}),
+            json!({"id":"three","proxy":{"source":"rotate","all":false,"proxyIds":["never-resident"]}}),
+        ].into_iter().filter_map(StoredAccount::from_value).collect();
+        assert_eq!(fixed_pool_ids(&accounts), ["front".to_string(),"back".to_string()].into_iter().collect());
+    }
 
     fn fields(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         value.as_object().cloned().unwrap_or_default()
+    }
+
+    /// Loomy / Command Code 的公开形态必须走代理描述：只回原始池引用时，
+    /// 界面拿不到 `label`，代理列会退化成「已设置」而不显示节点名。
+    #[test]
+    fn loomy_and_commandcode_public_proxy_is_described() {
+        for provider in ["loomy", "commandcode"] {
+            let account = StoredAccount::from_value(json!({
+                "id": "acct-1",
+                "provider": provider,
+                "accessToken": "should-not-leak",
+                "proxy": {"source": "pool", "proxyId": "px-9"},
+            }))
+            .expect("record");
+            let public = AccountStore::with_db(None).public_account(&account);
+            let proxy = public.get("proxy").expect("proxy key");
+            assert_eq!(proxy.get("source").and_then(Value::as_str), Some("pool"), "{provider}");
+            assert_eq!(
+                proxy.pointer("/config/proxyId").and_then(Value::as_str),
+                Some("px-9"),
+                "{provider} 的池引用身份必须保留，设置弹窗靠它回填"
+            );
+            assert_eq!(public.get("accessToken"), None, "{provider} 不能泄漏凭证本体");
+        }
+    }
+
+    /// 代理描述现在**在公共段统一注入**：任何一家自己的投影漏掉这一层都不该
+    /// 影响结果。LobsterAI / AtomCode / ModelScope 就属于「自己的 `to_*_public_account`
+    /// 只回原始配置」那一类，界面曾因此只显示「已设置」而看不到节点名。
+    #[test]
+    fn every_provider_projection_gets_a_described_proxy() {
+        for provider in ["lobsterai", "atomcode", "modelscope", "loomy", "workbuddy"] {
+            let account = StoredAccount::from_value(json!({
+                "id": "acct-2",
+                "provider": provider,
+                "proxy": {"source": "pool", "proxyId": "px-7"},
+                // `frontProxy` 落库是**扁平**配置（`proxy` 才是池引用那条），
+                // 老版本写入的 `{config:…}` 包装只出现在展示形态里。
+                "frontProxy": {"source": "pool", "proxyId": "px-8"},
+            }))
+            .expect("record");
+            let public = AccountStore::with_db(None).public_account(&account);
+            let proxy = public.get("proxy").unwrap_or(&Value::Null);
+            assert_eq!(
+                proxy.get("source").and_then(Value::as_str), Some("pool"),
+                "{provider} 的 proxy 必须是描述形态（否则界面只能显示「已设置」）"
+            );
+            assert_eq!(
+                proxy.pointer("/config/proxyId").and_then(Value::as_str), Some("px-7"),
+                "{provider} 的池引用身份不该被描述层吃掉"
+            );
+            assert_eq!(
+                public.pointer("/frontProxy/config/proxyId").and_then(Value::as_str), Some("px-8"),
+                "{provider} 的前置跳同样要带 config"
+            );
+        }
+    }
+
+    /// 禁用只表示「不参与转发」：`available` 表达的是凭证完整，不能跟着
+    /// `enabled` 变假。
+    ///
+    /// 批量余额查询与定时签到都用 `available !== false` 筛目标集合
+    /// （`usage_query::resolve_batch_targets` / `billing::checkin`），这一位一旦
+    /// 把手动禁用算进去，禁用账号就会从这两条维护链路里消失 —— 而禁用账号
+    /// 恰恰最需要它们（不参与转发，额度与签到却照旧要维护）。
+    #[test]
+    fn disabling_an_account_does_not_make_it_unavailable() {
+        for (provider, credential) in [
+            ("commandcode", json!({"accessToken": "user_abc"})),
+            ("atomcode", json!({"accessToken": "at"})),
+            ("lobsterai", json!({"accessToken": "at"})),
+            ("loomy", json!({"accessToken": "at"})),
+            ("modelscope", json!({"accessToken": "ms-abc"})),
+            ("cline-free", json!({"accessToken": "at"})),
+            // 自定义家的 provider id 形如 `custom-<hex>`；这里用一个不会与
+            // 真实提供商冲突的值 —— 形状分派按前缀走，不需要提供商记录存在
+            ("custom-demo", json!({"apiKey": "sk-demo"})),
+        ] {
+            let mut fields = credential.as_object().cloned().unwrap_or_default();
+            fields.insert("id".into(), json!(format!("{provider}-1")));
+            fields.insert("provider".into(), json!(provider));
+            fields.insert("enabled".into(), json!(false));
+            let record = StoredAccount::from_value(Value::Object(fields)).expect("record");
+            let public = AccountStore::with_db(None).public_account(&record);
+            assert_eq!(
+                public.get("available").and_then(Value::as_bool),
+                Some(true),
+                "{provider}: 禁用不该让 available 变 false（余额 / 签到 / 续期还要用）"
+            );
+            assert_eq!(
+                public.get("enabled").and_then(Value::as_bool),
+                Some(false),
+                "{provider}: 转发仍然只认 enabled"
+            );
+        }
+    }
+
+    /// 与上一条配对：没有凭证的账号必须如实报 `available: false`，否则批量
+    /// 目标会把它算进去、每轮稳定报一次「没有可用凭证」。
+    #[test]
+    fn a_record_without_credentials_is_still_unavailable() {
+        let record = StoredAccount::from_value(json!({
+            "id": "loomy-1", "provider": "loomy", "enabled": true,
+        }))
+        .expect("record");
+        let public = AccountStore::with_db(None).public_account(&record);
+        assert_eq!(
+            public.get("available").and_then(Value::as_bool),
+            Some(false),
+            "缺凭证的账号不能因为启用着就被当成可用"
+        );
     }
 
     #[test]
@@ -1006,4 +1128,19 @@ mod tests {
         let empty = fields(json!({ "provider": "raccoon" }));
         assert_eq!(display_name_of(&empty, "id-9"), "id-9");
     }
+}
+
+/// 两跳固定引用集合；兼容老版本保存的公开 config 包装。
+fn fixed_pool_ids(accounts: &[StoredAccount]) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for record in accounts {
+        let proxy = record.proxy();
+        for value in [Some(&proxy), record.get("frontProxy")].into_iter().flatten() {
+            let config = value.get("config").filter(|value| value.is_object()).unwrap_or(value);
+            if let Some(id) = crate::server::core::proxy_pool::usage::pool_reference_id(config) {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids
 }

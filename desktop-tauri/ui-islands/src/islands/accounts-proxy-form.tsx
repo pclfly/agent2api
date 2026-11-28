@@ -8,7 +8,7 @@ import {
 } from '@ui'
 import { t } from '../i18n'
 import {
-  errorMessage, esc, poolItemLabel, poolItemSelectable, shared, toast,
+  accountProxyField, errorMessage, esc, poolItemLabel, poolItemSelectable, shared, toast,
   type AccountRecord, type PoolItem,
 } from './accounts-shared'
 import { proxyPoolOptions } from './accounts-data'
@@ -38,8 +38,8 @@ export type ProxyDraft = {
   rotateIds: string[]
   /**
    * 轮询档：什么失败才换出口。
-   *   · `smart`（缺省）—— 只换与出口有关的（网络失败、403 地区封锁、按 IP 计的
-   *     429）；业务错误（模型不存在、参数不对）换出口照样失败，不换；
+   *   · `smart`（缺省）—— 通用只换传输故障或明确的 IP／地区限制；OpenCode 官方
+   *     匿名免费入口的 429 可换出口，私人 Key／Go 限额仍按账号处理；业务错误不换；
    *   · `all_errors` —— 任何上游错误都换。
    */
   failureMode: 'smart' | 'all_errors'
@@ -53,7 +53,7 @@ export type ProxyDraft = {
 /** 账号 proxy 字段 → 表单草稿（形态与后端 workbuddy-proxy.mjs 一致） */
 export function draftOfProxy(proxy: AccountRecord['proxy']): ProxyDraft {
   const source = proxy?.config?.source || proxy?.source
-  const config = proxy?.config || null
+  const config = proxy?.config || (proxy as NonNullable<AccountRecord['proxy']>['config']) || null
   const rotate = source === 'rotate'
   return {
     mode: source === 'pool' ? 'pool'
@@ -103,6 +103,45 @@ export function readProxyDraft(draft: ProxyDraft): ProxyPayload {
   }
 }
 
+/** 单跳回填到第一槽；双跳保持 frontProxy → proxy 的顺序。 */
+export function accountRouteDrafts(account: AccountRecord | null | undefined) {
+  const secondEnabled = accountProxyField(account) === 'frontProxy'
+  return {
+    first: draftOfProxy(secondEnabled ? account?.frontProxy : account?.proxy),
+    second: draftOfProxy(secondEnabled ? account?.proxy : null),
+    secondEnabled,
+  }
+}
+
+export function readAccountProxyPatch(
+  firstDraft: ProxyDraft,
+  secondDraft: ProxyDraft,
+  isCustomAccount: boolean,
+  secondEnabled = false,
+): { proxy: ProxyPayload; frontProxy?: ProxyPayload } {
+  const first = readProxyDraft(firstDraft)
+  if (!isCustomAccount) return { proxy: first }
+  if (!secondEnabled) return { proxy: first, frontProxy: null }
+  const second = readProxyDraft(secondDraft)
+  if (!first || !second) throw new Error(t('启用第二跳时必须同时配置第一跳和第二跳代理'))
+  if (firstDraft.mode === 'rotate') throw new Error(t('链式代理的第一跳不支持轮询，请选择固定代理'))
+  if (firstDraft.mode === 'custom' && firstDraft.protocol !== 'http'
+    || secondDraft.mode === 'custom' && secondDraft.protocol !== 'http') {
+    throw new Error(t('链式代理目前仅支持 HTTP CONNECT，请为两跳选择 HTTP 或 mixed 监听端口'))
+  }
+  return { proxy: second, frontProxy: first }
+}
+
+/** 测试使用已保存的上游与 TLS 设置，不能假装验证尚未保存的连接参数。 */
+export function accountRouteTestBlocked(
+  provider: { protocol?: string; baseUrl?: string; insecureTls?: boolean } | null,
+  draft: { protocol: string; baseUrl: string; insecureTls: boolean },
+): boolean {
+  return !provider || (provider.protocol || 'chat_completions') !== draft.protocol
+    || (provider.baseUrl || '').trim().replace(/\/+$/, '') !== draft.baseUrl.trim().replace(/\/+$/, '')
+    || (provider.insecureTls === true) !== draft.insecureTls
+}
+
 function clashOptionLabel(option: NonNullable<ClashProxySnapshot['options']>[number]): string {
   return `${option.name || option.uid} :${option.port}${option.profileActive === false ? t('（其他订阅，可能未生效）') : ''}${option.enabled === false ? t('（已在 Clash 中禁用）') : ''}`
 }
@@ -112,12 +151,17 @@ export function ProxyForm({
   onChange,
   idPrefix,
   allowRotate = false,
+  showTest = true,
+  ariaLabel = t('代理方式'),
 }: {
   draft: ProxyDraft
   onChange: (next: ProxyDraft) => void
   idPrefix: string
   /** 是否给出「轮询」档（默认不给：调用方要显式开启，见各调用点的说明） */
   allowRotate?: boolean
+  /** 账号链路只给一个带账号上下文的测试入口，避免单测某一跳而误报。 */
+  showTest?: boolean
+  ariaLabel?: string
 }) {
   const [testing, setTesting] = React.useState(false)
   const [testResult, setTestResult] = React.useState<React.ReactNode>(null)
@@ -274,7 +318,7 @@ export function ProxyForm({
       {/* 出网方式：档位一行。走组件库的分段控件（与添加账号弹窗同一档尺寸）——
           这里原先拿 RadioGroup 拼了一套自己的观感，跟别处的分段对不上。 */}
       <SegmentedControl<ProxyDraft['mode']>
-        aria-label={t('代理方式')}
+        aria-label={ariaLabel}
         className={DIALOG_SEG_CLASS}
         value={draft.mode}
         onValueChange={value => set({ mode: value })}
@@ -285,8 +329,8 @@ export function ProxyForm({
           // 「登录出网代理」那种一次性链路不给）
           ...(allowRotate ? [{
             value: 'rotate' as const,
-            label: t('轮询（换 IP）'),
-            title: t('逐请求轮换出口（换 IP）：上游按 IP 限流时，换一条出口往往就能过；切到哪条受故障策略与出口冷却约束'),
+            label: t('轮询（故障切换）'),
+            title: t('粘性使用当前主用节点，按故障策略切换；后台准备一个备用节点，监听端口按需开放'),
           }] : []),
           // Clash Verge 档已下线：只有现存配置还停在它上面时才补出这一项，
           // 让用户能看见当前值、并有机会改成别的（补出来就没法切走了）
@@ -363,7 +407,7 @@ export function ProxyForm({
           <p id={`${idPrefix}-failure-mode-help`} className='detail mb-2.5'>
             {draft.failureMode === 'all_errors'
               ? t('激进模式：任何 HTTP 4xx／5xx 上游错误都算一次切换候选，仍受尝试预算与出口冷却约束，不保证遍历全部节点；已经成功响应过的流不会被重放。')
-              : t('智能模式：确定性的参数或鉴权错误不遍历节点；网络失败与 HTTP 500 有限尝试，HTTP 502–504 可切换，HTTP 403 切换节点；普通 HTTP 429（含 rate_limit）换出口，明确余额或日／月配额耗尽的 429 仍按账号处理；Retry-After 冷却原出口，可立即尝试其他出口；仍受尝试预算与出口冷却约束。')}
+              : t('智能模式：通用规则仅在传输故障或明确的 IP／地区限制时切换出口，不因普通 HTTP 403／429、参数或鉴权错误遍历节点。OpenCode 官方匿名免费入口的 429 是可换出口的例外；私人 Key／Go 的限流、余额与配额仍按账号处理。切换仍受尝试预算与出口冷却约束，已成功响应的流不会重放。')}
           </p>
           {/* 「全部」是默认档：勾上 = 池里每个启用的出口轮流使用（新加的出口
               自动进轮询，不必回来改这条账号）。取消勾选才出现多选。
@@ -414,7 +458,7 @@ export function ProxyForm({
               : pool === null
                 ? t('正在读取代理列表…')
                 : pool.length
-                  ? t('每条请求换一个出口（按顺序轮流），上游看到的 IP 因此是变化的；出口的地址与端口由「网络代理」页管理')
+                  ? t('启用轮询后，后台准备主用节点和一个备用节点；优先复用已就绪端口，没有时临时开放。切换后异步补充备用，名额不足时等待旧请求结束。')
                   : t('「网络代理」页还没有出口 —— 去那里添加手动地址或同步 Clash Verge 的端点')}
           </div>
         </div>
@@ -483,12 +527,12 @@ export function ProxyForm({
         </div>
       ) : null}
 
-      <FieldGroup orientation='horizontal' className='field-row mt-3'>
+      {showTest ? <FieldGroup orientation='horizontal' className='field-row mt-3'>
         <Button variant='outline' size='sm' disabled={testing} onClick={() => void test()}>
           {testing ? t('测试中…') : t('测试出口')}
         </Button>
         <span className='detail'>{testResult}</span>
-      </FieldGroup>
+      </FieldGroup> : null}
     </div>
   )
 }

@@ -92,6 +92,16 @@ export function writePageSize(table: string, size: PageSizeChoice): void {
   } catch { /* 隐私模式等存不了就算了：本次会话内仍然生效 */ }
 }
 
+/** 用户是否给这张表存过档位（`null` = 没存过，走调用方的默认档位）。 */
+export function storedPageSize(table: string): string | null {
+  try {
+    const raw = localStorage.getItem(SIZE_KEY_PREFIX + table)
+    return raw !== null && raw.trim() !== '' ? raw.trim() : null
+  } catch {
+    return null
+  }
+}
+
 /** useClientPaging 的返回值：切片区间用**1 起的闭区间**（读数与用户口径一致） */
 export type ClientPaging = {
   size: PageSizeChoice
@@ -116,16 +126,42 @@ export type ClientPaging = {
  *
  * `total` 变化（换筛选、搜索）导致当前页越界时**自动夹回**最后一页：否则用户会
  * 停在一片空白上，还以为「没有数据」。
+ *
+ * ── autoPageAt：大表不再默认「全部」────────────────────────────
+ * 账号页的默认档位是「全部」（队列的行序本身就是数据，见 `accounts-page`）。
+ * 可账号一多（几百上千条），一次性渲染整张表会把主线程堵死 —— 实测 2400 个账号
+ * 首屏要几十秒，期间面板完全点不动。`autoPageAt` 让调用方声明「超过多少条就
+ * 别再默认全部」：**仅在用户从没选过档位时**切到 `autoPageSize`（缺省 50），
+ * 用户手动选过「全部」记录在 localStorage 里，这里绝不覆盖。
+ *
+ * 切换**不写盘**：这是「数据量大时的自动收敛」，不是用户的选择；写进去会让
+ * 账号数后来降下来时仍停在小页，还得再手动改回来。
  */
 export function useClientPaging(
   total: number,
   table: string,
-  options: { sizes?: PageSizeChoice[]; defaultSize?: PageSizeChoice } = {},
+  options: {
+    sizes?: PageSizeChoice[]
+    defaultSize?: PageSizeChoice
+    /** 超过这个条数就把默认档位从 `defaultSize` 收敛到 `autoPageSize`（0/缺省 = 不收敛） */
+    autoPageAt?: number
+    /** 自动收敛后的档位（缺省 50） */
+    autoPageSize?: PageSizeChoice
+  } = {},
 ): ClientPaging {
   const sizes = options.sizes ?? CLIENT_PAGE_SIZES
   const fallback = options.defaultSize ?? DEFAULT_PAGE_SIZE
+  const autoPageAt = options.autoPageAt ?? 0
+  const autoPageSize = options.autoPageSize ?? DEFAULT_PAGE_SIZE
   const [size, setSizeState] = React.useState<PageSizeChoice>(() => readPageSize(table, sizes, fallback))
   const [page, setPage] = React.useState(1)
+
+  React.useEffect(() => {
+    if (autoPageAt <= 0 || total < autoPageAt || size !== fallback) return
+    // 用户选过档位（含「全部」）就尊重；自动收敛只在「从未选过」时发生
+    if (storedPageSize(table) !== null) return
+    setSizeState(autoPageSize)
+  }, [autoPageAt, autoPageSize, fallback, size, table, total])
 
   const pageCount = Math.max(1, size === 'all' ? 1 : Math.ceil(total / size))
   const current = Math.min(Math.max(1, page), pageCount)

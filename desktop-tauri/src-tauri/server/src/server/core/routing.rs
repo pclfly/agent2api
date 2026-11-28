@@ -167,6 +167,11 @@ pub fn rate_limit_reset_at(account: &Value, keys: &CooldownKeys<'_>, now: i64) -
     else {
         return 0;
     };
+    // 旧版将匿名免费出口429错记到整个账号：仅对相同官方匿名+rotate身份、
+    // 明确Free usage limit reached/429读侧忽略；不改盘，也不掩盖其他账号限额。
+    if crate::server::core::providers::custom::forward::opencode_free::ignores_legacy_limit(account, limit) {
+        return 0;
+    }
     let reset_at = limit
         .get("resetAt")
         .and_then(js_number)

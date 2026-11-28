@@ -4,6 +4,7 @@ import { t } from '../../i18n'
 import { NameEyeButton } from '../accounts-panels'
 import { maskName } from '../accounts-store'
 import { numberText } from '../accounts-shared'
+import { RequestNodeSummary } from '../node-visibility-view'
 import { apiKeyRequestLabel, clientRequestLabel } from './source-filters'
 
 export type RequestEntry = {
@@ -238,6 +239,10 @@ export function RequestCell({ entry, column, namesHidden }: { entry: RequestEntr
             <span className='req-acct is-empty'
               title={t('请求在任何账号接手之前就失败了')}>—</span>
           )}
+          {/* 出口读数挂在账号格下而不是另开一列：它回答的正是「这个账号这次从哪儿
+              出去」，与上面那行账号名是同一个问题的一半；这张表的列是列设置里可拖的
+              固定集合，为一行小字加一列不划算 */}
+          <RequestNodeSummary attemptDetails={entry.attemptDetails} attempts={entry.attempts} />
         </span>
       )
     }
@@ -401,15 +406,23 @@ export function RequestCell({ entry, column, namesHidden }: { entry: RequestEntr
           <span key={key} className={`${className} is-empty`} title={t('上游没有返回积分消耗')}>—</span>
         )
       }
+      // 两种单位分得开（见 `credit-measurement` 的模块头）：`cost` 是**美元成本**
+      // （Cline / OpenRouter 的 `usage.cost`），其余是该家自己的积分。
+      // 这一列保留**完整精度** —— 单笔成本常是 0.000123 这个量级，按报表那套
+      // 两位小数会把整列抹成 `<0.01`，反而看不出差别。
+      const currency = entry.creditSource === 'cost'
+      const amount = currency ? `$${numberText(value)}` : numberText(value)
       // 预估值不能与实报显示成一个样子：前者是按 Token 折算的，后者是上游
-      // 真扣的。加 `≈` 前缀并在悬停里说明 —— 与报表页 `creditReading()` 同口径。
+      // 真扣的。加 `≈` 前缀并在悬停里说明 —— 与报表页同一条口径。
       const estimated = entry.creditSource === 'estimate'
       return (
         <span key={key} className={className}
           title={estimated
-            ? t('按 Token 估算约 {credit} 积分（上游未上报，非实际扣费）', { credit: numberText(value) })
-            : t('本次请求消耗 {credit} 积分', { credit: numberText(value) })}>
-          {estimated ? '≈' : ''}{numberText(value)}
+            ? t('按 Token 估算约 {credit} 积分（上游未上报，非实际扣费）', { credit: amount })
+            : currency
+              ? t('本次请求消耗 {credit} 美元（上游实报的成本）', { credit: amount })
+              : t('本次请求消耗 {credit} 积分', { credit: amount })}>
+          {estimated ? '≈' : ''}{amount}
         </span>
       )
     }

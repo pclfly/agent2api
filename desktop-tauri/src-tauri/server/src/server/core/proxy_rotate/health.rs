@@ -187,9 +187,14 @@ impl HealthTable {
             .get_mut(&permit.key)
             .filter(|health| health.revision == permit.revision)?;
         if !failure {
-            if health.failures > 0 {
-                self.dirty_revision = new_generation();
+            // Ordinary healthy responses share a revision. Advancing it on every
+            // header success would make another in-flight body's later transport
+            // failure invisible. Only recovery changes the revision.
+            if health.failures == 0 {
+                health.touched = now;
+                return Some(Arc::new(HealthPermit { key: permit.key.clone(), revision: health.revision, _probe: Arc::new(()) }));
             }
+            self.dirty_revision = new_generation();
             health.failures = 0;
             health.until = now;
             health.touched = now;
@@ -208,7 +213,7 @@ impl HealthTable {
         // 用 `1 << failures`（不是 `2 << failures`）：第一次失败该等 2 秒而不是
         // 4 秒 —— 偶发的一次网络抖动不该让这条出口消失 4 秒。
         let delay = Duration::from_secs(
-            (1u64 << health.failures.min(8)).min(MAX_BACKOFF_SECS),
+            (1u64 << health.failures.min(9)).min(MAX_BACKOFF_SECS),
         )
         .max(retry_after);
         health.until = now
@@ -219,6 +224,12 @@ impl HealthTable {
         health.probe = Weak::new();
         self.dirty_revision = new_generation();
         None
+    }
+
+    fn finish_checked(&mut self, permit: &HealthPermit, failure: bool, retry_after: Duration, now: Instant) -> (bool, Option<Arc<HealthPermit>>) {
+        let accepted = self.entries.get(&permit.key).is_some_and(|health| health.revision == permit.revision);
+        let next = self.finish(permit, failure, retry_after, now);
+        (accepted, next)
     }
 
     /// 不占名额地记一次失败（用于「请求已经发出去了才知道出口坏了」的场景）。
@@ -284,6 +295,7 @@ pub fn proxy_identity(proxy: &ResolvedProxy) -> String {
 }
 
 /// 健康键：`(sha256(account_id, 出口身份), origin)`。
+/// 显式准备路径传入 pool-node + front 的稳定身份，绝不使用临时监听端口。
 fn health_key(account: &str, identity: &str, origin: &str) -> (String, String) {
     (
         sha256_hex(&json!([account, identity]).to_string()),
@@ -310,7 +322,12 @@ pub fn canonical_origin(url: &str) -> Option<String> {
 /// 这是**只读**查询：不占探测名额、不改状态。给选路「先筛一遍」用，
 /// 真正的占用判定在 [`acquire`]。
 pub fn available(account: &str, proxy: &ResolvedProxy, origin: &str) -> bool {
-    let key = health_key(account, &proxy_identity(proxy), origin);
+    available_identity(account, &proxy_identity(proxy), origin)
+}
+
+pub fn available_identity(account: &str, identity: &str, origin: &str) -> bool {
+    if origin.is_empty() { return true; }
+    let key = health_key(account, identity, origin);
     let now = Instant::now();
     let table = lock_table();
     table
@@ -361,8 +378,29 @@ pub fn note_probe_failure(
 
 /// 占用一条出口。冷却中返回 `None`（调用方应换下一条候选）。
 pub fn acquire(account: &str, proxy: &ResolvedProxy, origin: &str) -> Option<HealthPermit> {
-    let key = health_key(account, &proxy_identity(proxy), origin);
+    acquire_identity(account, &proxy_identity(proxy), origin)
+}
+
+pub fn acquire_identity(account: &str, identity: &str, origin: &str) -> Option<HealthPermit> {
+    let key = health_key(account, identity, origin);
     lock_table().acquire(key, Instant::now())
+}
+
+/// Keep the new revision after header success so a later body transport failure
+/// can still fail this attempt. Clone owners share this token in PreparedRoute.
+pub fn finish_and_continue(permit: &HealthPermit, success: bool, retry_after: Duration) -> (bool, Option<Arc<HealthPermit>>) {
+    let mut table = lock_table();
+    let (accepted, next) = table.finish_checked(permit, !success, retry_after, Instant::now());
+    drop(table);
+    crate::server::core::proxy_rotate::wake();
+    // Keep persistence off the request/selection lock. No request task-local
+    // context is inherited by this health-only snapshot writer.
+    if accepted {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(persist_now);
+        }
+    }
+    (accepted, next)
 }
 
 /// 结算一次尝试（成功清零、失败退避）。
@@ -406,17 +444,18 @@ pub fn epoch() -> u64 {
 
 /// 清空全部出口冷却。返回清掉的条数与是否成功落库。
 pub fn clear_cooldowns() -> Result<ClearCooldowns, String> {
-    let (cleared, persisted) = {
+    // Same ordering as every writer: persistence lock -> short health snapshot ->
+    // database. Never hold health while waiting for SQLite or selection state.
+    let writer = persistence_lock();
+    let (cleared, payload) = {
         let mut table = lock_table();
         let cleared = table.clear_cooldowns(Instant::now());
-        let persisted = write_payload(&snapshot(&table)).is_ok();
-        drop(table);
-        (cleared, persisted)
+        (cleared, snapshot(&table))
     };
-    Ok(ClearCooldowns {
-        cleared,
-        persisted,
-    })
+    let persisted = write_payload(&payload).is_ok();
+    drop(writer);
+    crate::server::core::proxy_rotate::wake();
+    Ok(ClearCooldowns { cleared, persisted })
 }
 
 /// 清空结果（管理接口的响应形状）。
@@ -545,7 +584,15 @@ fn write_payload(payload: &Payload) -> Result<(), String> {
 }
 
 /// 立刻把当前冷却写库（失败只记一行 verbose —— 冷却本身仍在内存里生效）。
+fn persistence_lock() -> MutexGuard<'static, ()> {
+    static WRITER: Mutex<()> = Mutex::new(());
+    WRITER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn persist_now() {
+    // Snapshot AFTER taking the writer lock. Queued old writers therefore see a
+    // clear/reset that ran first, instead of overwriting it with an old payload.
+    let _writer = persistence_lock();
     let payload = {
         let table = lock_table();
         snapshot(&table)
@@ -697,6 +744,23 @@ mod tests {
             !table.entries.contains_key(&key),
             "清空之后不该被在途结论恢复"
         );
+    }
+
+    #[test]
+    fn clear_rejects_old_finish_for_both_health_and_selection_avoidance() {
+        let mut table = HealthTable::default();
+        let now = Instant::now();
+        let key = ("reset-test-owner".into(), "https://reset-test.invalid".into());
+        let old = table.acquire(key, now).unwrap();
+        table.clear_cooldowns(now);
+        // The public route caller uses this exact accepted flag to guard its
+        // preparation avoid/promotion update, not just SQLite health state.
+        let (accepted, _) = table.finish_checked(&old, true, Duration::ZERO, now);
+        let mut preparation_avoid = Vec::new();
+        if accepted { preparation_avoid.push("old-node"); }
+        assert!(!accepted);
+        assert!(preparation_avoid.is_empty());
+        assert!(table.entries.is_empty());
     }
 
     #[test]

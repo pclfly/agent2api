@@ -22,18 +22,38 @@ export type { LimiterGroup } from './accounts-limiter-types'
 
 /* ─── 后端账号形态（只列本页读到的字段，其余按 unknown 收）───── */
 
+/** 只读轮询节点摘要；按需节点可以没有常驻监听端口。 */
+export type ProxyNodeSummary = {
+  proxyId?: string
+  id?: string
+  label?: string
+  name?: string
+  protocol?: string
+  host?: string
+  port?: number | null
+  onDemand?: boolean
+}
+
 /** 出网代理配置（与后端 workbuddy-proxy.mjs 的形状一致） */
 export type ProxyConfig = {
   /** 旧版平铺形状里的 source；新版在 config.source 下，两处都读 */
   source?: string
   label?: string
-  /** 解析失败的原因：转发时回退直连，界面上整格标红 */
+  /** 解析失败时关闭本次链路，绝不回退直连。 */
   error?: string
+  current?: ProxyNodeSummary | null
+  standby?: ProxyNodeSummary | null
   /**
    * 轮询档（`source === 'rotate'`）的展示读数：候选条数与其中可用的条数
    * （后端 `proxy_rotate::summary`）。
    */
-  rotate?: { all?: boolean; total?: number; usable?: number } | null
+  currentId?: string | null
+  standbyId?: string | null
+  rotate?: {
+    all?: boolean; total?: number; usable?: number
+    current?: ProxyNodeSummary | null; standby?: ProxyNodeSummary | null
+    currentId?: string | null; standbyId?: string | null
+  } | null
   config?: {
     source?: string
     listenerUid?: string
@@ -262,10 +282,19 @@ export type AccountRecord = {
   expiresAt?: number
   source?: string
   proxy?: ProxyConfig | null
+  /** 双跳链路为 frontProxy → proxy；单跳只使用 proxy。 */
+  frontProxy?: ProxyConfig | null
   rateLimits?: Record<string, RateLimitInfo>
   upstreamCooldownUntil?: number | null
   upstreamBlockedReason?: string
   [key: string]: unknown
+}
+
+/** 快捷代理列只编辑当前第一跳，不覆盖双跳的后置出口。 */
+export function accountProxyField(account: AccountRecord | null | undefined): 'proxy' | 'frontProxy' {
+  const front = account?.frontProxy
+  const source = front?.config?.source || front?.source
+  return source && source !== 'direct' ? 'frontProxy' : 'proxy'
 }
 
 export type HiddenAccountReason = 'not_installed' | 'pack_disabled' | 'provider_disabled' | 'not_loaded'
@@ -390,12 +419,15 @@ export type AccountsBridge = {
     durationMs?: unknown
     error?: string
   } | null | undefined>
-  testProxy(payload: { proxy: unknown }): Promise<{
+  testProxy(payload: { proxy: unknown; frontProxy?: unknown; accountId?: string }): Promise<{
     success?: boolean
     status?: unknown
     ip?: string
     durationMs?: unknown
     error?: string
+    targetUrl?: string
+    tlsVerification?: string
+    chained?: boolean
   } | null | undefined>
   switchAccount(id: string): Promise<{ changed?: boolean } | null | undefined>
   refreshAccountToken(id: string): Promise<unknown>
@@ -434,6 +466,9 @@ export type PoolItem = ProxyUsage & {
   port?: number | null
   resolved?: { protocol?: string; host?: string; port?: number | null; label?: string } | null
   resolveError?: string | null
+  /** 订阅节点运行时按需开放，不要求常驻端口。 */
+  onDemand?: boolean
+  listenerState?: string | null
   /** 来源侧是否启用（Clash 镜像值 / 订阅与手动条目恒为 true） */
   sourceEnabled?: boolean
   /** 本页额外禁用（只出现在 Clash 条目上；`enabled` 已经把它算进去了） */
@@ -470,9 +505,11 @@ export function poolItemAddress(item: PoolItem): string {
 
 export function poolItemLabel(item: PoolItem): string {
   const name = item.name || item.id
+  const onDemand = item.gone !== true && (item.listenerState === 'on-demand'
+    || item.onDemand === true && !item.resolved?.port && !item.port)
   const parts = [
     item.source === 'clash' ? 'Clash Verge' : '',
-    item.resolveError ? t('解析失败') : poolItemAddress(item),
+    onDemand ? t('按需') : item.resolveError ? t('解析失败') : poolItemAddress(item),
     // 两种「不可选」分开措辞：一个在 Clash 里改，一个是节点真的没了
     item.gone === true ? t('订阅里已移除') : '',
     item.source === 'clash' && item.sourceEnabled === false ? t('已在 Clash 中禁用') : '',
@@ -549,9 +586,10 @@ export type SharedWindow = {
       id: string; name?: string; protocol?: string; baseUrl?: string
       /** 客户端形态伪装（'' / 'opencode'）：账号设置弹窗的「提供商」段读它做初值 */
       clientEmulation?: string
+      insecureTls?: boolean
     } | null | undefined>
     update?: (patch: {
-      id: string; name: string; protocol: string; baseUrl: string; clientEmulation?: string
+      id: string; name: string; protocol: string; baseUrl: string; clientEmulation?: string; insecureTls?: boolean
     }) => Promise<unknown>
     remove?: (id: string) => Promise<boolean>
   }

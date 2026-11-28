@@ -1732,7 +1732,9 @@ pub fn shim_js() -> &'static str {
       var body = {};
       if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
         if (typeof payload.id === 'string' && payload.id) body.id = payload.id;
-        else if (Object.prototype.hasOwnProperty.call(payload, 'proxy')) body.proxy = payload.proxy;
+        if (typeof payload.accountId === 'string' && payload.accountId) body.accountId = payload.accountId;
+        if (Object.prototype.hasOwnProperty.call(payload, 'proxy')) body.proxy = payload.proxy;
+        if (Object.prototype.hasOwnProperty.call(payload, 'frontProxy')) body.frontProxy = payload.frontProxy;
       }
       return call('POST', '/api/proxies/test', body);
     },

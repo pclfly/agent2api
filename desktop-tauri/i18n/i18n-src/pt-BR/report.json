@@ -50,6 +50,7 @@
   "总请求数": "Total de requisições",
   "成功率 {rate}": "Taxa de sucesso {rate}",
   "成功请求数": "Requisições bem-sucedidas",
+  "成本 {value}": "Custo {value}",
   "所选范围内暂无请求": "Sem requisições no período selecionado",
   "所选范围内每个提供商各消耗了多少 Token，按 Token 用量从多到少排。同一个模型名可能有多家都能提供，网关按设置页「转发路由」的优先级依次尝试，所以占比也反映了实际落到谁身上。百分比按本区间的总 Token 数算（这一块只看用量，请求次数与成功率在概览卡片里）。「未知」是指那批请求没记下承载它的提供商 —— 主要是记录提供商这个功能上线之前的旧明细，其次是请求在选定上游之前就失败了（请求体非法、模型不存在、没有可用账号）。这一维与账号那一维不同：旧明细里根本没有「哪家承载」的信息（早期版本只有单一上游，但那是配置事实而非逐条记录），所以无法回算，旧数据会一直留在「未知」里；此后新产生的请求都会记上具体的提供商。": "Quanto cada provedor consumiu de Token no período selecionado, ordenado do maior para o menor uso de Token. Como um mesmo nome de modelo pode ser oferecido por vários provedores, o gateway tenta na ordem de prioridade definida em “Roteamento de encaminhamento” na página de configurações, então a proporção também reflete para quem as requisições realmente foram. A porcentagem é calculada sobre o total de Tokens do período (este bloco considera apenas o uso; contagem de requisições e taxa de sucesso ficam nos cartões de visão geral). “Desconhecido” refere-se às requisições que não registraram o provedor que as atendeu — principalmente detalhes antigos, anteriores ao lançamento do recurso de registro de provedor, e também requisições que falharam antes de escolher o upstream (corpo da requisição inválido, modelo inexistente, nenhuma conta disponível). Esta dimensão difere da dimensão de conta: os detalhes antigos simplesmente não têm a informação de “quem atendeu” (versões iniciais tinham apenas um upstream, mas isso era um fato da configuração, não um registro por requisição), por isso não é possível recalculá-los, e os dados antigos permanecerão em “Desconhecido”; daqui em diante, toda requisição nova registra o provedor específico.",
   "所选范围内每个提供商各消耗了多少 Token，按用量从多到少排，扇区角度即占比。同一个模型名可能有多家都能提供，网关按设置页「转发路由」的优先级依次尝试，所以占比也反映了实际落到谁身上。中心是这一维的合计（等于概览里的总 Token），右侧每行给出该提供商的 Token 用量与百分比。「未知」是指那批请求没记下承载它的提供商 —— 主要是记录提供商这个功能上线之前的旧明细，其次是请求在选定上游之前就失败了。": "Quanto cada provedor consumiu de Token no período selecionado, ordenado do maior para o menor uso, com o ângulo do setor representando a proporção. Como um mesmo nome de modelo pode ser oferecido por vários provedores, o gateway tenta na ordem de prioridade definida em “Roteamento de encaminhamento” na página de configurações, então a proporção também reflete para quem as requisições realmente foram. O centro é o total desta dimensão (igual ao total de Tokens da visão geral) e, à direita, cada linha mostra o uso de Token e a porcentagem daquele provedor. “Desconhecido” refere-se às requisições que não registraram o provedor que as atendeu — principalmente detalhes antigos, anteriores ao lançamento do recurso de registro de provedor, e também requisições que falharam antes de escolher o upstream.",
@@ -90,6 +91,10 @@
   "活跃天数": "Dias ativos",
   "活跃热力图": "Mapa de calor de atividade",
   "积分 {value}": "Crédito {value}",
+  "积分消耗": "Créditos consumidos",
+  "积分消耗：": "Créditos consumidos: ",
+  "积分消耗：{value}": "Créditos consumidos: {value}",
+  "积分消耗：这条记录没有积分读数": "Créditos consumidos: nenhuma leitura registrada para esta linha",
   "管理": "",
   "累计请求 {n} 条": "{n} requisições no total",
   "结束日期": "Data final",
@@ -119,6 +124,5 @@
   "还没有请求记录": "",
   "连续天数": "",
   "（{measured}/{successful} 条有读数）": " ({measured}/{successful} requisições com leitura)",
-  "（含预估值）": " (inclui estimativa)",
-  "积分消耗": "Créditos consumidos"
+  "（含预估值）": " (inclui estimativa)"
 }

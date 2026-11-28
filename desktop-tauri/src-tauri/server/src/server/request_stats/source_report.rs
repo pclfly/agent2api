@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::record::{DailyEntry, ModelAccum, RequestEntry};
+use super::record::{CreditTotals, DailyEntry, ModelAccum, RequestEntry};
 use super::source::{ApiKeyAccum, ApiKeyIdentity, ClientAccum, UsageAccum};
 use super::report::{model_breakdown_json, model_stat_key, push_model_accum, safe_rate};
 
@@ -58,6 +58,10 @@ pub(super) fn fold_sources(day: &mut DailyEntry, item: &RequestEntry) {
         models: vec![ModelAccum {
             model: model_stat_key(&item.model, &item.upstream_model).to_string(),
             requests: 1, tokens: item.total_tokens,
+            // 这一份是**来源维度**（客户端 / Key 的模型构成）的明细副本，与报表的
+            // 模型维度不是同一个累加器：计费读数不在这里累计 —— 同一笔积分在
+            // 两个维度各算一遍，合计时就会翻倍
+            billing: CreditTotals::default(),
         }],
     });
 }

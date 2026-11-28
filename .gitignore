@@ -29,6 +29,15 @@ prototype/
 /run-server.bat
 /start-plugin-server.bat
 /start-plugin-server.ps1
+/start-server.bat
+/start-server.ps1
+/start-server-tray.ps1
+/start-server-tray.vbs
+# 托盘模式的运行日志（源码目录旁，和上面的脚本同源，不入库）
+/start-log.txt
+/start-log.txt.1
+/start-server.out.log
+/start-server.out.log.1
 # 改脚本前留的时间戳备份
 *.bak-[0-9]*
 /rollback-local-scripts.sh

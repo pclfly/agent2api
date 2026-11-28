@@ -127,7 +127,14 @@ function AccountsPage() {
    * 「哪个可见组」锚点（被分掉的组看不见），所以它进了锁的判据；组内行不受它
    * 限制 —— 落点按可见行换算（见 onDrop），当前页里照常拖得动。
    */
-  const paging = useClientPaging(shown.length, 'accounts', { defaultSize: 'all' })
+  const paging = useClientPaging(shown.length, 'accounts', {
+    // 账号是队列，行序本身就是数据：默认「全部」让用户一眼看完整条队列。
+    // 但几百上千条时整表渲染会把主线程堵住（实测 2400 条首屏几十秒），
+    // 所以超过 100 条、且用户从没选过档位时自动收敛到每页 50 条；
+    // 用户在页脚选回「全部」后会被记住，不再自动切换（见 useClientPaging）。
+    defaultSize: 'all',
+    autoPageAt: 100,
+  })
   const pageRows = paging.paged ? paging.slice(shown) : shown
   /** 整组允许仅按启用状态筛选；其他筛选或分页仍锁定，组内行不受筛选限制。 */
   const groupFilterLocked = store.filter.provider !== 'all'

@@ -7,88 +7,44 @@
  * 放进同一个快照会让「每次测个代理就把订阅列表整份重拉」—— 订阅刷新是
  * 网络请求（部分订阅要拉几十 KB），不该被无关动作带着跑。
  *
- * ── 形状按**实际响应**定，不是按旧界面猜 ──────────────────────
- * `GET /api/subscriptions` → `{items, kernel}`：
- *
- *   items[]: {id, name, kind, url, fileName, enabled, nodeCount,
- *             createdAt, updatedAt}
- *   kernel:  {installed, running, version, asset, kernelDir, kernelDirDefault,
- *             listenerCount, controllerPort, testPort, halted, lastError,
- *             download: {state, received, total, error}, downloadProxy,
- *             providerSync: {"<subId>": {at, count, name}}}
- *
- * 这几个字段与旧版订阅界面的假设**已经分叉**：旧界面没有 `nodeCount`（它按
- * 内核同步结果现算），而本版的 `nodeCount` 由后端按 `providerSync` 直接给出。
- * 照抄旧界面会显示 0 —— 所以这里按真形状写。
+ * ── 状态层只做胶水，判据在 proxies-sub-kernel ──────────────────
+ * 回包形状（`{items, kernel}` 与「内核本体」两种）、内核动作的终态谓词
+ * 与轮询节奏都集中在 `./proxies-sub-kernel`（无副作用、无 i18n、无 fetch，
+ * 可在 Node 单测里直接加载）；这里只做「发请求 + 把判据结果落进快照」。
+ * 旧版把「认回包形状」与「看懂内核动作」都摊在状态层里，还只认了
+ * `{items, kernel}` 一种形状 —— 内核动作（启停 / 下载 / 删除）的回包是
+ * 内核本体、没有 `kernel` 字段，整份被丢弃，页面停在投命令前的旧状态，
+ * 用户只能关弹窗重开或点「刷新列表」补上。这正是「启动、停止内核时
+ * 页面没及时更新」的根因（另一半是启停为异步投命令，必须短轮询收敛）。
  */
 
 import { t } from '../i18n'
+import {
+  downloadPercent,
+  emptySnapshot,
+  isKernelAction,
+  kernelPhase,
+  kernelWatchTimeout,
+  mergePayload,
+  normalizeKernel,
+  watchDone,
+  type KernelStatus,
+  type SubscriptionItem,
+  type SubscriptionSnapshot,
+} from './proxies-sub-kernel'
+
+export {
+  downloadPercent,
+  kernelPhase,
+  watchDone,
+  type KernelStatus,
+  type SubscriptionItem,
+  type SubscriptionSnapshot,
+} from './proxies-sub-kernel'
 
 const BASE = '/api/subscriptions'
 
-/** 一条订阅（形状见模块头）。 */
-export type SubscriptionItem = {
-  id: string
-  name: string
-  /** `url` = 链接订阅；`file` = 本地配置文件 */
-  kind: string
-  url: string
-  fileName: string
-  /** 节点名过滤词（空格 / 逗号分隔；空串 = 不过滤）。命中的节点不进内核、不进代理池 */
-  exclude: string
-  enabled: boolean
-  /** 本轮内核同步到的节点数（0 = 没拉到 / 还没同步） */
-  nodeCount: number
-  createdAt: number
-  updatedAt: number
-}
-
-/** 内核下载进度。 */
-export type KernelDownload = {
-  /** `idle` / `downloading` / `done` / `failed` */
-  state: string
-  received: number
-  total: number
-  error: string | null
-}
-
-/** 内核状态（形状见模块头）。 */
-export type KernelStatus = {
-  installed: boolean
-  running: boolean
-  version: string
-  asset: string
-  kernelDir: string
-  kernelDirDefault: string
-  listenerCount: number
-  controllerPort: number | null
-  testPort: number | null
-  /** 用户显式停过（`halted` = 不自动拉起） */
-  halted: boolean
-  lastError: string | null
-  download: KernelDownload
-  /** 每个订阅最近一次同步的结果 */
-  providerSync: Record<string, { at: number; count: number; name: string }>
-}
-
-export type SubscriptionSnapshot = {
-  status: 'idle' | 'loading' | 'ready' | 'error'
-  error: string
-  items: SubscriptionItem[]
-  kernel: KernelStatus | null
-  /** 正在提交的动作（禁用按钮用；空串 = 空闲） */
-  busy: string
-}
-
-const empty: SubscriptionSnapshot = {
-  status: 'idle',
-  error: '',
-  items: [],
-  kernel: null,
-  busy: '',
-}
-
-let snapshot: SubscriptionSnapshot = empty
+let snapshot: SubscriptionSnapshot = emptySnapshot
 const listeners = new Set<() => void>()
 
 export function subscribe(listener: () => void): () => void {
@@ -130,65 +86,70 @@ export async function loadSubscriptions(): Promise<void> {
       return
     }
     const payload = await response.json()
-    applyPayload(payload?.data ?? payload)
+    applyPayload((payload as { data?: unknown } | null)?.data ?? payload)
   } catch (error) {
     patch({ status: 'error', error: t('读取订阅失败：{error}', { error: String(error) }) })
   }
 }
 
-/** 把 `{items, kernel}` 或写接口的 `{items}` 应用进快照。 */
-function applyPayload(data: unknown): void {
-  if (!data || typeof data !== 'object') {
-    patch({ status: 'error', error: t('订阅响应形状不对') })
-    return
-  }
-  const object = data as Record<string, unknown>
-  const items = Array.isArray(object.items)
-    ? (object.items as SubscriptionItem[]).map(normalizeItem)
-    : snapshot.items
-  // kernel 只有整份读（GET /）才带；写接口的回包里没有它 —— 那时保留旧值
-  const kernel = object.kernel && typeof object.kernel === 'object'
-    ? normalizeKernel(object.kernel as Record<string, unknown>)
-    : snapshot.kernel
-  patch({ status: 'ready', error: '', items, kernel })
+/**
+ * 把一次回包并入快照（`{items, kernel}` 与「内核本体」两种形状，
+ * 详见 `./proxies-sub-kernel` 的 `mergePayload`）。
+ */
+export function applyPayload(data: unknown): void {
+  snapshot = mergePayload(snapshot, data)
+  listeners.forEach(listener => listener())
 }
 
-function normalizeItem(raw: SubscriptionItem): SubscriptionItem {
-  return {
-    id: String(raw?.id ?? ''),
-    name: String(raw?.name ?? ''),
-    kind: String(raw?.kind ?? 'url'),
-    url: String(raw?.url ?? ''),
-    fileName: String(raw?.fileName ?? ''),
-    exclude: String(raw?.exclude ?? ''),
-    enabled: raw?.enabled !== false,
-    nodeCount: Number(raw?.nodeCount) || 0,
-    createdAt: Number(raw?.createdAt) || 0,
-    updatedAt: Number(raw?.updatedAt) || 0,
-  }
-}
+/**
+ * 内核动作发出后页面收敛的短轮询。
+ *
+ * ── 为什么是短轮询而不是等接口回包 ──────────────────────────
+ * 启停 / 下载 / 删除在后端只是「往命令队列投一条、立刻回当刻快照」：队列
+ * 是串行的，真正执行（重建配置、spawn 内核、轮询拉节点）要几秒到几十秒，
+ * 响应返回时 worker 多半还没开始。等不到 worker 落状态就解锁按钮、解除
+ * busy，页面就是停在投命令前那份旧状态 —— 用户看到的正是「点了没反应」。
+ *
+ * 所以内核动作（启动 / 重启 / 停止 / 下载 / 删除）发出后，这里每秒查一次
+ * 内核状态，直到落到这次动作的终态（`watchDone`）或超时；`busy` 从请求
+ * 发出起一直留到收敛完，弹窗按钮在这段时间里继续禁用 —— worker 还在
+ * 执行时用户没法重复点，也就不会往队列里堆几条重复的 Restart。
+ *
+ * 只在内核动作上挂这个短轮询：订阅增删改也投重启命令，但它们的回包是
+ * `{items, kernel}` 整份，列表已经当场刷新；节点数与同步时刻靠下一次
+ * `GET`（关弹窗重开 / 点「刷新列表」）补上即可，不值得为每一次改名都
+ * 让页面 busy 几十秒。
+ */
+const KERNEL_WATCH_POLL_MS = 1000
 
-function normalizeKernel(raw: Record<string, unknown>): KernelStatus {
-  const download = (raw.download ?? {}) as Record<string, unknown>
-  return {
-    installed: raw.installed === true,
-    running: raw.running === true,
-    version: String(raw.version ?? ''),
-    asset: String(raw.asset ?? ''),
-    kernelDir: String(raw.kernelDir ?? ''),
-    kernelDirDefault: String(raw.kernelDirDefault ?? ''),
-    listenerCount: Number(raw.listenerCount) || 0,
-    controllerPort: typeof raw.controllerPort === 'number' ? raw.controllerPort : null,
-    testPort: typeof raw.testPort === 'number' ? raw.testPort : null,
-    halted: raw.halted === true,
-    lastError: raw.lastError ? String(raw.lastError) : null,
-    download: {
-      state: String(download.state ?? 'idle'),
-      received: Number(download.received) || 0,
-      total: Number(download.total) || 0,
-      error: download.error ? String(download.error) : null,
-    },
-    providerSync: (raw.providerSync ?? {}) as KernelStatus['providerSync'],
+/** 在一次内核动作之后短轮询内核状态，直到收敛或超时。 */
+async function watchKernel(action: string, startedAt: number): Promise<void> {
+  const timeout = kernelWatchTimeout(action)
+  for (;;) {
+    await new Promise<void>(resolve => {
+      window.setTimeout(resolve, KERNEL_WATCH_POLL_MS)
+    })
+    if (Date.now() - startedAt > timeout) break
+    // 轻量探测：只读内核状态而非整份列表（把订阅 `items` 一起重拉会
+    // 让每轮轮询变成一次重复网络请求）。
+    let kernel: KernelStatus | null = null
+    try {
+      const response = await panel('/kernel')
+      if (!response.ok) return
+      const payload = await response.json().catch(() => null)
+      const data = (payload as { data?: unknown } | null)?.data ?? payload
+      if (data && typeof data === 'object') {
+        kernel = normalizeKernel(data as Record<string, unknown>)
+        // 只收敛内核字段，不顺带改订阅列表
+        patch({ status: 'ready', kernel })
+      }
+    } catch {
+      // 单次探测失败不终止（worker 还在跑时管理面也可能很忙）；
+      // 真连不上时超时兜底走开，页面保持上一轮读数可用按钮重试。
+      if (Date.now() - startedAt > timeout) return
+      continue
+    }
+    if (watchDone(action, kernel)) return
   }
 }
 
@@ -199,6 +160,7 @@ async function mutate(
   body?: unknown,
 ): Promise<{ ok: boolean; error?: string }> {
   patch({ busy: action })
+  const startedAt = Date.now()
   try {
     const response = await panel(path, {
       method: 'POST',
@@ -206,10 +168,21 @@ async function mutate(
     })
     const payload = await response.json().catch(() => null)
     if (!response.ok) {
-      const message = payload?.error || payload?.data?.error || t('操作失败（HTTP {code}）', { code: response.status })
+      const message = (payload as { error?: unknown; data?: { error?: unknown } } | null)?.error
+        || (payload as { data?: { error?: unknown } } | null)?.data?.error
+        || t('操作失败（HTTP {code}）', { code: response.status })
       return { ok: false, error: String(message) }
     }
-    applyPayload(payload?.data ?? payload)
+    applyPayload((payload as { data?: unknown } | null)?.data ?? payload)
+    // 内核动作（启停 / 下载 / 删除 / 取消）是异步投命令：响应返回时
+    // worker 还没落状态，必须继续盯着直到收敛 —— 否则停在旧状态上，
+    // 就是「启动、停止内核时页面没及时更新」。
+    if (isKernelAction(action)) {
+      await watchKernel(action, startedAt)
+      // 收敛后一次整份刷新补上节点数 / 监听器等随内核走的读数（探测只
+      // 收敛了内核字段）；失败不影响本次结果判断。
+      await loadSubscriptions()
+    }
     return { ok: true }
   } catch (error) {
     return { ok: false, error: String(error) }
@@ -294,7 +267,7 @@ export async function decodeSubscriptionQr(image: string): Promise<{ ok: boolean
     if (!response.ok) {
       return { ok: false, error: String(payload?.error || t('识别失败')) }
     }
-    const url = payload?.data?.url ?? payload?.url ?? ''
+    const url = (payload as { data?: { url?: unknown } } | null)?.data?.url ?? (payload as { url?: unknown } | null)?.url ?? ''
     return url ? { ok: true, url: String(url) } : { ok: false, error: t('二维码里没有订阅链接') }
   } catch (error) {
     return { ok: false, error: String(error) }
@@ -323,18 +296,4 @@ export function stopKernel(): Promise<{ ok: boolean; error?: string }> {
 
 export function removeKernel(): Promise<{ ok: boolean; error?: string }> {
   return mutate('remove', '/kernel/remove')
-}
-
-/** 内核下载进度百分比（`0` 时调用方显示「准备中」而不是 0%）。 */
-export function downloadPercent(kernel: KernelStatus | null): number {
-  const total = kernel?.download.total ?? 0
-  const received = kernel?.download.received ?? 0
-  if (!total) return 0
-  return Math.min(100, Math.max(0, Math.round((received / total) * 100)))
-}
-
-/** 内核三态：未安装 / 已停止 / 运行中。 */
-export function kernelPhase(kernel: KernelStatus | null): 'missing' | 'stopped' | 'running' {
-  if (!kernel?.installed) return 'missing'
-  return kernel.running ? 'running' : 'stopped'
 }

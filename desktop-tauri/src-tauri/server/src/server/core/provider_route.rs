@@ -13,24 +13,9 @@
 //! 的真实出口 IP 暴露给上游。所以这里用 `ProxyResolution` 显式区分失败。
 //!
 //!
-//! ── 本模块在 v3.4.0 架构里**没有调用点**（这是有意的）──────────
-//! 新版把签到 / 余额 / 目录 / 续期整体交给提供商插件执行，宿主侧不再自己
-//! 发这些维护请求（唯一残留的保活链只做记账，不出网）。所以「维护链路必须
-//! 走账号配置的出口」这条保证**换了载体**：
-//!
-//! ```text
-//! 宿主 plugin_account()  →  {state:"failed", message}
-//!   → 插件 StoreProxy::Failed
-//!   → 插件 proxy_util::resolve_account_proxy 返回 Failed
-//!   → 各家的维护请求直接报错（不回退直连）
-//! ```
-//!
-//! 也就是说：**严格的语义留在了宿主的代理解析里，执行侧搬到了插件**。
-//! 本模块保留为契约参考（宿主将来若重新承担维护链路，直接用这里的
-//! `resolve` / `client` / `send_json`，不要另写一份）。
-//!
-//! 判据：给本模块加调用点之前先确认「宿主真的在发维护请求」；否则加了也
-//! 只是把死代码变成更复杂的死代码。
+//! 宿主的自定义余额/目录与插件账号投影共用这里的严格路由构造。
+//! 动态轮询必须走异步 custom_client/宿主prepare并持有租约到正文读取结束；
+//! 同步 resolve 只负责固定出口，不允许同步轮询取节点后丢弃租约。
 //! ── 未配置代理 = 直连 ───────────────────────────────────────
 //! 返回 `Ok(None)` 是**明确的直连**（`client` 会给 `no_proxy` 客户端），
 //! 不跟随 `HTTPS_PROXY` 等环境变量 —— 维护请求的出口必须由账号配置决定。
@@ -39,7 +24,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::server::core::{egress, proxy_chain, proxies};
+use crate::server::core::{egress, proxies};
 use crate::server::core::proxies::{ProxyResolution, ResolvedProxy};
 use crate::server::errors::GatewayError;
 
@@ -89,8 +74,12 @@ fn resolve_field(
     else {
         return Ok(None);
     };
-    let is_rotate = proxies::is_rotate_config(config);
-    let config = if is_rotate { config } else { &normalized };
+    if normalized.get("source").and_then(Value::as_str) == Some("direct") { return Ok(None); }
+    // 同步解析不得使用轮询take后立即丢弃临时节点lease。
+    if proxies::is_rotate_config(config) {
+        return Err(GatewayError::with_status(502, "轮询出口需要异步准备，未回退直连"));
+    }
+    let config = &normalized;
     let resolution = match sticky {
         Some(key) => proxies::resolve_account_proxy_rotating(Some(config), key),
         None => proxies::resolve_account_proxy(Some(config)),
@@ -131,16 +120,40 @@ pub fn resolve(record: &Value) -> Result<Option<ResolvedProxy>, GatewayError> {
 ///
 /// 与 `egress::try_client_for_with_tls` 同一份缓存与超时；`None` 出口时
 /// 仍是显式 `no_proxy` 的客户端。
-pub fn client(record: &Value, _accept_any_cert: bool) -> Result<Arc<reqwest::Client>, GatewayError> {
-    let provider = record.get("provider").and_then(Value::as_str).unwrap_or("");
-    let label = label_of(provider);
-    // 这里只给「已解析好的单跳/两跳中转」，两跳的中转在 `resolve` 里已经建好，
-    // 所以直接走 `client_for`（构造失败由它内部兜底成直连客户端）。
-    //
-    // 注意：本函数**不**回退直连 —— 走到这里的 record 已经过 `resolve`，
-    // 代理配错会先在那里报错。
+pub fn client(record: &Value, accept_any_cert: bool) -> Result<Arc<reqwest::Client>, GatewayError> {
     let route = resolve(record)?;
-    Ok(egress::client_for(route.as_ref()))
+    egress::try_client_for_with_tls(route.as_ref(), accept_any_cert)
+        .map_err(|reason| GatewayError::with_status(502, format!("维护出口创建失败：{reason}")))
+}
+
+/// 自定义余额/目录共用出口构造。调用者必须把返回的 prepared route 保持到
+/// 响应正文读完，动态节点租约不能在收到响应头时提前释放。
+pub async fn custom_client(
+    credential: &crate::server::core::account_store::custom_accounts::CustomCredential,
+    origin: &str,
+    accept_any_cert: bool,
+) -> Result<(Arc<reqwest::Client>, Option<super::proxy_rotate::PreparedRoute>), GatewayError> {
+    if let Some(error) = &credential.proxy_error {
+        return Err(GatewayError::with_status(502, format!("账号出口不可用，已停止维护请求：{error}")));
+    }
+    if credential.front_proxy_config.as_ref().is_some_and(proxies::is_rotate_config) {
+        return Err(GatewayError::with_status(400, "frontProxy 不支持轮询出口"));
+    }
+    let prepared = match credential.proxy_config.as_ref().filter(|config| proxies::is_rotate_config(config)) {
+        Some(config) => Some(super::proxy_rotate::prepare_for_request(
+            &credential.account_id, config, credential.front_proxy.as_ref(), origin,
+            &std::collections::HashSet::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(20),
+        ).await.map_err(|error| GatewayError::with_status(502, error.to_string()))?),
+        None => None,
+    };
+    let (back, front) = match prepared.as_ref() {
+        Some(route) => (Some(&route.proxy), route.front.as_ref()),
+        None => (credential.proxy.as_ref(), credential.front_proxy.as_ref()),
+    };
+    let client = egress::resolved_route_client(back, front, false, "", &[], accept_any_cert)
+        .map_err(|reason| GatewayError::with_status(502, format!("维护出口创建失败：{reason}")))?;
+    Ok((Arc::new(client), prepared))
 }
 
 /// 发一次 JSON 控制面请求：出口由账号记录决定，客户端构造失败直接报错。
@@ -193,33 +206,8 @@ pub fn chain(
     back: Option<ResolvedProxy>,
     front: Option<ResolvedProxy>,
 ) -> Result<Option<ResolvedProxy>, GatewayError> {
-    egress::validate_account_route(back.as_ref(), front.as_ref())
-        .map_err(|reason| GatewayError::with_status(400, format!("代理配置无效：{reason}")))?;
-    let Some(front) = front else { return Ok(back) };
-    let Some(back) = back else {
-        return Err(GatewayError::with_status(
-            400,
-            "frontProxy 需要同时配置 proxy（第二跳代理）",
-        ));
-    };
-    let endpoint = proxy_chain::chain_endpoint(&front, &back)
-        .ok_or_else(|| GatewayError::with_status(502, "两跳代理链建立失败，已停止请求"))?;
-    let address: std::net::SocketAddr = endpoint
-        .local_addr
-        .parse()
-        .map_err(|_| GatewayError::with_status(502, "代理链本地端点无效"))?;
-    if !address.ip().is_loopback() || address.port() == 0 {
-        return Err(GatewayError::with_status(502, "代理链必须使用有效的本机端点"));
-    }
-    Ok(Some(ResolvedProxy {
-        source: "custom".to_string(),
-        protocol: "http".to_string(),
-        host: address.ip().to_string(),
-        port: Some(address.port()),
-        username: String::new(),
-        password: String::new(),
-        label: endpoint.label,
-    }))
+    egress::effective_route_proxy(back.as_ref(), front.as_ref())
+        .map_err(|reason| GatewayError::with_status(502, format!("代理链不可用：{reason}")))
 }
 
 /// 会话形态（`session.proxy` 已解析 + `session.frontProxy` 原始配置）的出口。
@@ -246,7 +234,7 @@ pub fn from_session(session: &Value) -> Result<Option<ResolvedProxy>, GatewayErr
                     format!("frontProxy 不可用，已停止请求（不回退直连）：{reason}"),
                 ))
             }
-            None => None,
+            None => return Err(GatewayError::with_status(502, "frontProxy 已配置但没有可用出口")),
         },
     };
     chain(back, front)

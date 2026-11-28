@@ -558,6 +558,11 @@ fn stored_attempt_details(list: &[usage::AttemptDetail]) -> Vec<AttemptDetail> {
             notice: item.notice.clone(),
             // 体字节数原样透传（None = 这一轮没发出去；采集侧的理由见 usage 的字段说明）
             body_bytes: item.body_bytes,
+            // 出口记录与截断位原样透传：归一（清空项 / trim）是存储层
+            // `RequestEntry::normalize` 的职责，这一层只搬字段 —— 与上面那些
+            // 字段同一分工，两处各归一一次迟早会分叉
+            egress_nodes: item.egress_nodes.clone(),
+            egress_nodes_truncated: item.egress_nodes_truncated,
         })
         .collect()
 }
@@ -684,6 +689,9 @@ pub fn record_entry(context: &RecordContext, fallback_error: Option<String>) {
                 total: entry.total_tokens,
                 cache_read: entry.cache_read_tokens,
                 credit: None,
+                // 估算出来的一律是该家**原生积分**（折算自 Token），不是美元；
+                // `estimate` 也只对原生计费的家开放（见 `credit_estimate`）
+                credit_unit: usage::CreditUnit::Native,
             },
             &credit_estimate_catalog(provider),
         )
@@ -691,10 +699,19 @@ pub fn record_entry(context: &RecordContext, fallback_error: Option<String>) {
         None
     };
     entry.credit = snapshot.credit.or(estimated);
+    // ── 三态：原生积分实报 / **美元成本**实报 / Token 折算 ─────────
+    // `cost` 这一档（Cline / OpenRouter 的 `usage.cost`）单独标出来，理由见
+    // `CreditUnit`：它与积分量级不同，界面上必须分得开、不能相加。
+    // 复用的是**既有的 `credit_source` 文本列**，所以不需要动数据库 schema；
+    // 旧行里那些 `reported` 里混着的美元值无从回溯（当时没记单位），
+    // 读侧按原生积分对待 —— 这是这次改造无法避免的一处历史脏数据。
     entry.credit_source = if entry.credit.is_none() {
         String::new()
     } else if snapshot.credit.is_some() {
-        "reported".to_string()
+        match snapshot.credit_unit {
+            usage::CreditUnit::Cost => usage::COST_SOURCE.to_string(),
+            usage::CreditUnit::Native => "reported".to_string(),
+        }
     } else {
         // 走到这里必然是上面算出的预估值
         "estimate".to_string()

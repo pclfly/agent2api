@@ -40,21 +40,21 @@ impl AccountStore {
 
     /// Command Code 账号的**公开形态**（进 HTTP 响应）：去掉 key 本体，只留尾几位。
     pub fn to_commandcode_public_account(&self, record: &StoredAccount) -> Value {
+        let has_key = record
+            .get("accessToken")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
         let mut value = record.to_value();
         if let Some(object) = value.as_object_mut() {
             object.remove("accessToken");
-            object.insert("available".to_string(), Value::Bool(record.enabled()));
+            object.insert("proxy".to_string(), crate::server::core::proxies::describe_account_proxy(Some(&record.proxy())));
+            // `available` 只表达「凭证完整」；禁用以 `enabled` 单独表达 ——
+            // 禁用账号不参与转发，但余额查询 / 签到 / 续期照常（见
+            // `usage_query` 与 `billing::checkin` 的模块头）。
+            object.insert("available".to_string(), Value::Bool(has_key));
             // 有没有 key（等价于 has_credentials，但这里给出的是**本家语义**的
             // 字段名，界面按它显示「已配置 / 需重贴」）
-            object.insert(
-                "hasKey".to_string(),
-                Value::Bool(
-                    record
-                        .get("accessToken")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.trim().is_empty()),
-                ),
-            );
+            object.insert("hasKey".to_string(), Value::Bool(has_key));
         }
         value
     }

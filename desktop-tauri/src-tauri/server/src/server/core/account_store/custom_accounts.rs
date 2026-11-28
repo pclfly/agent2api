@@ -55,7 +55,7 @@ use crate::server::core::account_store::state::{mark_name_custom, StoredAccount}
 use crate::server::core::account_store::store::{AccountStore, AccountStoreError};
 use crate::server::core::account_store::store_util::{token_tail_of, truncate_chars};
 use crate::server::core::custom_providers;
-use crate::server::core::proxies::{resolve_account_proxy_rotating, ResolvedProxy};
+use crate::server::core::proxies::{resolve_account_proxy, ResolvedProxy};
 use crate::server::logging;
 
 /// 账号 id 前缀。**与 provider id 的 `custom-` 不同形**（理由见模块头）。
@@ -166,6 +166,17 @@ impl AccountStore {
             ),
             None => None,
         };
+
+        // 两跳都先校验完再碰数据库：缺键保留，显式 null 清除。
+        let mut proxy_fields = Map::new();
+        for key in ["proxy", "frontProxy"] {
+            if let Some(value) = object.get(key) {
+                let config = crate::server::core::proxies::normalize_account_proxy(value)
+                    .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
+                    .unwrap_or(Value::Null);
+                proxy_fields.insert(key.to_string(), config);
+            }
+        }
 
         let _guard = self.guard();
         let existing = self.with_conn(&_guard, |conn| identity::existing(conn, provider_id, &api_key))?;
@@ -317,11 +328,13 @@ impl AccountStore {
             ),
         );
         fields.insert("updatedAt".to_string(), Value::from(now));
+        fields.extend(proxy_fields);
 
         let saved = StoredAccount::from_map(fields);
         // 单行落地：`put` = DELETE + INSERT（更新既有记录时它落到列表末尾，
         // 与旧实现 retain + push 的结果一致，见 `sql::put`）
         self.with_conn(&_guard, |conn| sql::put(conn, &saved))?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         logging::log(
             "[Accounts]",
             &format!(
@@ -355,6 +368,7 @@ impl AccountStore {
             let deleted = self.with_conn(&_guard, |conn| sql::delete(conn, record.id()))?;
             if deleted {
                 removed += 1;
+                crate::server::core::proxy_rotate::notify_accounts_changed();
             }
         }
         Ok(removed)
@@ -401,6 +415,7 @@ impl AccountStore {
             record.remove("baseUrl");
             record.set_updated_at(logging::now_ms());
             self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
             cleared.push(name);
         }
         Ok(cleared)
@@ -473,6 +488,7 @@ impl AccountStore {
         record.set_updated_at(logging::now_ms());
         let name = record.name();
         self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         logging::log(
             "[Accounts]",
             &format!("🌐 自定义账号上游地址已更新: {name}（{change}）"),
@@ -649,6 +665,7 @@ impl AccountStore {
         record.set_updated_at(logging::now_ms());
         let name = record.name();
         self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         logging::log(
             "[Accounts]",
             &format!("🔑 自定义账号凭证已更新: {name}（{}）", changes.join("，")),
@@ -733,6 +750,7 @@ impl AccountStore {
         record.set_updated_at(logging::now_ms());
         let name = record.name();
         self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         logging::log(
             "[Accounts]",
             &format!("🔎 自定义账号余额查询配置已更新: {name}（{}）", changes.join("，")),
@@ -925,8 +943,8 @@ fn describe_balance_query_changes(
 ///
 /// 与公开形态（`to_custom_public_account`）的字段差别只有两个：
 /// `apiKey`（明文，出网鉴权用）与代理的**已解析形态**（`ResolvedProxy`，
-/// 直接可交给 egress；解析失败按直连兜底 —— 公开形态里那是给用户看的
-/// 「解析失败」气泡，这里是转发可执行的出口）。
+/// 直接可交给 egress；固定解析失败保留 proxy_error，禁止直连回退；
+/// rotate 的完整配置交给异步 prepare，读取本身不选择出口）。
 pub struct CustomCredential {
     /// 账号 id
     pub account_id: String,
@@ -939,22 +957,39 @@ pub struct CustomCredential {
     pub no_auth: bool,
     /// 账号上的 baseUrl **覆盖项**（None = 未覆盖，转发回落提供商的 baseUrl）
     pub base_url_override: Option<String>,
-    /// 出网代理（None = 未配置 / 解析失败 → 直连）
+    /// 同步读取只解析固定出口；rotate 留给异步 prepare，不获取/丢弃租约。
     pub proxy: Option<ResolvedProxy>,
+    pub front_proxy: Option<ResolvedProxy>,
+    /// 固定出口解析或两跳协议失败时必须阻止直连。
+    pub proxy_error: Option<String>,
+    pub proxy_config: Option<Value>,
+    pub front_proxy_config: Option<Value>,
 }
 
 /// 一条记录 → 凭证快照（两个入口共用一份取数口径，不会各漂一份）
 fn credential_of_record(record: &StoredAccount) -> CustomCredential {
     let fields = record.fields();
-    // 轮询档取下一个出口：凭证快照的消费方（余额查询、拉清单）都是**真实出网**，
-    // 与转发同一条口径；展示那一路（公开形态）走 `describe_account_proxy`，
-    // 它不动游标（见 `core::proxies` 的两个解析入口）。
-    let proxy = match resolve_account_proxy_rotating(Some(&record.proxy()), record.id()) {
-        Some(resolution) => resolution.resolved().cloned(),
-        // 无代理配置 → 直连（与「解析失败回退直连」在出网行为上等价，
-        // 区别只在日志：这里没有请求上下文可挂 notice，静默直连即可）
-        None => None,
+    let proxy_config = Some(record.proxy()).filter(|value| !value.is_null());
+    let front_proxy_config = record.get("frontProxy").filter(|value| !value.is_null()).cloned();
+    let resolve = |config: Option<&Value>| {
+        // rotate 的选择与 lease 生命周期必须同属异步发送层。
+        if config.is_some_and(crate::server::core::proxies::is_rotate_config) {
+            return (None, None);
+        }
+        match resolve_account_proxy(config) {
+            Some(resolution) => (resolution.resolved().cloned(), resolution.error().map(str::to_string)),
+            None => (None, None),
+        }
     };
+    let (proxy, proxy_error) = resolve(proxy_config.as_ref());
+    let (front_proxy, front_error) = resolve(front_proxy_config.as_ref());
+    let deferred = [proxy_config.as_ref(), front_proxy_config.as_ref()].into_iter()
+        .flatten().any(crate::server::core::proxies::is_rotate_config);
+    let proxy_error = proxy_error.or(front_error).or_else(|| {
+        if deferred { None } else {
+            crate::server::core::egress::validate_account_route(proxy.as_ref(), front_proxy.as_ref()).err()
+        }
+    });
     CustomCredential {
         account_id: record.id().to_string(),
         account_name: record.name(),
@@ -970,5 +1005,36 @@ fn credential_of_record(record: &StoredAccount) -> CustomCredential {
             .map(str::to_string)
             .filter(|text| !text.is_empty()),
         proxy,
+        front_proxy,
+        proxy_error,
+        proxy_config,
+        front_proxy_config,
+    }
+}
+
+#[cfg(test)]
+mod route_credential_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn custom_fixed_route_error_is_not_silently_direct() {
+        let record = StoredAccount::from_value(json!({"id":"a","provider":"custom-a","apiKey":"secret","proxy":{"source":"unknown"}})).unwrap();
+        let credential = credential_of_record(&record);
+        assert!(credential.proxy.is_none());
+        assert!(credential.proxy_error.is_some());
+        assert_eq!(credential.api_key, "secret");
+    }
+
+    #[test]
+    fn custom_rotate_read_preserves_config_without_selecting_a_node() {
+        let config = json!({"source":"rotate","all":false,"proxyIds":["a"],"failureMode":"all_errors"});
+        let record = StoredAccount::from_value(json!({"id":"a","provider":"custom-a","proxy":config,
+            "frontProxy":{"source":"custom","protocol":"http","host":"127.0.0.1","port":8080}})).unwrap();
+        let credential = credential_of_record(&record);
+        assert!(credential.proxy.is_none());
+        assert!(credential.proxy_error.is_none());
+        assert!(credential.front_proxy.is_some());
+        assert_eq!(credential.proxy_config, Some(config));
     }
 }

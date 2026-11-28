@@ -7,6 +7,7 @@ import { t } from '../i18n'
 import { bridge, errorMessage, host, type ReplayRow, type RouteDecision } from './routing-types'
 import { formatDuration, RouteIcon, RouteStateBadge, stickyLabel, strategyLabel, timeText } from './routing-ui'
 import { ReplayStickyBinding } from './routing-replay-sticky'
+import { AttemptNodeSequence } from './node-visibility-view'
 import { requestClientLabel } from '../../../ui-shared/model-api-key'
 
 export function RouteReplayFacts({ route, accountId, accountName, compact = false }: {
@@ -47,7 +48,9 @@ function ReplayDetail({ row, onDetails }: { row: ReplayRow; onDetails(): void })
     <ReplayStickyBinding row={row} />
     {row.route ? <RouteReplayFacts route={row.route} accountId={row.accountId} accountName={row.accountName} /> : <Empty>{t('这条请求没有保存路由决策')}</Empty>}
     {row.attemptDetails?.length ? <section className='routing-replay-attempts'><h4>{t('尝试明细')}</h4>{row.attemptDetails.map((attempt, index) => <div key={index}>
-      <span className='routing-replay-rank'>{index + 1}</span><div><b>{attempt.account || attempt.accountName || attempt.accountId || host().wbProviders?.labelOf(attempt.provider || '') || attempt.provider || '—'}</b><p>{attempt.error || attempt.notice || t('上游请求已发出')}</p></div><Badge shape='tag' variant={attempt.error ? 'destructive' : 'outline'}>{attempt.status ?? '—'}</Badge>
+      <span className='routing-replay-rank'>{index + 1}</span><div className='min-w-0'><b>{attempt.account || attempt.accountName || attempt.accountId || host().wbProviders?.labelOf(attempt.provider || '') || attempt.provider || '—'}</b>
+        {attempt.error || attempt.notice || attempt.status == null ? <p>{attempt.error || attempt.notice || t('无结果记录')}</p> : null}
+        <AttemptNodeSequence attempt={attempt} /></div><Badge shape='tag' variant={attempt.error ? 'destructive' : 'outline'}>{attempt.status ?? '—'}</Badge>
     </div>)}</section> : null}
     <Button variant='outline' onClick={onDetails}>{t('打开完整请求详情')}</Button>
   </div>

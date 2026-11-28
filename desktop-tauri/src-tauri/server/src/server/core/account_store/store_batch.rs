@@ -114,11 +114,13 @@ impl AccountStore {
             enabled_value = !matches!(value, Value::Bool(false));
             allowed.insert("enabled".to_string(), Value::Bool(enabled_value));
         }
-        if let Some(value) = patch_object.get("proxy") {
-            let normalized = crate::server::core::proxies::normalize_account_proxy(value)
-                .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
-                .unwrap_or(Value::Null);
-            allowed.insert("proxy".to_string(), normalized);
+        for key in ["proxy", "frontProxy"] {
+            if let Some(value) = patch_object.get(key) {
+                let normalized = crate::server::core::proxies::normalize_account_proxy(value)
+                    .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
+                    .unwrap_or(Value::Null);
+                allowed.insert(key.to_string(), normalized);
+            }
         }
         if let Some(value) = patch_object.get("maxConcurrent") {
             // 校验先做**一次**（与单账号同一份，见 `normalize_max_concurrent`）：
@@ -278,6 +280,7 @@ impl AccountStore {
                 }
                 tx.commit()
             })?;
+            crate::server::core::proxy_rotate::notify_accounts_changed();
         }
         // 写库完成后再动注册表（放锁，见 `disabled_catpaw` 的说明）
         drop(_guard);
@@ -419,6 +422,7 @@ impl AccountStore {
             }
             tx.commit()
         })?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         let state = self.load(&_guard);
         let snapshot = self.snapshot(&state, Visibility::UserFacing);
         let names: String = removed

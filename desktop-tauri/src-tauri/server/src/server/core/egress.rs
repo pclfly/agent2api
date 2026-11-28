@@ -92,9 +92,8 @@ struct CacheEntry {
 
 /// 出口 → Client 的缓存。
 ///
-/// 键是**不含凭证**的 `协议://主机:端口`（与 Node 的 dispatcher 键一致）：
-/// 把密码放进缓存键会让它在内存里多留一份，而且同主机不同密码本就不该共用一个池。
-/// 凭证通过 `reqwest::Proxy::basic_auth` 挂在客户端上，仍然生效。
+/// 键包含出口身份与凭据的 SHA-256，不保留凭据明文。同地址不同认证、
+/// 不同临时实例 generation 必须使用不同连接池；TLS 与超时旋钮也进键。
 #[derive(Default)]
 struct ClientCache {
     entries: HashMap<String, CacheEntry>,
@@ -104,36 +103,47 @@ struct ClientCache {
 
 static CLIENTS: Mutex<Option<ClientCache>> = Mutex::new(None);
 
-/// 缓存键：`协议://主机:端口`（不含凭证，理由见 ClientCache 的注释）。
+/// 直连缓存的独立身份（代理身份使用完整字段的哈希）。
 ///
 /// 直连（proxy 为 None）不在这里 —— 它走独立的 `DIRECT` 键，
 /// 保证「某个出口被淘汰」不会把直连的客户端也一起丢掉。
 const DIRECT_KEY: &str = "__direct__";
 
-/// 出口的缓存键；端口非法（手工编辑出的脏数据）时返回 None，
-/// 调用方据此回退直连（与 Node 的 `NaN:NaN` 键会产生一个连不上的 dispatcher
-/// 不同 —— 这里更早地放弃，并把原因写进日志）。
+/// 出口缓存键；非法配置构造失败不会写入缓存，严格入口原样返回错误。
 ///
 /// `timeouts` 拼在键里：两项传输层超时（连接 / 读取后备）是**建 Client 时**
 /// 固定的（reqwest 没有逐请求改它们的入口），配置一改必须建新 Client ——
 /// 把值放进键里，「改设置 → 下一次取用自动命中新键 → 新客户端」就是自然结果，
 /// 旧值对应的条目由 LRU 淘汰（在途请求仍持着旧 Client 的 Arc 跑完）。
 fn cache_key(proxy: Option<&ResolvedProxy>, timeouts: &TimeoutSettings) -> String {
-    let egress = match proxy {
-        None => DIRECT_KEY.to_string(),
-        Some(proxy) => format!(
-            "{}://{}:{}",
-            proxy.protocol,
-            proxy.host,
-            proxy.port.map(|port| port.to_string()).unwrap_or_else(|| "?".to_string())
-        ),
-    };
-    // 两项传输层超时进键：见上面的说明
-    format!(
-        "{egress}|c{}|r{}",
-        timeouts.connect_ms(),
-        timeouts.read_timeout_backstop_ms()
-    )
+    cache_key_with_tls(proxy, timeouts, false)
+}
+
+/// source 携带运行时实例 generation；凭据只以哈希进入缓存和 breaker 身份。
+/// 显式序列化字段边界，避免字符串拼接产生碰撞；展示 label 不影响连接身份。
+pub(crate) fn route_identity(
+    proxy: Option<&ResolvedProxy>,
+    front: Option<&ResolvedProxy>,
+    system_proxy_when_unset: bool,
+) -> String {
+    use sha2::{Digest, Sha256};
+    fn hop(proxy: &ResolvedProxy) -> (&str, &str, &str, Option<u16>, &str, &str) {
+        (&proxy.source, &proxy.protocol, &proxy.host, proxy.port, &proxy.username, &proxy.password)
+    }
+    let identity = serde_json::to_vec(&(
+        proxy.map(hop), front.map(hop), system_proxy_when_unset,
+    )).unwrap_or_default();
+    format!("{:x}", Sha256::digest(identity))
+}
+
+fn cache_key_with_tls(
+    proxy: Option<&ResolvedProxy>,
+    timeouts: &TimeoutSettings,
+    accept_any_cert: bool,
+) -> String {
+    let egress = if proxy.is_some() { route_identity(proxy, None, false) } else { DIRECT_KEY.to_string() };
+    format!("{egress}|c{}|r{}|tls{}", timeouts.connect_ms(),
+        timeouts.read_timeout_backstop_ms(), if accept_any_cert { "any" } else { "verify" })
 }
 
 /// 构造代理 URI：`协议://[用户名[:密码]@]主机:端口`。
@@ -220,11 +230,7 @@ fn base_builder(timeouts: &TimeoutSettings) -> reqwest::ClientBuilder {
 /// 反过来，构造**直连** Client 时必须显式 `.no_proxy()`：reqwest 默认会去读
 /// 环境变量里的代理设置，不关掉的话用户机器上设了 `HTTPS_PROXY` 就会
 /// 「配置为直连却走了代理」。
-fn build_client(proxy: Option<&ResolvedProxy>, timeouts: &TimeoutSettings) -> Result<reqwest::Client, String> {
-    build_client_with(proxy, timeouts, false)
-}
-
-/// [`build_client`] 的本体：`no_redirect` 为真时**不自动跟随 3xx**。
+/// 出口构造器：`no_redirect` 为真时**不自动跟随 3xx**，TLS 仅显式放宽。
 ///
 /// 为什么需要这个开关：多步登录链路（商汤日日新的 OAuth2 + PKCE，见
 /// `providers::custom::sensenova_auth`）要自己读每一步的 `Location` 与
@@ -235,8 +241,10 @@ fn build_client_with(
     proxy: Option<&ResolvedProxy>,
     timeouts: &TimeoutSettings,
     no_redirect: bool,
+    accept_any_cert: bool,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = base_builder(timeouts);
+    validate_account_route(proxy, None)?;
+    let mut builder = base_builder(timeouts).danger_accept_invalid_certs(accept_any_cert);
     if no_redirect {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
@@ -300,7 +308,7 @@ fn build_system_proxy_client(timeouts: &TimeoutSettings) -> Result<reqwest::Clie
 /// 但错误会如实回到用户面前 —— 硬约束是绝不 panic（release 是 panic=abort）。
 pub fn client_without_redirects(proxy: Option<&ResolvedProxy>) -> Arc<reqwest::Client> {
     let timeouts = crate::server::config::timeout_settings();
-    match build_client_with(proxy, &timeouts, true) {
+    match build_client_with(proxy, &timeouts, true, false) {
         Ok(client) => Arc::new(client),
         Err(error) => {
             logging::log(
@@ -327,14 +335,28 @@ pub fn resolved_client(
     host: &str,
     addresses: &[std::net::SocketAddr],
 ) -> Result<reqwest::Client, String> {
+    resolved_route_client(proxy, None, system_proxy_when_unset, host, addresses, false)
+}
+
+/// policy DNS/origin 容错不能丢掉前置跳；只有完全无显式代理时可跟随系统代理。
+/// 地址固定仅作用于直连，不能绕开任一显式代理的远端 DNS。
+pub fn resolved_route_client(
+    proxy: Option<&ResolvedProxy>,
+    front: Option<&ResolvedProxy>,
+    system_proxy_when_unset: bool,
+    host: &str,
+    addresses: &[std::net::SocketAddr],
+    accept_any_cert: bool,
+) -> Result<reqwest::Client, String> {
+    let effective = effective_route_proxy(proxy, front)?;
     let timeouts = crate::server::config::timeout_settings();
     let mut builder = base_builder(&timeouts)
+        .danger_accept_invalid_certs(accept_any_cert)
         .redirect(reqwest::redirect::Policy::none());
-    if !addresses.is_empty() {
+    if effective.is_none() && !system_proxy_when_unset && !addresses.is_empty() {
         builder = builder.resolve_to_addrs(host, addresses);
     }
-    if let Some(proxy) = proxy {
-        if proxy.port.is_none_or(|port| port == 0) { return Err("代理端口无效".to_string()); }
+    if let Some(proxy) = effective.as_ref() {
         let parsed = reqwest::Proxy::all(build_proxy_url(proxy))
             .map_err(|_| "代理地址无效".to_string())?;
         builder = builder.no_proxy().proxy(parsed);
@@ -358,7 +380,7 @@ pub fn client_for_github(proxy: Option<&ResolvedProxy>) -> Result<Arc<reqwest::C
         }
     }
     // 跳转逐跳检查域名和凭证，客户端构造失败不能回落到自动跟转的客户端。
-    let client = Arc::new(build_client_with(proxy, &timeouts, true)?);
+    let client = Arc::new(build_client_with(proxy, &timeouts, true, false)?);
     let mut guard = lock_clients();
     let cache = guard.get_or_insert_with(ClientCache::default);
     cache.clock += 1;
@@ -422,9 +444,28 @@ pub fn client_for_system_proxy() -> Arc<reqwest::Client> {
 /// 并发构造同一个出口时两次都建 Client（各自持自己的连接池），
 /// 后者覆盖前者 —— 最坏结果是多建了一个池，不影响正确性。
 pub fn client_for(proxy: Option<&ResolvedProxy>) -> Arc<reqwest::Client> {
-    // 超时设置逐次取用（配置一改，下一次就命中新键并建新 Client，见 cache_key）
+    client_for_with_tls(proxy, false)
+}
+
+/// 兼容客户端入口；严格的维护/测试/两跳调用必须用 try_client_for_with_tls。
+/// 构造失败的历史直连兜底不进入缓存，不能污染随后严格调用。
+pub fn client_for_with_tls(proxy: Option<&ResolvedProxy>, accept_any_cert: bool) -> Arc<reqwest::Client> {
+    match try_client_for_with_tls(proxy, accept_any_cert) {
+        Ok(client) => client,
+        Err(error) => {
+            logging::log("[Upstream]", &format!("{error}，本次回退直连"));
+            Arc::new(reqwest::Client::builder().no_proxy().build().unwrap_or_else(|_| reqwest::Client::new()))
+        }
+    }
+}
+
+pub fn try_client_for_with_tls(
+    proxy: Option<&ResolvedProxy>,
+    accept_any_cert: bool,
+) -> Result<Arc<reqwest::Client>, String> {
+    // 超时、TLS、generation 和凭据身份均在缓存键中。
     let timeouts = crate::server::config::timeout_settings();
-    let key = cache_key(proxy, &timeouts);
+    let key = cache_key_with_tls(proxy, &timeouts, accept_any_cert);
     // ① 先查缓存（快速路径）
     {
         let mut guard = lock_clients();
@@ -433,27 +474,11 @@ pub fn client_for(proxy: Option<&ResolvedProxy>) -> Arc<reqwest::Client> {
         let now = cache.clock;
         if let Some(entry) = cache.entries.get_mut(&key) {
             entry.used_at = now;
-            return entry.client.clone();
+            return Ok(entry.client.clone());
         }
     }
     // ② 未命中才构造（锁外，可能阻塞）
-    let client = Arc::new(build_client(proxy, &timeouts).unwrap_or_else(|error| {
-        // 这条**保留在运行日志**（不像同类的「账号代理不可用」那样进请求日志）：
-        // 它每个出口缓存条目最多触发一次 —— 构造失败的兜底 Client 也会被缓存
-        // （见下面 ③），后续请求直接命中缓存、不再走到这里，所以条数**不随
-        // 请求量增长**。判据与其它日志一致：看它的条数会不会跟着请求一起涨。
-        logging::log("[Upstream]", &format!("⚠️ {error}，本次回退直连"));
-        // 构造失败的兜底客户端：TLS 后端初始化都失败时没有别的退路，只能返回
-        // 一个「请求时才报错」的客户端（几乎不会失败）。这里显式 `.no_proxy()`：
-        // 本函数是**显式出口**（直连 / 指定代理），兜底也不能变成跟随系统代理
-        // —— `Client::new()` 的 auto_sys_proxy 默认开启（见 Cargo.toml 的
-        // `system-proxy` 说明），直接用它会让「直连」出口在极端路径上悄悄
-        // 走系统代理；二级兜底才是裸 Client::new()（两处 build 都失败）。
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    }));
+    let client = Arc::new(build_client_with(proxy, &timeouts, false, accept_any_cert)?);
     // ③ 回填缓存（锁内只做插入与淘汰）
     let mut guard = lock_clients();
     let cache = guard.get_or_insert_with(ClientCache::default);
@@ -479,7 +504,7 @@ pub fn client_for(proxy: Option<&ResolvedProxy>) -> Arc<reqwest::Client> {
             client
         }
     };
-    client
+    Ok(client)
 }
 
 /// 取 Client 缓存的锁；锁中毒（某次持锁 panic）不致命，接管内部数据继续用
@@ -552,6 +577,19 @@ async fn read_exit_ip(client: &reqwest::Client, proxy: Option<&ResolvedProxy>, t
     }
 }
 
+/// 连通性测试专用的**独立**客户端：不进 LRU 缓存、不与其它出口共享连接池。
+///
+/// 为什么不能复用 [`client_for`]：出口缓存的键只有「协议 / 主机 / 端口 / 凭据」，
+/// 而订阅节点的统一测试口（`sub_kernel::runtime::select_test_node`）是**同一个**
+/// `127.0.0.1:<testPort>` 后面切换不同节点 —— 在缓存看来它们全是同一个出口。
+/// 复用缓存客户端会把上一条节点建立的 keep-alive 隧道一起带过来，内核里的
+/// 策略组虽然切了，新连接却没有建立，于是批量测试里排在后面的节点都从第一个
+/// 节点的 IP 出去。探针问的是「此刻的出口通不通」，必须当场建新连接，与
+/// [`account_route_client`] 同一取舍。构造失败如实返回（不回退缓存或直连）。
+fn test_client(proxy: Option<&ResolvedProxy>) -> Result<reqwest::Client, String> {
+    build_client_with(proxy, &crate::server::config::timeout_settings(), false, false)
+}
+
 /// 测试某个出口是否可用。
 ///
 /// 判据是「能否连上 WorkBuddy 上游」，而**不是**能否访问第三方站点：
@@ -566,7 +604,18 @@ pub async fn test_connectivity(
 ) -> ConnectivityResult {
     let started = logging::now_ms();
     let url = target_url.unwrap_or(DEFAULT_TEST_URL);
-    let client = client_for(proxy);
+    let client = match test_client(proxy) {
+        Ok(client) => client,
+        Err(error) => {
+            return ConnectivityResult {
+                success: false,
+                status: None,
+                ip: String::new(),
+                duration_ms: logging::now_ms() - started,
+                error: Some(error),
+            };
+        }
+    };
     let request = client
         .get(url)
         .header("Accept", "application/json")
@@ -661,6 +710,154 @@ pub fn describe_public(proxy: Option<&ResolvedProxy>) -> Value {
     }
 }
 
+/// 一次发送**实际走出的出口**（凭证无关的可达事实）。
+///
+/// ── 与 `proxy_rotate::EgressNode` 不是一回事 ────────────────────
+/// 那个是**代理池条目快照**（`proxy_id` / `protocol` / `on_demand`），回答
+/// 「轮询档现在选中了哪条池条目」，供账号页展示；本类型回答的是「这一次
+/// 上游请求从哪儿出去」—— 可能压根没有池条目（直连、跟随系统代理），
+/// 也可能是两跳链。两者的字段因此没有交集，各自独立定义。
+///
+/// ── 为什么 `kind` 是字符串而不是枚举 ──────────────────────────
+/// 它要跨模块交给记账点（`upstream::usage` → `request_stats`）落进请求日志的
+/// `attemptDetails` JSON 列，最终出现在报表与前端 —— 契约里它就是字符串
+/// （与 `attempt.provider` 存 provider id 同一理由）。前端对未知取值一律
+/// 当「动态名字」渲染，所以后端将来加一种档位不会让老前端渲染成空白。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EgressNode {
+    /// 池条目 id（轮询 / 池档才有；直连、系统代理与手填 host:port 为空串）
+    #[serde(default)]
+    pub id: String,
+    /// 展示名：池条目的 label（订阅节点即节点名），静态档位是固定文案
+    #[serde(default)]
+    pub name: String,
+    /// 出口主机（静态档位为空串 —— 那几种档位没有已知端点）
+    #[serde(default)]
+    pub host: String,
+    /// 出口端口（None = 没有已知端口，落库为 null 而不是 0）
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// 是否临时端点（按需拉起的订阅节点监听器；见 `sub_kernel::TemporaryLease`）
+    #[serde(default)]
+    pub temporary: bool,
+    /// 档位：`proxy` / `chain` / `direct` / `system` / `unknown`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl EgressNode {
+    fn static_kind(kind: &str, name: &str) -> Self {
+        Self {
+            id: String::new(),
+            name: name.to_string(),
+            host: String::new(),
+            port: None,
+            temporary: false,
+            kind: Some(kind.to_string()),
+        }
+    }
+
+    /// 明确直连（账号没配代理）。
+    pub fn direct() -> Self {
+        Self::static_kind("direct", "直连")
+    }
+
+    /// 账号没配代理、本家能力位要求**跟随系统代理**：走操作系统代理出去，
+    /// 但端点由系统决定、本进程看不到。
+    pub fn system() -> Self {
+        Self::static_kind("system", "系统代理自动（端点未知）")
+    }
+
+    /// 出口无法归因（本进程没参与这次发送）。宁可如实说未知，也不写成直连 ——
+    /// 「没记录」与「确实直连」是两件事，把后者当前者会让用户以为账号在裸奔。
+    pub fn unknown() -> Self {
+        Self::static_kind("unknown", "出口未知")
+    }
+
+    /// 一个真实代理出口。`label` 为空时按 `主机:端口` 兜底 —— 池条目一定带
+    /// label（`proxy_pool::resolve_entry` 会填），手填 host:port 的账号不会。
+    pub fn proxy(proxy: &ResolvedProxy) -> Self {
+        let name = if proxy.label.trim().is_empty() {
+            format!("{}:{}", proxy.host, proxy.port.map(|port| port.to_string()).unwrap_or_else(|| "?".to_string()))
+        } else {
+            proxy.label.clone()
+        };
+        Self {
+            id: String::new(),
+            name,
+            host: proxy.host.clone(),
+            port: proxy.port,
+            // 与 `proxy_pool` 的临时节点同一条判据（source 前缀），不另立一套
+            temporary: proxy.source.starts_with("temporary:"),
+            kind: Some("proxy".to_string()),
+        }
+    }
+
+    /// 记上出口的池条目 id（轮询 / 池档的稳定身份）。
+    ///
+    /// 为什么值得记：名字会随订阅刷新变（节点改名、重排），端口会随监听器重建
+    /// 变，只有池条目 id 能把「日志里这一次」与「池里那一条」对上。
+    pub fn with_id(mut self, id: &str) -> Self {
+        if self.id.is_empty() {
+            self.id = id.trim().to_string();
+        }
+        self
+    }
+
+    /// 前面还有一跳（`frontProxy`）：名字排成 `前置 → 第二跳`。
+    ///
+    /// 顺序不是随意的：请求**真的**先经前置跳出去（Clash 选地区），再由第二跳
+    /// 注入凭据。反过来写会让人以为地区由第二跳决定。
+    pub fn with_front(mut self, front: &ResolvedProxy) -> Self {
+        self.name = format!("{} → {}", Self::proxy(front).name, self.name);
+        // 两跳链没有单条 pool id 能代表它；留下空 id 比留下第二跳的 id 更诚实
+        self.id = String::new();
+        // 任一跳是临时端点，整条链就依赖那个临时监听器
+        self.temporary = self.temporary || front.source.starts_with("temporary:");
+        self.kind = Some("chain".to_string());
+        self
+    }
+}
+
+/// 按一次发送的出口参数取出观测快照。
+///
+/// 三态与 `TransportRequest` 的构造口径一一对应（`upstream::request`）：
+///   · `proxy` 有值 → 真实出口（`front` 同时有值则是两跳链）；
+///   · `proxy` 无值且 `system_proxy_when_unset` → 系统代理；
+///   · 其余 → 显式直连。
+///
+/// `id` 是出口的池条目 id（轮询 / 池档的稳定身份；没有就传空串）。**为什么
+/// 由这里分配而不是给调用方一个 setter**：只有这一处知道最终档位，而两跳链不
+/// 该带单条池条目的 id —— 落在调用方就会变成「先设 id 还是先接前置跳」的顺序
+/// 依赖，那正是最容易写错的地方。
+///
+/// 调用点必须与**真正取客户端**的那一处同源：这份快照声称的是「这次从哪儿
+/// 出去」，在选路阶段提前取会和实际发送分叉（例如准入失败后换出口重发）。
+pub fn observation(
+    proxy: Option<&ResolvedProxy>,
+    front: Option<&ResolvedProxy>,
+    system_proxy_when_unset: bool,
+    id: &str,
+) -> EgressNode {
+    let mut node = match (proxy, front) {
+        // 名字会随订阅刷新变（节点改名、重排），端口会随监听器重建变 ——
+        // 只有池条目 id 能把「日志里这一次」与「池里那一条」对上
+        (Some(back), Some(front)) => EgressNode::proxy(back).with_front(front),
+        (Some(back), None) => {
+            let mut node = EgressNode::proxy(back);
+            node.id = id.trim().to_string();
+            node
+        }
+        (None, _) if system_proxy_when_unset => EgressNode::system(),
+        (None, _) => EgressNode::direct(),
+    };
+    // 静态档位（直连 / 系统代理）不认池条目 id：传进来也丢掉
+    if node.kind.as_deref() != Some("proxy") {
+        node.id = String::new();
+    }
+    node
+}
+
 // ── 两跳出口（前置代理 + 第二跳）─────────────────────────────────
 //
 // v3.4.0 把两跳链路整体删掉了，`ResolvedProxy` 只剩单跳语义。但账号记录里的
@@ -692,7 +889,15 @@ pub fn validate_account_route(
         if front.is_some() && hop.protocol != "http" {
             return Err(format!("{name}: 两跳代理链只支持 HTTP CONNECT，两跳协议均须为 http"));
         }
-        if hop.port.is_none() || hop.port == Some(0) || hop.host.is_empty()
+        let valid_host = if hop.host.contains(':') || hop.host.contains('[') || hop.host.contains(']') {
+            // 只接受完整裸IPv6或成对方括号，拒绝URI端口/用户信息和残缺括号。
+            let host = hop.host.strip_prefix('[').and_then(|value| value.strip_suffix(']'))
+                .unwrap_or(&hop.host);
+            host.parse::<std::net::Ipv6Addr>().is_ok()
+        } else {
+            url::Host::parse(&hop.host).is_ok()
+        };
+        if hop.port.is_none() || hop.port == Some(0) || hop.host.is_empty() || !valid_host
             || hop.host.chars().any(|ch| ch.is_whitespace() || ch.is_control() || "/\\@?#".contains(ch))
         {
             return Err(format!("{name}: 代理主机或端口无效"));
@@ -724,7 +929,7 @@ fn chain_local_proxy(endpoint: &super::proxy_chain::ChainEndpoint) -> Result<Res
     })
 }
 
-/// 取（或创建）带前置跳的出口客户端；没有前置跳时等价于 [`client_for`]。
+/// 取（或创建）带前置跳的严格出口客户端；无前置跳也不允许构造失败直连。
 ///
 /// 两跳的兑现方式是**在本地起一个中转端口**，然后把它当普通代理交给 reqwest
 /// —— reqwest 的连接栈完全不用改，TLS 仍由它自己做（证书校验照常）。
@@ -732,83 +937,529 @@ pub fn client_for_route(
     proxy: Option<&ResolvedProxy>,
     front: Option<&ResolvedProxy>,
 ) -> Result<(Arc<reqwest::Client>, Option<ResolvedProxy>), String> {
-    let (Some(front), Some(back)) = (front, proxy) else {
-        return Ok((client_for(proxy), proxy.cloned()));
-    };
-    let endpoint = super::proxy_chain::chain_endpoint(front, back)
-        .ok_or_else(|| "建立代理链失败（不会回退单跳或直连）".to_string())?;
-    let local = chain_local_proxy(&endpoint)?;
-    Ok((client_for(Some(&local)), Some(local)))
+    client_for_route_tls(proxy, front, false)
 }
 
-/// 账号链路探针：只 GET 上游 origin + '/'，不发账号 / provider 凭证、
-/// 不查出口 IP、不跟跳转。
-///
-/// 成功只表示「收到了目标的 HTTP 响应」，不代表模型权限或生成可用。
-/// 所有失败都不做直连 / 单跳兜底 —— 那样会把「出口坏了」测成「出口正常」。
+/// 只解析最终代理端点，不构造客户端；供插件 WireProxy 和维护链路共用。
+/// 建链/配置失败必须传播，不能用 None 表示失败（None 只表示显式直连）。
+pub fn effective_route_proxy(
+    proxy: Option<&ResolvedProxy>,
+    front: Option<&ResolvedProxy>,
+) -> Result<Option<ResolvedProxy>, String> {
+    validate_account_route(proxy, front)?;
+    let (Some(front), Some(back)) = (front, proxy) else { return Ok(proxy.cloned()) };
+    let endpoint = super::proxy_chain::chain_endpoint(front, back)
+        .ok_or_else(|| "建立代理链失败（不会回退单跳或直连）".to_string())?;
+    let mut local = chain_local_proxy(&endpoint)?;
+    // 中转端点和完整route身份共同隔离池；source包含运行时临时generation。
+    local.source = format!("chain:{}", route_identity(proxy, Some(front), false));
+    Ok(Some(local))
+}
+
+pub fn client_for_route_tls(
+    proxy: Option<&ResolvedProxy>,
+    front: Option<&ResolvedProxy>,
+    accept_any_cert: bool,
+) -> Result<(Arc<reqwest::Client>, Option<ResolvedProxy>), String> {
+    let effective = effective_route_proxy(proxy, front)?;
+    let client = try_client_for_with_tls(effective.as_ref(), accept_any_cert)?;
+    Ok((client, effective))
+}
+
+/// 独立探针不复用连接池或重定向策略；保留当前传输层超时/UA旋钮。
+pub(crate) fn account_route_client(proxy: Option<&ResolvedProxy>, accept_any_cert: bool) -> Result<reqwest::Client, String> {
+    build_client_with(proxy, &crate::server::config::timeout_settings(), true, accept_any_cert)
+}
+
+fn account_route_error(detail: String) -> String {
+    if detail.to_ascii_lowercase().contains("unknownissuer") {
+        format!("{detail}；TLS 签发者不受信任：请配置客户端信任的 CA，或核对提供商的 TLS 设置（仅 vertex 的显式 insecureTls: true 可关闭校验）；测试不会自动开启 insecureTls")
+    } else {
+        detail
+    }
+}
+
+/// HTTP 目标也必须经两跳 CONNECT。reqwest 对 http:// 发 absolute-form GET，
+/// 而现有 proxy_chain 只接受 CONNECT；这里显式建隧道后只发根路径 GET。
+/// HTTPS 仍交给 reqwest 完成 CONNECT + TLS，并使用与真实转发相同的 TLS builder。
+async fn test_plain_http_chain(local: &ResolvedProxy, target: &url::Url) -> Result<u16, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn read_head(stream: &mut tokio::net::TcpStream) -> Result<u16, String> {
+        let mut head = Vec::new();
+        let mut byte = [0; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() >= 65_536 {
+                return Err("HTTP 响应头超过 64 KiB".to_string());
+            }
+            stream.read_exact(&mut byte).await.map_err(|error| format!("读取 HTTP 响应失败: {error}"))?;
+            head.push(byte[0]);
+        }
+        let text = std::str::from_utf8(&head).map_err(|_| "HTTP 响应头无效".to_string())?;
+        let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+        if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+            return Err("未收到有效 HTTP 响应".to_string());
+        }
+        parts.next().filter(|code| code.len() == 3).and_then(|code| code.parse::<u16>().ok())
+            .filter(|code| (100..600).contains(code)).ok_or_else(|| "HTTP 状态码无效".to_string())
+    }
+    let host = &target[url::Position::BeforeHost..url::Position::AfterHost];
+    let authority = format!("{host}:{}", target.port_or_known_default().ok_or("目标端口无效")?);
+    let mut stream = tokio::net::TcpStream::connect((local.host.as_str(), local.port.ok_or("代理链端口无效")?))
+        .await.map_err(|error| format!("连接代理链失败: {error}"))?;
+    let auth = if local.username.is_empty() { String::new() } else {
+        use base64::Engine;
+        format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", local.username, local.password)))
+    };
+    stream.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n").as_bytes())
+        .await.map_err(|error| format!("建立 CONNECT 隧道失败: {error}"))?;
+    if read_head(&mut stream).await? != 200 {
+        return Err("代理链 CONNECT 未成功，未收到目标 HTTP 响应".to_string());
+    }
+    stream.write_all(format!("GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {DEFAULT_USER_AGENT}\r\nAccept: application/json\r\nConnection: close\r\n\r\n").as_bytes())
+        .await.map_err(|error| format!("发送目标 GET 失败: {error}"))?;
+    // 不跟随 Location，也不把代理的 200 Connection Established 当成目标响应。
+    loop {
+        let status = read_head(&mut stream).await?;
+        if status >= 200 || status == 101 {
+            return Ok(status);
+        }
+    }
+}
+
+/// 兼容入口；TLS 测试仅由已保存的 provider 配置显式开启。
 pub async fn test_account_route(
     proxy: Option<&ResolvedProxy>,
     front: Option<&ResolvedProxy>,
     target_url: &str,
 ) -> Value {
+    test_account_route_with_tls(front, proxy, target_url, false).await
+}
+
+/// 完整账号路由探针，15 秒覆盖构造、CONNECT、TLS 和目标响应头。
+/// 只请求 origin 根路径，不跟跳转、不带账号认证、失败不回退单跳或直连。
+pub async fn test_account_route_with_tls(
+    front: Option<&ResolvedProxy>,
+    proxy: Option<&ResolvedProxy>,
+    target_url: &str,
+    accept_any_cert: bool,
+) -> Value {
     let started = std::time::Instant::now();
+    let parsed = url::Url::parse(target_url).map_err(|_| "测试目标 URL 无效".to_string())
+        .and_then(|mut target| {
+            if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none()
+                || !target.username().is_empty() || target.password().is_some() || target.port() == Some(0)
+            {
+                return Err("测试目标必须是无凭证的 HTTP/HTTPS 地址".to_string());
+            }
+            target.set_path("/");
+            target.set_query(None);
+            target.set_fragment(None);
+            Ok(target)
+        });
+    let public_target = parsed.as_ref().map(|url| url.as_str()).unwrap_or("").to_string();
     let probe = async {
         validate_account_route(proxy, front)?;
-        let target = url::Url::parse(target_url).map_err(|_| "测试目标 URL 无效".to_string())?;
-        if !matches!(target.scheme(), "http" | "https")
-            || target.host_str().is_none()
-            || target.path() != "/"
-            || target.query().is_some()
-            || target.fragment().is_some()
-            || !target.username().is_empty()
-            || target.password().is_some()
-            || target.port() == Some(0)
-        {
-            return Err("测试目标必须是无凭证的 HTTP/HTTPS origin + '/'".to_string());
+        let target = parsed?;
+        let (back_owned, front_owned) = (proxy.cloned(), front.cloned());
+        let effective = tokio::task::spawn_blocking(move || effective_route_proxy(back_owned.as_ref(), front_owned.as_ref()))
+            .await.map_err(|error| format!("创建代理链失败: {error}"))??;
+        // reqwest 的明文 HTTP 代理请求是 absolute-form GET；此处明确 CONNECT，
+        // 两跳不会因 http:// 目标变成只走一跳，单跳认证也只发给代理。
+        if let Some(local) = effective.as_ref().filter(|hop| hop.protocol == "http" && target.scheme() == "http") {
+            return test_plain_http_chain(local, &target).await;
         }
-        // 建链可能阻塞（起监听器 / DNS），放到阻塞池
-        let (client, effective) = match (front, proxy) {
-            (Some(front), Some(back)) => {
-                let (front, back) = (front.clone(), back.clone());
-                tokio::task::spawn_blocking(move || client_for_route(Some(&back), Some(&front)))
-                    .await
-                    .map_err(|error| format!("创建代理链失败: {error}"))??
-            }
-            _ => {
-                let owned = proxy.cloned();
-                let client = tokio::task::spawn_blocking(move || client_for(owned.as_ref()))
-                    .await
-                    .map_err(|error| format!("创建测试客户端失败: {error}"))?;
-                (client, proxy.cloned())
-            }
-        };
-        let response = client
-            .get(target)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|error| describe_error_detail(&error))?;
-        Ok::<_, String>((response.status().as_u16(), effective))
+        let client = tokio::task::spawn_blocking(move || account_route_client(effective.as_ref(), accept_any_cert))
+            .await.map_err(|error| format!("创建测试客户端失败: {error}"))??;
+        let response = client.get(target).header("Accept", "application/json")
+            .timeout(Duration::from_millis(DEFAULT_TEST_TIMEOUT_MS))
+            .send().await.map_err(|error| describe_error_detail(&error))?;
+        Ok(response.status().as_u16())
     };
-    let outcome = tokio::time::timeout(Duration::from_secs(15), probe).await;
+    let result = match tokio::time::timeout(Duration::from_millis(DEFAULT_TEST_TIMEOUT_MS), probe).await {
+        Ok(result) => result,
+        Err(_) => Err("连接超时（15 秒，包含完整代理链）".to_string()),
+    };
     let mut data = json!({
-        "success": false,
+        "success": result.is_ok(),
         "durationMs": started.elapsed().as_millis() as u64,
-        "targetUrl": target_url,
+        "targetUrl": public_target,
+        "tlsVerification": if accept_any_cert { "disabled" } else { "strict" },
         "chained": front.is_some() && proxy.is_some(),
         "proxy": describe_public(proxy),
         "frontProxy": describe_public(front),
         "note": "成功仅表示收到目标 HTTP 响应，不代表账号鉴权、模型权限或付费生成成功",
     });
-    match outcome {
-        Ok(Ok((status, effective))) => {
-            data["success"] = json!(true);
-            data["status"] = json!(status);
-            data["effective"] = describe_public(effective.as_ref());
-        }
-        Ok(Err(error)) => data["error"] = json!(error),
-        Err(_) => data["error"] = json!("连接超时（15 秒，包含完整代理链）"),
+    match result {
+        Ok(status) => data["status"] = json!(status),
+        Err(error) => data["error"] = json!(account_route_error(error)),
     }
     data
+}
+
+#[cfg(test)]
+mod egress_observation_tests {
+    use super::*;
+
+    fn node(source: &str, label: &str, host: &str, port: Option<u16>) -> ResolvedProxy {
+        ResolvedProxy {
+            source: source.into(), protocol: "http".into(), host: host.into(), port,
+            username: String::new(), password: String::new(), label: label.into(),
+        }
+    }
+
+    /// 三种档位各自成一种 `kind`，直连与系统代理不认池条目 id。
+    #[test]
+    fn static_kinds_are_distinct_and_never_borrow_a_pool_id() {
+        let direct = observation(None, None, false, "pool-1");
+        assert_eq!(direct.kind.as_deref(), Some("direct"));
+        assert_eq!(direct.name, "直连");
+        assert!(direct.id.is_empty() && direct.host.is_empty() && direct.port.is_none());
+        let system = observation(None, None, true, "pool-1");
+        assert_eq!(system.kind.as_deref(), Some("system"));
+        assert!(!system.temporary && system.id.is_empty() && system.host.is_empty());
+        // 前端对未知取值一律当动态名字渲染，未知不能写成直连（那是在骗人）
+        assert_ne!(EgressNode::unknown().kind, direct.kind);
+        assert_eq!(observation(Some(&node("custom", "", "10.0.0.1", Some(8080))), None, true, "").kind.as_deref(), Some("proxy"));
+    }
+
+    /// 无 label 的出口用 `host:port` 兜底；端口未知写成 `?` 而不是编一个 0。
+    #[test]
+    fn unlabeled_proxy_falls_back_to_address_and_keeps_null_port() {
+        let labeled = node("pool:p1", " 香港一 ", "127.0.0.1", Some(19101));
+        let observed = observation(Some(&labeled), None, false, "p1");
+        assert_eq!(observed.name, " 香港一 ");
+        assert_eq!(observed.id, "p1");
+        assert_eq!(observed.port, Some(19101));
+        let bare = observation(Some(&node("custom", "   ", "10.0.0.1", Some(8080))), None, false, "");
+        assert_eq!(bare.name, "10.0.0.1:8080");
+        let homeless = observation(Some(&node("custom", "", "10.0.0.1", None)), None, false, "");
+        assert_eq!(homeless.name, "10.0.0.1:?");
+        assert_eq!(homeless.port, None);
+    }
+
+    /// 两跳链按「前置 → 第二跳」排序，不带单条池条目 id，任一跳临时即整条临时。
+    #[test]
+    fn chain_orders_front_first_and_has_no_single_pool_identity() {
+        let front = node("custom", "Clash 本地", "127.0.0.1", Some(7890));
+        let back = node("pool:p2", "Vault 出口", "127.0.0.1", Some(19102));
+        let observed = observation(Some(&back), Some(&front), false, "p2");
+        assert_eq!(observed.name, "Clash 本地 → Vault 出口");
+        assert_eq!(observed.kind.as_deref(), Some("chain"));
+        assert!(observed.id.is_empty(), "两跳链不该带第二跳的池条目 id");
+        assert_eq!(observed.host, back.host);
+        assert!(!observed.temporary);
+        let temporary_front = node("temporary:mock", "临时节点", "127.0.0.1", Some(19103));
+        assert!(observation(Some(&back), Some(&temporary_front), false, "").temporary);
+        assert!(observation(Some(&node("temporary:mock", "临时节点", "127.0.0.1", Some(19104))), None, false, "").temporary);
+    }
+
+    /// 落库形态与前端读侧共用同一份 JSON 键；缺端口是 null 而不是 0。
+    #[test]
+    fn json_shape_is_stable_and_omits_kind_when_absent() {
+        let value = serde_json::to_value(observation(None, None, false, "")).unwrap();
+        assert_eq!(value["kind"], "direct");
+        assert_eq!(value["port"], serde_json::Value::Null);
+        assert_eq!(value["temporary"], false);
+        let decoded: EgressNode = serde_json::from_value(serde_json::json!({"id":"a","name":"A","host":"127.0.0.1","port":null,"temporary":true})).unwrap();
+        assert_eq!(decoded.kind, None);
+        assert_eq!(decoded.port, None);
+        assert!(decoded.temporary);
+    }
+}
+
+#[cfg(test)]
+mod account_route_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+
+    fn proxy(port: u16) -> ResolvedProxy {
+        ResolvedProxy {
+            source: "custom".into(), protocol: "http".into(), host: "127.0.0.1".into(),
+            port: Some(port), username: String::new(), password: String::new(), label: "local test".into(),
+        }
+    }
+
+    async fn head(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert!(bytes.len() < 65_536);
+            bytes.push(stream.read_u8().await.expect("complete HTTP headers"));
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    // 保证测试失败也会终止本测试的监听/转发任务；不使用真实网络或数据库。
+    struct Task(JoinHandle<()>);
+    impl Drop for Task {
+        fn drop(&mut self) { self.0.abort(); }
+    }
+
+    async fn origin(status: u16, location: Option<String>) -> (String, tokio::sync::oneshot::Receiver<String>, Task) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task = Task(tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = head(&mut stream).await;
+            sender.send(request).unwrap();
+            let location = location.map(|value| format!("Location: {value}\r\n")).unwrap_or_default();
+            stream.write_all(format!("HTTP/1.1 {status} Test\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        }));
+        (url, receiver, task)
+    }
+
+    async fn connect_hop(expected_target: String, reject: bool) -> (ResolvedProxy, tokio::sync::oneshot::Receiver<String>, Task) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = proxy(listener.local_addr().unwrap().port());
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task = Task(tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let request = head(&mut client).await;
+            assert_eq!(request.lines().next().unwrap(), format!("CONNECT {expected_target} HTTP/1.1"));
+            sender.send(request).unwrap();
+            if reject {
+                client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                return;
+            }
+            // expected_target 由本测试的 loopback listener 生成，不解析任意请求目标。
+            let mut upstream = TcpStream::connect(&expected_target).await.unwrap();
+            client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        }));
+        (proxy, receiver, task)
+    }
+
+    #[test]
+    fn route_validation_and_local_endpoint_are_fail_closed() {
+        let back = proxy(8080);
+        let mut front = proxy(8081);
+        assert!(validate_account_route(None, Some(&front)).is_err());
+        front.protocol = "socks5".into();
+        assert!(validate_account_route(Some(&back), Some(&front)).is_err());
+        assert!(validate_account_route(Some(&front), Some(&back)).is_err());
+        assert!(validate_account_route(Some(&front), None).is_ok());
+        for port in [None, Some(0)] {
+            front.port = port;
+            assert!(validate_account_route(Some(&front), None).is_err());
+        }
+        for address in ["bad", "192.0.2.1:8080", "127.0.0.1:0"] {
+            assert!(chain_local_proxy(&super::super::proxy_chain::ChainEndpoint { local_addr: address.into(), label: "test".into() }).is_err());
+        }
+        let local = chain_local_proxy(&super::super::proxy_chain::ChainEndpoint { local_addr: "127.0.0.1:8080".into(), label: "test".into() }).unwrap();
+        assert_eq!(local.protocol, "http");
+        assert!(local.username.is_empty() && local.password.is_empty());
+        assert!(account_route_client(Some(&ResolvedProxy { port: None, ..back }), false).is_err());
+    }
+
+    #[test]
+    fn strict_client_returns_construction_errors() {
+        let mut invalid = proxy(8080);
+        invalid.source = "test:strict-construction-errors".into();
+        invalid.port = None;
+        for accept_any_cert in [false, true] {
+            let error = try_client_for_with_tls(Some(&invalid), accept_any_cert).unwrap_err();
+            assert!(error.contains("代理主机或端口无效"), "{error}");
+        }
+        invalid.port = Some(8080);
+        invalid.host = "[invalid".into();
+        let error = try_client_for_with_tls(Some(&invalid), false).unwrap_err();
+        assert!(error.contains("代理主机或端口无效"), "{error}");
+    }
+
+    #[test]
+    fn strict_client_still_errors_after_legacy_fallback() {
+        let mut invalid = proxy(8080);
+        invalid.source = "test:legacy-fallback-isolation".into();
+        invalid.port = None;
+        for accept_any_cert in [false, true] {
+            let _fallback = client_for_with_tls(Some(&invalid), accept_any_cert);
+            let error = try_client_for_with_tls(Some(&invalid), accept_any_cert).unwrap_err();
+            assert!(error.contains("代理主机或端口无效"), "{error}");
+            let key = cache_key_with_tls(
+                Some(&invalid), &crate::server::config::timeout_settings(), accept_any_cert,
+            );
+            let guard = lock_clients();
+            assert!(!guard.as_ref().unwrap().entries.contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn strict_client_reuses_valid_proxy_cache_with_legacy_wrapper() {
+        let mut valid = proxy(8080);
+        valid.source = "test:strict-cache-reuse".into();
+        let first = try_client_for_with_tls(Some(&valid), false).unwrap();
+        let second = try_client_for_with_tls(Some(&valid), false).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &client_for_with_tls(Some(&valid), false)));
+    }
+
+    #[test]
+    fn strict_client_cache_isolates_tls_modes() {
+        let mut valid = proxy(8080);
+        valid.source = "test:strict-tls-isolation".into();
+        let verified = try_client_for_with_tls(Some(&valid), false).unwrap();
+        let permissive = try_client_for_with_tls(Some(&valid), true).unwrap();
+        assert!(!Arc::ptr_eq(&verified, &permissive));
+        assert!(Arc::ptr_eq(&verified, &try_client_for_with_tls(Some(&valid), false).unwrap()));
+        assert!(Arc::ptr_eq(&permissive, &try_client_for_with_tls(Some(&valid), true).unwrap()));
+    }
+
+    #[test]
+    fn cache_identity_separates_credentials_and_temporary_generations() {
+        let mut a=proxy(1234); let mut b=a.clone(); let settings=TimeoutSettings::default();
+        b.password="different".into();
+        assert_ne!(cache_key_with_tls(Some(&a),&settings,false),cache_key_with_tls(Some(&b),&settings,false));
+        a.source="temporary:one".into(); b=a.clone(); b.source="temporary:two".into();
+        assert_ne!(cache_key_with_tls(Some(&a),&settings,false),cache_key_with_tls(Some(&b),&settings,false));
+    }
+    #[test]
+    fn full_route_identity_isolates_front_credentials_and_generations() {
+        let back = proxy(1234);
+        let front = proxy(1235);
+        let mut changed = front.clone();
+        changed.password = "different".into();
+        assert_ne!(route_identity(Some(&back), Some(&front), false), route_identity(Some(&back), Some(&changed), false));
+        changed = front.clone();
+        changed.source = "temporary:new-instance".into();
+        assert_ne!(route_identity(Some(&back), Some(&front), false), route_identity(Some(&back), Some(&changed), false));
+        assert_ne!(route_identity(Some(&back), None, false), route_identity(Some(&back), Some(&front), false));
+    }
+
+    #[test]
+    fn unknown_issuer_is_explained_without_changing_tls() {
+        let detail = account_route_error("invalid peer certificate: UnknownIssuer".into());
+        assert!(detail.contains("CA") && detail.contains("提供商") && detail.contains("不会自动"));
+        assert_eq!(account_route_error("connection refused".into()), "connection refused");
+        let settings = TimeoutSettings::default();
+        assert_ne!(cache_key_with_tls(None, &settings, false), cache_key_with_tls(None, &settings, true));
+    }
+
+    #[tokio::test]
+    async fn direct_http_response_does_not_follow_redirects_or_send_credentials() {
+        let trap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect = format!("http://localhost:{}/secret", trap.local_addr().unwrap().port());
+        let (url, request, _task) = origin(302, Some(redirect)).await;
+        let result = test_account_route_with_tls(None, None, &format!("{url}private/token?key=hidden#secret"), false).await;
+        assert_eq!(result["success"], true);
+        assert_eq!(result["status"], 302);
+        assert_eq!(result["targetUrl"], url);
+        assert_eq!(result["tlsVerification"], "strict");
+        assert_eq!(result["chained"], false);
+        assert!(result.get("ip").is_none());
+        let request = request.await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get / http/1.1\r\n"));
+        assert!(!request.contains("authorization:") && !request.contains("api-key:") && !request.contains("cookie:"));
+        assert!(tokio::time::timeout(Duration::from_millis(100), trap.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn two_connect_hops_reach_http_origin_with_separate_proxy_auth() {
+        let (url, request, _origin) = origin(401, None).await;
+        let target = url.trim_start_matches("http://").trim_end_matches('/').to_string();
+        let (mut back, back_request, _back) = connect_hop(target, false).await;
+        back.username = "back".into(); back.password = "secret".into();
+        let (mut front, front_request, _front) = connect_hop(format!("127.0.0.1:{}", back.port.unwrap()), false).await;
+        front.username = "front".into(); front.password = "secret".into();
+        let result = tokio::time::timeout(Duration::from_secs(3), test_account_route_with_tls(Some(&front), Some(&back), &url, false)).await.unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["status"], 401);
+        assert_eq!(result["chained"], true);
+        assert_eq!(result["tlsVerification"], "strict");
+        assert!(front_request.await.unwrap().contains("Proxy-Authorization: Basic ZnJvbnQ6c2VjcmV0"));
+        assert!(back_request.await.unwrap().contains("Proxy-Authorization: Basic YmFjazpzZWNyZXQ="));
+        let request = request.await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get / http/1.1\r\n"));
+        assert!(!request.contains("authorization:") && !request.contains("api-key:") && !request.contains("cookie:"));
+        assert!(!result.to_string().contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn cached_clients_at_same_proxy_address_do_not_reuse_other_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut first = proxy(listener.local_addr().unwrap().port());
+        first.username = "same".into();
+        first.password = "one".into();
+        let mut second = first.clone();
+        second.password = "two".into();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let _server = Task(tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                requests.push(head(&mut stream).await);
+                stream.write_all(b"HTTP/1.1 204 No Content
+Content-Length: 0
+Connection: close
+
+").await.unwrap();
+            }
+            sender.send(requests).unwrap();
+        }));
+        for hop in [&first, &second] {
+            let client = try_client_for_with_tls(Some(hop), false).unwrap();
+            let response = client.get("http://authentication-test.invalid/")
+                .timeout(Duration::from_secs(2)).send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 204);
+        }
+        let requests = receiver.await.unwrap();
+        assert!(requests[0].to_ascii_lowercase().contains("proxy-authorization: basic c2ftztpvbmu="));
+        assert!(requests[1].to_ascii_lowercase().contains("proxy-authorization: basic c2ftztp0d28="));
+    }
+
+    #[tokio::test]
+    async fn failed_connect_never_falls_back_to_back_proxy_or_direct() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let back = proxy(back_listener.local_addr().unwrap().port());
+        let (front, request, _front) = connect_hop(back_listener.local_addr().unwrap().to_string(), true).await;
+        let url = format!("http://{}/", target.local_addr().unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(3), test_account_route_with_tls(Some(&front), Some(&back), &url, false)).await.unwrap();
+        assert_eq!(result["success"], false, "{result}");
+        assert_eq!(result["chained"], true);
+        assert!(result.get("status").is_none());
+        assert!(request.await.is_ok());
+        assert!(tokio::time::timeout(Duration::from_millis(100), back_listener.accept()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), target.accept()).await.is_err());
+    }
+
+    /// 探针客户端每次新建连接，且完全不进共享的出口缓存。
+    ///
+    /// 订阅节点的统一测试口是**同一个** `127.0.0.1:<testPort>`，节点靠内核切组
+    /// 区分。若探针沿用按地址缓存的 Client，上一条节点建立的 keep-alive 隧道会
+    /// 被后续节点继续使用，切组根本没有生效 —— 批量测试里排在后面的节点就都从
+    /// 第一个节点的 IP 出去。这里数一下假「测试口」收到的连接数：复用会只收到 1 条。
+    #[tokio::test]
+    async fn probe_client_opens_a_new_connection_and_stays_out_of_the_shared_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let _server = Task(tokio::spawn(async move {
+            let mut accepted = 0usize;
+            let mut held = Vec::new();
+            while let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_millis(400), listener.accept()).await
+            {
+                accepted += 1;
+                let _ = head(&mut stream).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                held.push(stream);
+            }
+            sender.send(accepted).ok();
+        }));
+        let mut hop = proxy(port);
+        hop.source = "test:probe-pool-isolation".into();
+        for _ in 0..2 {
+            let client = Arc::new(test_client(Some(&hop)).unwrap());
+            let response = client.get("http://probe-target.invalid/")
+                .timeout(Duration::from_secs(2)).send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 200);
+        }
+        assert_eq!(receiver.await.unwrap(), 2, "每次探针都要新建连接，不能复用一个地址上留下的隧道");
+        let key = cache_key_with_tls(Some(&hop), &crate::server::config::timeout_settings(), false);
+        assert!(!lock_clients().as_ref().is_some_and(|cache| cache.entries.contains_key(&key)));
+    }
 }

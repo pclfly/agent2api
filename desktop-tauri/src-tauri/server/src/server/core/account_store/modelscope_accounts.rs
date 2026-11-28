@@ -31,7 +31,10 @@ impl AccountStore {
         let mut value = record.to_value();
         if let Some(object) = value.as_object_mut() {
             object.remove("accessToken");
-            object.insert("available".to_string(), Value::Bool(record.enabled()));
+            // `available` 只表达「凭证完整」，不跟 `enabled` 走 —— 禁用只表示
+            // 不参与转发，余额查询 / 签到 / 续期仍然要能跑（见
+            // `usage_query` 与 `billing::checkin` 的模块头）。
+            object.insert("available".to_string(), Value::Bool(record.has_credentials()));
             object.insert("hasToken".to_string(), Value::Bool(true));
         }
         value

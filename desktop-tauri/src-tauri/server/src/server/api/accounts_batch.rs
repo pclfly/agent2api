@@ -38,21 +38,29 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
     // 批量改代理后要不要去启用它引用的池条目，得看**写入结果**而不是请求内容：
     // 这条批量只携带 proxy，所以「有一条账号记下了变更」就等价于「代理真的变了」
     // （全部被准入校验拦下时一条变更都不会有，那种情况不该去动池）。
-    let mut proxy_target: Option<Value> = None;
+    let mut proxy_targets: Vec<(String, Value)> = Vec::new();
     let result = match action.as_str() {
         "remove" => state.store().batch_remove(&ids),
         "enable" | "disable" => {
             let enabled = action == "enable";
             state.store().batch_update(&ids, &json!({ "enabled": enabled }))
         }
-        "proxy" => {
-            // 允许 proxy=null（批量改为直连）；缺字段是显式报错
-            let Some(target) = payload.get("proxy") else {
-                return management_error(400, "批量修改代理时缺少 proxy 字段");
-            };
-            proxy_target = crate::server::core::proxies::normalize_account_proxy(target)
-                .unwrap_or(None);
-            state.store().batch_update(&ids, &json!({ "proxy": target }))
+        "proxy" | "frontProxy" => {
+            let mut patch = Map::new();
+            for key in ["proxy", "frontProxy"] {
+                if let Some(target) = payload.get(key) {
+                    let normalized = match crate::server::core::proxies::normalize_account_proxy(target) {
+                        Ok(config) => config.unwrap_or(Value::Null),
+                        Err(error) => return super::accounts::proxy_error(error),
+                    };
+                    proxy_targets.push((key.to_string(), normalized.clone()));
+                    patch.insert(key.to_string(), normalized);
+                }
+            }
+            if patch.is_empty() {
+                return management_error(400, "批量修改代理时缺少 proxy / frontProxy 字段");
+            }
+            state.store().batch_update(&ids, &Value::Object(patch))
         }
         "concurrency" => {
             // 并发上限（0 = 不限）；缺字段是显式报错，值本身由 store 归一
@@ -107,14 +115,16 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
             }
             // 批量改代理成功后才动池条目：写失败时不该把节点悄悄打开。
             // 写进 `autoEnabledProxy`，与单账号那条的 `changes` 说明同口径。
-            if let Some(target) = proxy_target {
+            for (key, target) in proxy_targets {
                 let touched = value
                     .get("ok")
                     .and_then(Value::as_array)
                     .map(|items| items.iter().any(|item| {
                         item.get("changes")
                             .and_then(Value::as_array)
-                            .is_some_and(|changes| !changes.is_empty())
+                            .is_some_and(|changes| changes.iter().filter_map(Value::as_str).any(|change| {
+                                change.starts_with(if key == "proxy" { "代理 → " } else { "前置跳 → " })
+                            }))
                     }))
                     .unwrap_or(false);
                 if touched {
@@ -128,15 +138,15 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
                     // 这些账号刚引用的订阅节点可能从没分配过监听端口（内核上一轮
                     // 启动时还没人引用它）—— 那种情况启用那一步没有可做的，
                     // 但转发仍会报「未分配端口」，所以每次改代理都对一次账。
-                    let mut body = Value::Object(merged);
-                    super::proxies::annotate_listener_reconcile(
-                        &mut body,
-                        super::proxies::reconcile_listeners(state.store()),
-                    );
-                    return ok_json(body);
                 }
             }
-            ok_json(Value::Object(merged))
+            // 删除/禁用/清除前置跳同样可能留下 stale 常驻监听器。
+            let mut body = Value::Object(merged);
+            super::proxies::annotate_listener_reconcile(
+                &mut body,
+                super::proxies::reconcile_listeners(state.store()),
+            );
+            ok_json(body)
         }
         Err(error) => store_error(error),
     }

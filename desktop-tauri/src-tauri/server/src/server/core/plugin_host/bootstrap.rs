@@ -75,6 +75,70 @@ impl StoreCallbacks {
         }
         Ok(actual)
     }
+
+    /// Read route configuration from the gateway-owned record, never from an
+    /// untrusted callback URL/secret. Recheck ownership around the blocking read.
+    async fn route_config(
+        &self, provider: &str, account: &str,
+    ) -> Result<(serde_json::Value, serde_json::Value), proto::WireError> {
+        self.check_account(account, Some(provider))?;
+        let store = self.store.clone();
+        let account = account.to_string();
+        let expected = provider.to_string();
+        let config = crate::server::core::blocking::run(move || {
+            let record = store.read_state().accounts.into_iter().find(|record| record.id() == account)?;
+            if record.provider() != expected { return None; }
+            // Old plugin accounts may carry their saved route in pluginSecret;
+            // this is persisted account configuration, never RPC input.
+            let proxy = record.get("proxy")
+                .or_else(|| record.get("pluginSecret").and_then(|secret| secret.get("proxy")))
+                .cloned().unwrap_or(serde_json::Value::Null);
+            let front = record.get("frontProxy")
+                .or_else(|| record.get("pluginSecret").and_then(|secret| secret.get("frontProxy")))
+                .cloned().unwrap_or(serde_json::Value::Null);
+            Some((proxy, front))
+        }).await.map_err(|error| proto::WireError::with_code(error.message, proto::WireError::INTERNAL))?;
+        config.ok_or_else(|| proto::WireError::with_code("账号不存在或归属已变化", super::CALLBACK_FORBIDDEN))
+    }
+
+    async fn project_account(
+        &self, provider: &str, id: &str, scope: &super::MaintenanceScope,
+        deadline: tokio::time::Instant, allow_prepare: bool,
+    ) -> Result<serde_json::Value, proto::WireError> {
+        let (proxy, front) = self.route_config(provider, id).await?;
+        let route = scope.route(id, &proxy, &front, deadline, allow_prepare).await;
+        // A callback must never return a cold temporary listener without an
+        // active parent operation owner. Fixed routes do not need a lease.
+        self.check_account(id, Some(provider))?;
+        let store = self.store.clone();
+        let account = id.to_string();
+        let mut record = crate::server::core::blocking::run(move || store.plugin_account(&account)).await
+            .map_err(|error| proto::WireError::with_code(error.message, proto::WireError::INTERNAL))?
+            .ok_or_else(|| proto::WireError::with_code("账号不存在", proto::WireError::NOT_FOUND))?;
+        if record.get("provider").and_then(serde_json::Value::as_str) != Some(provider) {
+            return Err(proto::WireError::with_code("账号不属于请求的提供商", super::CALLBACK_FORBIDDEN));
+        }
+        // Preparation can wait while settings change; never overlay an old
+        // listener onto a newly read credential/route snapshot.
+        let current = self.route_config(provider, id).await?;
+        if current != (proxy, front) {
+            return Err(super::maintenance::route_error("账号代理配置已变化，请重新读取"));
+        }
+        let proxy = match route {
+            Ok(route) if route.requires_owner() && !scope.active() => {
+                serde_json::json!({ "state": "failed", "message": "插件维护调用已结束" })
+            }
+            Ok(route) => route.store_proxy()?,
+            Err(error) => serde_json::json!({ "state": "failed", "message": error.message }),
+        };
+        // The endpoint is already the effective chain. A second frontProxy in
+        // the projection would make strict plugin transports chain it twice.
+        if let Some(object) = record.as_object_mut() {
+            object.insert("proxy".into(), proxy);
+            object.insert("frontProxy".into(), serde_json::Value::Null);
+        }
+        Ok(record)
+    }
 }
 
 /// 一条账号记录的 `secret` / `public` 分界。
@@ -100,6 +164,17 @@ impl GatewayCallbacks for StoreCallbacks {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>,
     > {
+        self.store_get_scoped(provider, account, super::MaintenanceScope::default(),
+            tokio::time::Instant::now() + Duration::from_secs(120))
+    }
+
+    fn store_get_scoped(
+        &self,
+        provider: String,
+        account: String,
+        scope: super::MaintenanceScope,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>> {
         Box::pin(async move {
             self.check_provider(&provider)?;
             // 空 id = 已授权 provider 的队首账号；不向默认 WorkBuddy 回落。
@@ -118,23 +193,7 @@ impl GatewayCallbacks for StoreCallbacks {
                     proto::WireError::NOT_FOUND,
                 ));
             };
-            self.check_account(&id, Some(&provider))?;
-            let store = self.store.clone();
-            let record = crate::server::core::blocking::run(move || store.plugin_account(&id)).await
-                .map_err(|error| proto::WireError::with_code(error.message, proto::WireError::INTERNAL))?;
-            let Some(record) = record else {
-                return Err(proto::WireError::with_code(
-                    "账号不存在",
-                    proto::WireError::NOT_FOUND,
-                ));
-            };
-            // 读归属与读记录之间可能有并行迁移；出口再次核对，不泄漏错家 secret。
-            if record.get("provider").and_then(serde_json::Value::as_str) != Some(provider.as_str()) {
-                return Err(proto::WireError::with_code(
-                    "账号不属于请求的提供商", super::CALLBACK_FORBIDDEN,
-                ));
-            }
-            Ok(record)
+            self.project_account(&provider, &id, &scope, deadline, true).await
         })
     }
 
@@ -144,16 +203,65 @@ impl GatewayCallbacks for StoreCallbacks {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>,
     > {
+        self.store_list_scoped(provider, super::MaintenanceScope::default(),
+            tokio::time::Instant::now() + Duration::from_secs(120))
+    }
+
+    fn store_list_scoped(
+        &self,
+        provider: String,
+        scope: super::MaintenanceScope,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>> {
         Box::pin(async move {
             self.check_provider(&provider)?;
             let store = self.store.clone();
-            let list = crate::server::core::blocking::run(move || {
-                store.route_account_ids_for_provider(&provider).into_iter()
-                    .filter_map(|id| store.plugin_account(&id))
-                    .filter(|record| record.get("provider").and_then(serde_json::Value::as_str) == Some(provider.as_str()))
-                    .collect::<Vec<_>>()
-            }).await.map_err(|error| proto::WireError::with_code(error.message, proto::WireError::INTERNAL))?;
+            let requested = provider.clone();
+            let ids = crate::server::core::blocking::run(move || store.route_account_ids_for_provider(&requested))
+                .await.map_err(|error| proto::WireError::with_code(error.message, proto::WireError::INTERNAL))?;
+            let mut list = Vec::with_capacity(ids.len());
+            for id in ids {
+                // Enumeration is not permission to spawn every account's cold
+                // kernel. Reuse active pins; store.get prepares a named account.
+                match self.project_account(&provider, &id, &scope, deadline, false).await {
+                    Ok(record) => list.push(record),
+                    Err(error) if matches!(error.code.as_deref(), Some(proto::WireError::NOT_FOUND | super::CALLBACK_FORBIDDEN)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
             Ok(serde_json::Value::Array(list))
+        })
+    }
+
+    fn maintenance_routes_enabled(&self) -> bool { true }
+
+    fn prepare_operation(
+        &self,
+        mut params: serde_json::Value,
+        scope: super::MaintenanceScope,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>> {
+        Box::pin(async move {
+            // Upstream already prepared a route (including explicit direct).
+            // Never replace that endpoint with raw account rotation.
+            if params.get("proxy_override").and_then(serde_json::Value::as_bool) == Some(true) { return Ok(params); }
+            let account = params.get("account").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            if account.is_empty() { return Ok(params); }
+            let provider = params.get("provider").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            self.check_provider(&provider)?;
+            let (proxy, front) = self.route_config(&provider, &account).await?;
+            let route = scope.route(&account, &proxy, &front, deadline, true).await?;
+            self.check_account(&account, Some(&provider))?;
+            if self.route_config(&provider, &account).await? != (proxy, front) {
+                return Err(super::maintenance::route_error("账号代理配置已变化，请重新发起维护操作"));
+            }
+            if !scope.active() { return Err(super::maintenance::route_error("插件维护调用已结束")); }
+            if let Some(object) = params.as_object_mut() {
+                object.insert("proxy".into(), route.wire()?);
+                object.insert("proxy_override".into(), serde_json::Value::Bool(true));
+                object.remove("frontProxy");
+            }
+            Ok(params)
         })
     }
 
@@ -576,4 +684,76 @@ pub fn spawn(store: AccountStore) {
         let _ = start(store).await;
         super::catalog::spawn();
     });
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn scoped_callbacks_preserve_permissions_and_effective_chain() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("plugin-maintenance-scope");
+        let store = AccountStore::with_db(Some(db));
+        let hop = |port| json!({"source":"custom","protocol":"http","host":"127.0.0.1","port":port});
+        let (record, _) = store.plugin_upsert_account_with_source_and_proxies(
+            "maintenance-test", "workbuddy", "test", &json!({"token":"secret"}), &json!({}), false,
+            "plugin", Some(&hop(10002)), Some(&hop(10001)),
+        ).unwrap();
+        let id = record["id"].as_str().unwrap().to_string();
+        let callbacks = StoreCallbacks::for_providers(store.clone(), vec!["workbuddy".to_string()]);
+        let operations = super::super::maintenance::Operations::default();
+        let owner = operations.begin(1);
+        let scope = owner.maintenance_scope();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let projected = callbacks.store_get_scoped("workbuddy".into(), id.clone(), scope.clone(), deadline).await.unwrap();
+        assert_eq!(projected["secret"]["token"], "secret");
+        assert_eq!(projected["proxy"]["state"], "resolved");
+        assert_eq!(projected["proxy"]["proxy"]["host"], "127.0.0.1");
+        let local = projected["proxy"]["proxy"]["port"].as_u64().unwrap();
+        assert_ne!(local, 10001);
+        assert_ne!(local, 10002);
+        assert!(projected["frontProxy"].is_null());
+        assert!(projected["proxy"]["proxy"].get("source").is_none());
+        assert!(projected["proxy"]["proxy"].get("label").is_none());
+        let prepared = callbacks.prepare_operation(
+            json!({"provider":"workbuddy","account":id,"proxy":{"host":"untrusted","port":1}}), scope.clone(), deadline,
+        ).await.unwrap();
+        assert_eq!(prepared["proxy_override"], true);
+        assert_eq!(prepared["proxy"]["host"], "127.0.0.1");
+        assert_eq!(prepared["proxy"]["port"], local);
+        assert!(prepared.get("frontProxy").is_none());
+        assert!(callbacks.store_get_scoped("not-owned".into(), id.clone(), scope.clone(), deadline).await.is_err());
+        let unbound = StoreCallbacks::new(store);
+        assert!(unbound.store_get_scoped("workbuddy".into(), id, scope, deadline).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn operation_override_and_noaccount_bypass_raw_account_lookup() {
+        let callbacks = StoreCallbacks::new(AccountStore::with_db(None));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let explicit = json!({"provider":"not-owned","account":"missing","proxy_override":true,"proxy":null});
+        assert_eq!(callbacks.prepare_operation(explicit.clone(), super::super::MaintenanceScope::default(), deadline).await.unwrap(), explicit);
+        let noaccount = json!({"provider":"workbuddy","account":""});
+        assert_eq!(callbacks.prepare_operation(noaccount.clone(), super::super::MaintenanceScope::default(), deadline).await.unwrap(), noaccount);
+    }
+
+    #[tokio::test]
+    async fn store_list_reports_cold_rotation_without_preparing_the_pool() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("plugin-list-no-prewarm");
+        let store = AccountStore::with_db(Some(db));
+        let (record, _) = store.plugin_upsert_account_with_source_and_proxy(
+            "cold-maintenance", "workbuddy", "test", &json!({"token":"secret"}), &json!({}), false,
+            "plugin", Some(&json!({"source":"rotate","all":false,"proxyIds":["nonexistent-cold-node"]})),
+        ).unwrap();
+        let callbacks = StoreCallbacks::for_providers(store, vec!["workbuddy".to_string()]);
+        let operations = super::super::maintenance::Operations::default();
+        let owner = operations.begin(1);
+        let list = callbacks.store_list_scoped("workbuddy".into(), owner.maintenance_scope(),
+            tokio::time::Instant::now() + Duration::from_secs(1)).await.unwrap();
+        let found = list.as_array().unwrap().iter().find(|item| item["id"] == record["id"]).unwrap();
+        assert_eq!(found["proxy"]["state"], "failed");
+        assert!(found["proxy"]["message"].as_str().unwrap().contains("按账号读取"));
+        assert_eq!(found["frontProxy"], Value::Null);
+    }
 }

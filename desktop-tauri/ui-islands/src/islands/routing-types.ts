@@ -1,5 +1,6 @@
 import { t } from '../i18n'
 import type { AccountRecord, AccountSorting, BatchAccountsPayload, BatchAccountsResult } from './accounts-shared'
+import type { EgressNode } from './node-visibility'
 
 export type RouteOrderChange = { kind: 'provider' } | { kind: 'account'; provider: string }
 
@@ -111,6 +112,10 @@ export type RouteAttempt = {
   error?: string | null
   notice?: string | null
   bodyBytes?: number | null
+  /** 实际发送节点的落库快照，保留顺序与重复；缺失 / 空数组不代表直连。 */
+  egressNodes?: EgressNode[]
+  /** 只保留了最早的部分节点记录。 */
+  egressNodesTruncated?: boolean
   retries?: Array<{ reason?: string; status?: number | null; delayMs?: number }>
 }
 export type ReplayRow = {

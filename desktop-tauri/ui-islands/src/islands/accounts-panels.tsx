@@ -41,7 +41,7 @@ import {
   TooltipTrigger,
   cn,
   TableRow, TableCell, TableHeader, TableHead as UiTableHead } from '@ui'
-import { formatTime, numberText, poolItemLabel, poolItemSelectable, POOL_VALUE_PREFIX, shared, type AccountRecord, type LimiterRule, type TokenReading, type UsageEntry } from './accounts-shared'
+import { accountProxyField, formatTime, numberText, poolItemLabel, poolItemSelectable, POOL_VALUE_PREFIX, shared, type AccountRecord, type LimiterRule, type TokenReading, type UsageEntry } from './accounts-shared'
 import {
   accountTags, activeLimits, balanceBlockedOf,
   displayNameOf, expiryMillis, formatIntervalSeconds, formatResetText,
@@ -1560,7 +1560,7 @@ export function AccountCell({ account, namesHidden }: { account: AccountRecord; 
   ].filter(Boolean)
 
   const showEmail = email && email !== name
-  const proxyError = account.proxy?.error
+  const proxyError = account.frontProxy?.error || account.proxy?.error
   // 原生 title 的出现时机由浏览器/系统定（悬停约一秒才出，改不了），换成组件库
   // Tooltip：Provider delay=0 悬停即现；Portal 渲染不被表格滚动容器裁剪；
   // 内容一行一个 div（用户要的「一行一个信息」）。
@@ -1599,15 +1599,62 @@ export function AccountCell({ account, namesHidden }: { account: AccountRecord; 
 }
 
 
+/** 只展示后端 peek 摘要，不启动监听器或触发出口切换。
+ *
+ * ── 为什么是「单行 + 省略号 + title」而不是竖排两行 ──────────────
+ * 代理列本身很窄，主用/备用各占一行会把整行账号撑高、把表格挤成参差的行高。
+ * 段长节点名（机场名字常带地区/倍率/标记）在列宽里必然折行，读起来反而更难扫。
+ * 所以两段压成同一行、超出用 `truncate` 省略，完整信息放 `title` ——
+ * 鼠标悬停就能看到全名与地址，不占版面。 */
+export function CurrentRotateNode({ proxy, chained = false }: { proxy: AccountRecord['proxy']; chained?: boolean }) {
+  if ((proxy?.config?.source || proxy?.source) !== 'rotate') return null
+  const nodes = [
+    { kind: t('主用'), node: proxy?.current || proxy?.rotate?.current, id: proxy?.currentId || proxy?.rotate?.currentId },
+    { kind: t('备用'), node: proxy?.standby || proxy?.rotate?.standby, id: proxy?.standbyId || proxy?.rotate?.standbyId },
+  ]
+  const parts: { key: string; title: string; text: string }[] = []
+  for (const { kind, node, id } of nodes) {
+    const label = node?.name || node?.label || node?.proxyId || node?.id || id
+    const hasEndpoint = !!node?.host && Number.isInteger(node.port) && Number(node.port) > 0 && Number(node.port) <= 65535
+    const address = hasEndpoint ? `${node?.protocol || 'http'}://${node?.host}:${node?.port}` : ''
+    // onDemand means an owned temporary listener, NOT a missing listener.
+    // Candidate pool ports remain null even while its prepared temporary port is live.
+    const temporary = hasEndpoint && node?.onDemand === true
+    const status = !hasEndpoint ? t('等待监听') : temporary ? t('临时监听') : ''
+    const hint = !hasEndpoint
+      ? t('后台尚未准备出可用的监听端口')
+      : temporary ? t('临时端口由轮询按需启动；主内核没有给这个节点分配常驻监听端口，最后一个请求结束后回收')
+        : t('使用主内核分配的常驻监听端口')
+    parts.push({
+      key: String(kind),
+      title: [kind, label, address, status, hint, t('端口就绪不代表上游健康')].filter(Boolean).join(' · '),
+      text: [kind, label, status].filter(Boolean).join(' · '),
+    })
+  }
+  if (!parts.length) return null
+  return <span
+    className='mt-1 block min-w-0 max-w-full truncate text-xs text-muted-foreground'
+    aria-label={chained ? t('第二跳轮询状态') : t('轮询状态')}
+    title={parts.map(part => part.title).join('\n')}
+  >
+    {parts.map((part, index) => <span key={part.key}>
+      {index > 0 ? <span className='opacity-50'>{' / '}</span> : null}
+      {part.text}
+    </span>)}
+  </span>
+}
+
 export function ProxyCell({ account }: { account: AccountRecord }) {
-  const proxy = account.proxy
+  const field = accountProxyField(account)
+  const chained = field === 'frontProxy'
+  const proxy = account[field]
   const source = proxy?.config?.source || proxy?.source
   const label = proxy?.label || (source === 'custom' ? t('自定义代理') : t('已设置'))
   const broken = proxy?.error
   const pool = proxyPoolSnapshot()
   const poolItems = Array.isArray(pool) ? pool : []
   /** 已经是「全部候选」的轮询档（行内那一项要打勾并显示成选项文案） */
-  const rotateAll = source === 'rotate' && proxy?.config?.all !== false
+  const rotateAll = !chained && source === 'rotate' && (proxy?.config?.all ?? proxy?.rotate?.all) !== false
   const rotateAllLabel = t('轮询（故障切换）')
 
   // 当前值映射回下拉的值域：池条目用 `pool:<id>`、全量轮询用专门常量、
@@ -1618,7 +1665,9 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
   else if (rotateAll) current = PROXY_ROTATE_ALL
   else if (proxy) current = PROXY_CUSTOM_CURRENT
 
-  const items: Array<{ value: string; label: string; disabled?: boolean }> = [{ value: '', label: t('直连') }]
+  const items: Array<{ value: string; label: string; disabled?: boolean }> = [
+    { value: '', label: chained ? t('移除第一跳（仅用第二跳）') : t('直连') },
+  ]
   for (const item of poolItems) {
     // 文案是「名字（协议 主机:端口）」—— 名字是用户在「网络代理」页起的，
     // 地址是后端解析出来的实时值（见 poolItemLabel）。同一格里多条目同名时
@@ -1661,7 +1710,7 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
   // 要挑具体参与哪几条、或改成「所有上游错误都切换」，去设置弹窗的完整表单。
   // 池里一条出口都没有时置灰：那种状态下轮询必然报「没有可用出口」，
   // 让它可选只会把用户送去一次注定失败的操作。
-  items.push({
+  if (!chained) items.push({
     value: PROXY_ROTATE_ALL,
     label: `${rotateAllLabel}${rotateAll && broken ? t('（不可用）') : ''}`,
     disabled: pool !== null && !poolItems.length,
@@ -1669,7 +1718,8 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
   items.push({ value: PROXY_CUSTOM_EDIT, label: t('自定义代理…') })
 
   const title = broken
-    ? t('代理不可用：{error}（转发时会回退直连）；选「自定义代理…」去修改', { error: broken })
+    ? t('代理不可用：{error}（请求失败，不会回退直连）；选「自定义代理…」去修改', { error: broken })
+    : chained ? t('第一跳：{label}；此处改选只修改第一跳，第二跳保持不变', { label })
     : source === 'rotate'
       ? t('当前：{label}；{strategy}；要改范围或切换策略，选「自定义代理…」', {
         label,
@@ -1687,6 +1737,7 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
   const selected = items.find(item => item.value === current)
 
   return (
+    <div>
     <Select value={current} onValueChange={value => void applyProxyPick(account.id, String(value), current)}>
       {/* 代理解析失败时整格标红：旧实现靠 `.cell-proxy.err .select-trigger` 那条 CSS，
           换成组件库的 Select 之后触发器没有 .select-trigger 这个类名（它走 data-slot），
@@ -1701,6 +1752,8 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
         ))}
       </SelectContent>
     </Select>
+    <CurrentRotateNode proxy={account.proxy} chained={chained} />
+    </div>
   )
 }
 

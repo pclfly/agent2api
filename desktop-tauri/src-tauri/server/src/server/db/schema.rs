@@ -171,6 +171,8 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     "proxyPool",
     // 测试目标与旧端口范围共存于历史记录，配置写入不能清掉这份数据。
     "proxySettings",
+    // 轮询出口的哈希冷却状态，不属于网关配置；改配置不能误删它。
+    "proxyRotateHealth",
     // 订阅功能已下线；保留旧数据，不因修改网关配置而删除。
     "subscriptions",
     // models.dev 模型元数据的刷新结果（core::model_meta::snapshot）：整份

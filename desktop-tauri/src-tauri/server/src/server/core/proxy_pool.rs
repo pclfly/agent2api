@@ -1,6 +1,6 @@
 //! 命名代理池：手动地址与 Clash Verge 端点按 `{source:'pool', proxyId}` 引用。
 //! 条目与最近一次测试结果存于 kv 的 `proxyPool` 保留键。
-//! 旧订阅镜像只保留原始记录，不再列出、解析或参与轮询。
+//! 订阅候选可以尚无常驻监听器；轮询按稳定节点身份准备独立的临时 sidecar。
 
 use std::sync::OnceLock;
 
@@ -139,6 +139,12 @@ pub(crate) fn raw_items() -> Vec<Value> {
     read_items().into_iter().filter(is_supported).collect()
 }
 
+static ROUTING_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Publication fence for asynchronous rotation checks. Updated while the pool's
+/// database write is still serialized, before any reader can see the new rows.
+pub(crate) fn routing_revision() -> u64 {
+    ROUTING_REVISION.load(std::sync::atomic::Ordering::SeqCst)
+}
 fn write_items(items: &[Value]) -> Result<(), String> {
     let db = database()?;
     let text = serde_json::to_string(&json!({ "items": items }))
@@ -150,11 +156,12 @@ fn write_items(items: &[Value]) -> Result<(), String> {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 rusqlite::params![KV_KEY, text],
             )
-            .map(|_| ())
+            .map(|_| { ROUTING_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst); })
             .map_err(|error| format!("保存代理池失败: {error}"))
         })
         .ok_or_else(|| "代理池数据库不可用".to_string())?;
     written?;
+    crate::server::core::proxy_rotate::notify();
     crate::server::core::cloud_sync::auto_sync::notify_change();
     Ok(())
 }
@@ -317,6 +324,26 @@ pub fn resolve_reference(proxy_id: &str) -> Result<crate::server::core::proxies:
     resolve_entry(&item, proxy_id)
 }
 
+/// A cold subscription is a valid candidate, not a usable endpoint. The caller
+/// must retain the TemporaryLease returned by preparation; never persist its port.
+pub(crate) fn resolve_candidate(item: &Value) -> Result<Option<crate::server::core::proxies::ResolvedProxy>, String> {
+    if !is_enabled(item) || is_gone(item) { return Err("代理已禁用或节点已移除".into()); }
+    if is_subscription(item) {
+        subscription_target(item).ok_or_else(|| "订阅节点身份不完整".to_string())?;
+        if !has_kernel_port(item) || !is_listening(item) { return Ok(None); }
+    }
+    resolve_entry(item, &text_of(item, "id")).map(Some)
+}
+
+/// Subscription identity is independent of listener port and process generation.
+pub(crate) fn candidate_identity(item: &Value) -> String {
+    if let Some((provider, node)) = subscription_target(item) {
+        return format!("subscription:{}:{provider}:{}:{node}", provider.len(), node.len());
+    }
+    if is_clash(item) { return format!("clash:{}", text_of(item, "listenerUid")); }
+    format!("pool:{}", text_of(item, "id"))
+}
+
 pub fn resolve_for_test(proxy_id: &str) -> Result<crate::server::core::proxies::ResolvedProxy, String> {
     resolve_entry(&find_raw(proxy_id)?, proxy_id)
 }
@@ -412,6 +439,13 @@ fn describe_item(item: &Value) -> Value {
         "lastTest": item.get("lastTest").cloned().unwrap_or(Value::Null),
         "resolved": resolved,
         "resolveError": resolve_error,
+        // Runtime-derived only: never write temporary process endpoints into kv.
+        "onDemand": is_subscription(item) && !is_gone(item),
+        "listenerState": if !is_subscription(item) { Value::Null }
+            else if is_gone(item) { json!("gone") }
+            else if has_kernel_port(item) && is_listening(item) { json!("ready") }
+            else { json!("on-demand") },
+        "candidateIdentity": candidate_identity(item),
     })
 }
 
@@ -1183,6 +1217,29 @@ pub fn silent_listeners(
 mod reference_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cold_subscription_candidate_is_preparable_without_publishing_temporary_port() {
+        let item = json!({"id":"cold", "source":"subscription", "providerId":"sub", "node":"JP", "port":null, "enabled":true});
+        assert!(matches!(resolve_candidate(&item), Ok(None)));
+        let description = describe_item(&item);
+        assert_eq!(description["port"], Value::Null);
+        assert_eq!(description["onDemand"], true);
+        assert_eq!(description["listenerState"], "on-demand");
+        assert_eq!(item["port"], Value::Null, "describing never persists a runtime endpoint");
+        let mut disabled = item.clone(); disabled["enabled"] = json!(false);
+        assert!(resolve_candidate(&disabled).is_err());
+        let mut gone = item.clone(); gone[GONE_FIELD] = json!(true);
+        assert!(resolve_candidate(&gone).is_err());
+    }
+    #[test]
+    fn subscription_candidate_identity_is_stable_across_port_and_pool_id_changes() {
+        let item = json!({"id":"first", "source":"subscription", "providerId":"sub", "node":"JP", "port":null});
+        let mut restarted = item.clone(); restarted["port"] = json!(32001); restarted["id"] = json!("second");
+        assert_eq!(candidate_identity(&item), candidate_identity(&restarted));
+        restarted["providerId"] = json!("different");
+        assert_ne!(candidate_identity(&item), candidate_identity(&restarted));
+    }
 
     /// 「指定即启用」只在**本页禁用**的条目上生效。
     ///

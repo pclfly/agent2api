@@ -24,8 +24,10 @@ use super::record::{DailyEntry, RequestEntry};
 use super::report::{
     build_accounts, build_models, build_providers, build_top_model, cache_rates, cache_trend_24h,
     daily_trend, heatmap, model_stat_key, normalize_range, push_account_accum, push_model_accum,
-    push_account_credit, push_provider_accum, range_bounds, range_totals, streak, SummaryRow,
+    push_account_credit, push_model_credit, push_provider_accum, push_provider_credit, range_bounds,
+    range_totals, streak, SummaryRow,
 };
+use crate::server::core::upstream::usage;
 use super::{daily, sql};
 use super::legacy;
 
@@ -253,14 +255,42 @@ pub(super) fn fold_into_daily(day: &mut DailyEntry, item: &RequestEntry) {
         i64::from(success),
         item.total_tokens,
     );
-    // 积分也累进日报：报表读的是 `request_daily.account_stats`（不是明细表），
+    // 计费读数也累进日报：报表读的是 `request_daily` 的分组表（不是明细表），
     // 不在这里累计的话「消耗」列在报表里永远是空的 —— 即使明细行已经写对了。
     // `measured` 用「这条有没有读数」（0/1）：覆盖率统计的是**条数**，不是值。
+    //
+    // 三个维度各记一次、**单位跟着 `credit_source` 走**：`cost` 那条走美元通道，
+    // 其余走原生积分通道（见 `CreditUnit::from_source`）。模型维度是本次新增 ——
+    // 在此之前模型只有 requests / tokens，所以模型管理页与「模型用量」那块
+    // 一处消耗都看不到。
+    let unit = usage::CreditUnit::from_source(&item.credit_source);
+    let measured = i64::from(item.credit.is_some());
+    let estimated = item.credit_source == "estimate";
     push_account_credit(
         &mut day.account_stats,
         &item.account_id,
         item.credit,
-        i64::from(item.credit.is_some()),
-        item.credit_source == "estimate",
+        measured,
+        estimated,
+        unit,
+    );
+    // provider 维度同一份读数、同一时机：几张排行卡各自读自己的分组表，
+    // 只补账号那一份会让「Top 账号」有积分而「Top 提供商」恒为「—」——
+    // 看起来像上游只报了账号没报 provider，而其实是这里漏了一行。
+    push_provider_credit(
+        &mut day.provider_stats,
+        &item.provider,
+        item.credit,
+        measured,
+        estimated,
+        unit,
+    );
+    push_model_credit(
+        &mut day.model_tokens,
+        model_stat_key(&item.model, &item.upstream_model),
+        item.credit,
+        measured,
+        estimated,
+        unit,
     );
 }

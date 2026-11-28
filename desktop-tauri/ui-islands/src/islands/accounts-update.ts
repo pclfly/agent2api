@@ -53,8 +53,8 @@ function normalizedGroups(groups: LimiterGroup[]): unknown[] {
 
 export function accountPatchConfirmed(account: AccountRecord, patch: Record<string, unknown>): boolean {
   return Object.entries(patch).every(([key, value]) => {
-    if (key === 'proxy') {
-      const config = account.proxy?.config || account.proxy
+    if (key === 'proxy' || key === 'frontProxy') {
+      const config = account[key]?.config || account[key]
       if (value === null) return !config || config.source === 'direct'
       const expected = objectOf(value)
       const actual = objectOf(config)

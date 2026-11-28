@@ -146,28 +146,53 @@
 | **MiniMax 维护链路**（#5 补齐部分） | 插件 `providers/minimax/`：`oauth.rs` / `checkin.rs` / `usage.rs` / `methods.rs`（矩阵认证） | ✅ 签到 / 积分 / 远程目录 / 续期四项均实网验证 |
 | **两跳断点修复**（#28 实测发现） | `account_store/snapshot.rs` / `store_view.rs` / `plugin_host/rpc.rs` | ✅ 三处形状/白名单缺口修复后真实转发穿透两跳 |
 | **出口调度四件套**（#31–36） | `proxy_rotate/{health,admission,probe}.rs` + `proxy_settings` 3 键 + `proxies/rotate/*` 两个端点 | ✅ 冷却（含重启恢复）/ 探测 / 准入排队 / failureMode / Retry-After 全部实测 |
+| **轮询按需节点 + 主备预热**（本轮恢复） | `sub_kernel/temporary.rs` + `proxy_rotate/{selection,warm}.rs` + `upstream/request.rs` | ✅ 常驻监听只剩固定引用；轮询只准备主用 + 一个备用；租约活到 Body 结束 |
+| **账号第二跳网页闭环**（本轮恢复） | `ui-islands/accounts-*` + `web_shim.rs` + `api/proxies.rs` | ✅ 一/二跳草稿、脏检查、保存回读、链路测试、快捷列只改第一跳 |
+| **Loomy / Command Code 代理名**（本轮修复） | `account_store/{loomy,commandcode}_accounts.rs` | ✅ 公开形态走 `describe_account_proxy`，池引用显示节点名 |
 
-### 出口调度：为什么按语义重写而不是搬运
+### 出口调度：从「常驻监听全部候选」恢复为「固定常驻 + 轮询按需」
 
-旧实现有 4755 行，深度耦合三处**新版已不存在**的基础设施：
+早先这一轮迁移判定「预热不做」，理由是「新版没有临时节点通道」。该判定已作废：
+轮询把全部候选当作常驻监听器，104 个候选对上 101 个默认端口，内核直接起不来
+（`没有可用的节点端口（19100-19200 用尽）`）。现在按旧语义补齐了基础设施：
 
-| 旧依赖 | 新版现状 |
+| 语义 | 新实现 | 位置 |
+|---|---|---|
+| 哪些节点常驻监听 | 只认账号的**固定** `proxy` / `frontProxy` 池引用；轮询候选不进入常驻端口分配 | `sub_kernel/runtime.rs::allocate_listeners` |
+| 冷节点按需出口 | 每物理节点一个独立 mihomo sidecar：动态端口、独立目录、不写持久注册表 | `sub_kernel/temporary.rs` |
+| 资源预算 | 全局 16 个物理节点、每账号 2 个 owner、总 512 owner；准备中与退休但在途的都计数 | 同上 |
+| 在途保护 | 请求与响应 Body 持有 `TemporaryLease` + 准入 permit，EOF/error/drop 才释放；切换主备不打断旧 SSE | `upstream/request.rs` |
+| 主备调度 | 粘性主用 + 一个备用；失败原子升备、后台补齐；最多 4 个 job、30 秒重扫/重检、有界退避、公平候选推进 | `proxy_rotate/{selection,warm}.rs` |
+| 防旧结果回写 | epoch / generation / config+front 签名校验；迟到发布拒绝 | 同上 |
+| 端口回收 | 常驻监听双向对账（补缺 + 回收 stale）；刷新不复活已撤销端口 | `api/proxies.rs`、`sub_kernel/runtime.rs` |
+
+**仍然不变的口径**：`smart` / `all_errors` 判据与重试预算保持原样；后台预热只开 TCP，
+不发业务请求、不写上游健康；手动关闭内核会阻断新 sidecar 但保在途流。
+
+### 已知限制（本轮未解决）
+
+| 项 | 说明 |
 |---|---|
-| `Attempts` / `ATTEMPTS` task-local（自带一次请求内的候选迭代与预算） | 无 —— 新版把候选迭代放在 `provider_loop` 的 `rotate_left` 循环里 |
-| `sub_kernel::runtime::TemporaryLease` / 临时节点池 | 无 —— 新版只有 lazy listeners，没有「按需开临时节点」这条通道 |
-| `warm`（预热 worker 提前持有 lease） | 依赖上一条，因此也不存在 |
+| `proxy_chain` 中转缓存 | 每个「前置跳 + 第二跳」组合一个常驻线程；已有 128 上限、空闲 300 秒退出与关闭标记，但临时节点换代仍可能占满 128 后拒绝新建（不会回退直连） |
+| 远端起点的拨号链 | 前置跳在远端、第二跳是本机 `127.0.0.1` sidecar 这种拓扑无法兑现，`prepare` 直接拒绝，不降级 |
+| Base64 / URI 型订阅定义 | 临时 sidecar 只解析当前仓已有的 YAML 缓存定义；旧仓的 Base64/URI 解析器未移植 |
+| 插件维护的 route 生命周期 | 插件协议没有 parent trace，`store.get` / `store.list` 回调按同一 Host 的活跃 call-wave 持有租约（上限 16 / 每账号 2），不是逐请求精确 pin |
+| 临时端口抢占窗口 | sidecar 先 `bind(:0)` 探测再交给子进程绑定，存在极小的 TOCTOU 窗口；抢占时按准备失败返回，不会直连 |
 
-搬运意味着连带搬三套基础设施，而那些在新版架构里**没有对应位置**。所以按语义重写：
+### 本轮隔离实例验收（非实网）
 
-| 语义 | 旧实现 | 新实现 | 位置 |
-|---|---|---|---|
-| 哪条出口现在别用 | `proxy_rotate.rs` 健康表 + `persistence.rs` | `health.rs`（同一份语义：指数退避 + 半开探测 + 只落哈希 + 代次防回写） | 822 行 |
-| 冷却到期先确认 | `probe.rs`（临时节点预检） | `probe.rs`（通用出口探测：`HEAD origin/`，不带凭据） | 332 行 |
-| 同时打几个请求 | `balance.rs`（按 origin + 出口 IP 的准入与排队） | `admission.rs`（同语义：按 `(origin, 出口)` 计数 + 有界队列 + 超时） | 466 行 |
-| 什么时候换出口 | `Attempts::all_errors()` + `retry_status()` | `should_rotate_on` / `is_egress_failure`（判据集中在一处） | `proxy_rotate.rs` |
-| 预热（提前建连） | `warm.rs` | **判定不做**：新版没有临时节点通道，预热无从谈起 |
+用独立空数据目录 + 独立端口 + 本地 mock（非生产库）验证：
 
-**预热（`warm.rs` 829 行）不做**：它存在的前提是「临时节点需要现开」——预热的价值是在请求到来前把 lease 与探测做掉。新版没有临时节点通道（订阅节点是 lazy listener，内核常驻），这条通路不存在，预热也就没有可预热的对象。
+| 验证项 | 结果 |
+|---|---|
+| 104 候选 + 轮询「全部」常驻监听 | 内核只有 19081 / 19091，**0 个节点监听器**（不再全天积占口） |
+| 轮询首请求 | 只拉起 **1 个**临时 sidecar，动态端口 24080（不在 19100–19500 区间），请求 200 |
+| 连续 3 次请求 | 稳态 `current` 固定不变（粘性），`standby` 一个按需节点 |
+| 两跳固定代理真实转发 | front / back 各命中 1 次；第二跳未把 `Proxy-Authorization` 泄漏给上游 |
+| 界面主备展示 | 「主用 · Clash 混合端口 / 备用 · <节点> · 按需」 |
+| 链路测试校验 | 缺第二跳、第一跳为轮询两种非法组合都被拦下，不会静默直连 |
+
+**未验证**：实网账号的真实上游请求、SSE 长流的跨主备切换（单元测试覆盖 lease 生命周期，未做长流实测）。
 
 ### 28 的三处断点（实测才发现的）
 

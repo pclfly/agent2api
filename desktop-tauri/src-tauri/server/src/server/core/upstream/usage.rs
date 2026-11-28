@@ -56,6 +56,7 @@ mod attempt;
 pub use attempt::{
     AttemptDetail, RetryEvent, MAX_ATTEMPT_DETAILS, MAX_ATTEMPT_ERROR_CHARS,
     MAX_ATTEMPT_ACCOUNT_CHARS, MAX_ATTEMPT_RETRY_REASON_CHARS, MAX_ATTEMPT_NOTICE_CHARS,
+    MAX_ATTEMPT_EGRESS_NODES,
 };
 
 use crate::server::logging;
@@ -74,6 +75,56 @@ pub struct UsageTokens {
     pub total: i64,
     pub cache_read: i64,
     pub credit: Option<f64>,
+    /// `credit` 的单位（`credit` 为 `None` 时无意义，取默认的 [`CreditUnit::Native`]）。
+    pub credit_unit: CreditUnit,
+}
+
+/// 计费读数的**单位**。
+///
+/// 同一个「消耗」槽里装两种东西，界面必须分得开：
+///   - [`CreditUnit::Native`]：该家自己的积分（WorkBuddy 的 `usage.credit`、
+///     Loomy 的 `points_consumed`…）；
+///   - [`CreditUnit::Cost`]：**美元成本**（`usage.cost`）。Cline 与 OpenRouter
+///     这类按美元计费的家在响应里直接给一个美元数。
+///
+/// ── 为什么必须分开 ──────────────────────────────────────────
+/// 两者的量级与含义都不同（一积分不等于一美元），混在同一列里**相加**得到的
+/// 是一个没有意义的数。改造前 `cost` 只是别名表末尾的一项，与原生积分共用
+/// `credit_source = "reported"`，界面上完全无法区分 —— 用户同时有这两类账号时，
+/// 排行卡的「积分消耗」合计是一笔糊涂账（本轮反馈的正是这件事）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CreditUnit {
+    /// 该家自己的积分
+    #[default]
+    Native,
+    /// 美元成本
+    Cost,
+}
+
+/// 落库用的 `credit_source` 取值：**美元成本**。
+///
+/// 另外两个取值是 `"reported"`（原生积分实报）与 `"estimate"`（Token 折算）。
+/// 复用既有的 `credit_source` 文本列来carry 单位，**不新增数据库列**：这一列
+/// 本来就是自由文本、按值比较（`== "estimate"` 的那几处），加一个取值是
+/// 向后兼容的，旧行读成「原生积分」。
+pub const COST_SOURCE: &str = "cost";
+
+impl CreditUnit {
+    /// 从落库的 `credit_source` 还原单位。
+    ///
+    /// **只有 `"cost"` 是美元**；其余（`reported` / `estimate` / 旧行的空串或
+    /// 未认识的取值）一律按原生积分 —— 保守方向：把美元误当积分只是少标一个
+    /// `$`，反过来（把积分标成美元）会让用户以为自己的积分账本是美元账本。
+    ///
+    /// 旧行里那些由 `usage.cost` 写出的美元值**无从回溯**（当时没记单位），
+    /// 这是本次改造无法避免的一处历史脏数据，接入后新产生的行才是准的。
+    pub fn from_source(source: &str) -> Self {
+        if source == COST_SOURCE {
+            Self::Cost
+        } else {
+            Self::Native
+        }
+    }
 }
 
 /// 「输入 token 数」的别名表（含驼峰形态）。**表序就是优先序**：多项都命中时按表序
@@ -121,26 +172,31 @@ const CACHE_READ_CONTAINERS: &[&str] = &["prompt_tokens_details", "input_tokens_
 /// WorkBuddy 的 `usage.credit` 是已实测的一手形态；其余是兼容实现常见的
 /// 下划线 / 驼峰写法。`points_*` 一组来自 Loomy 生图的 `points_consumed`
 /// （同样是实测形态），也一并认，好让「上游把积分叫 points」的家不需要再改表。
-/// 末尾的 `cost` 来自 Cline 的 `usage.cost`：它是**美元成本**而不是积分，
-/// 按「积分列就是计费读数」的产品口径与积分共用一列（排在最后，同时存在时
-/// 仍优先取 credit）。与 token 的别名表同一条规矩：取**第一个正数**，避免
-/// 某个恒 0 的别名把真值挡在后面；一个别名都没有时才返回 None。
-const CREDIT_KEYS: &[&str] = &[
-    "credit",
-    "credits",
-    "credit_used",
-    "creditUsed",
-    "credits_used",
-    "creditsUsed",
-    "credit_cost",
-    "creditCost",
-    "credit_consumed",
-    "creditConsumed",
-    "points_consumed",
-    "pointsConsumed",
-    "points_used",
-    "pointsUsed",
-    "cost",
+/// 末尾的 `cost` 来自 Cline 的 `usage.cost`：它是**美元成本**而不是积分 ——
+/// OpenRouter 等按美元计费的家也是这个形态，同一条别名把它们一起收下。
+///
+/// ── 为什么这一项是 `(键, 单位)` 而不是裸键 ─────────────────────
+/// 「这条别名给出来的数是积分还是美元」是**别名自己的属性**，不是调用方猜的。
+/// 写成二元组之后，将来再加一条美元类别名（`total_cost` / `cost_usd`…）的人
+/// 必须当场把单位写出来，不会像改造前那样悄悄混进积分列里。
+/// 同时存在多项时仍按表序取**第一个正数**，所以原生积分优先于美元：一家若
+/// 既报积分又报美元成本，界面按积分记（那是它自己的账本口径）。
+const CREDIT_KEYS: &[(&str, CreditUnit)] = &[
+    ("credit", CreditUnit::Native),
+    ("credits", CreditUnit::Native),
+    ("credit_used", CreditUnit::Native),
+    ("creditUsed", CreditUnit::Native),
+    ("credits_used", CreditUnit::Native),
+    ("creditsUsed", CreditUnit::Native),
+    ("credit_cost", CreditUnit::Native),
+    ("creditCost", CreditUnit::Native),
+    ("credit_consumed", CreditUnit::Native),
+    ("creditConsumed", CreditUnit::Native),
+    ("points_consumed", CreditUnit::Native),
+    ("pointsConsumed", CreditUnit::Native),
+    ("points_used", CreditUnit::Native),
+    ("pointsUsed", CreditUnit::Native),
+    ("cost", CreditUnit::Cost),
 ];
 
 /// 从 usage 对象里提取 token 数（字段名兼容与「第一个正数」口径见模块头部）。
@@ -160,8 +216,15 @@ pub fn extract_usage(usage: &Value) -> Option<UsageTokens> {
         .find_map(|details| first_positive(details, CACHE_READ_KEYS))
         .or_else(|| first_positive(object, CACHE_READ_KEYS))
         .unwrap_or(0);
-    let credit = first_amount(object, CREDIT_KEYS);
-    Some(UsageTokens { prompt, completion, total, cache_read, credit })
+    let credit = first_credit(object, CREDIT_KEYS);
+    Some(UsageTokens {
+        prompt,
+        completion,
+        total,
+        cache_read,
+        credit: credit.as_ref().map(|(value, _)| *value),
+        credit_unit: credit.map(|(_, unit)| unit).unwrap_or_default(),
+    })
 }
 
 /// 从一个 JSON 对象里按积分别名取读数。
@@ -170,7 +233,7 @@ pub fn extract_usage(usage: &Value) -> Option<UsageTokens> {
 /// `points_consumed` 就是这种形态（`{created, data:[…], points_consumed}`）。
 /// 与 [`extract_usage`] 共用同一张 [`CREDIT_KEYS`] 别名表，所以别名一改两边同时生效。
 pub fn credit_from_object(object: &Map<String, Value>) -> Option<f64> {
-    first_amount(object, CREDIT_KEYS)
+    first_credit(object, CREDIT_KEYS).map(|(value, _)| value)
 }
 
 /// 按别名表依次取**第一个正数**（口径见模块头部）。
@@ -221,14 +284,20 @@ fn positive_field(value: Option<&Value>) -> Option<i64> {
 ///
 /// 负数仍然当废值丢掉（手改的库 / 上游溢出）：它既不能当「有值」，
 /// 也不能当「零消耗」。
-fn first_amount(object: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
+/// 取第一个正数的**计费读数**及其**单位**（口径与 [`first_amount`] 相同）。
+///
+/// 单位**跟着命中的那条别名走**：`cost` 给美元，其余给该家原生积分。
+/// 0 与负数一律当「这一项没说话」跳到下一条别名（与 `first_amount` 一致），
+/// 于是「这家报了 `credit: 0` 且有 `cost: 0.003`」这种组合仍能拿到美元成本 ——
+/// 按「0 也算有值」处理会让真值被一个废值挡在后面。
+fn first_credit(object: &Map<String, Value>, keys: &[(&str, CreditUnit)]) -> Option<(f64, CreditUnit)> {
     let mut zero = None;
-    for key in keys {
+    for (key, unit) in keys {
         let Some(value) = amount_field(object.get(*key)) else { continue };
         if value > 0.0 {
-            return Some(value);
+            return Some((value, *unit));
         }
-        zero = zero.or(Some(0.0));
+        zero = zero.or(Some((0.0, *unit)));
     }
     zero
 }
@@ -362,6 +431,9 @@ pub struct TelemetrySnapshot {
     /// 与 token 四件套同一「最后一次上报覆盖」口径：一次请求可能有多轮尝试，
     /// 终态记账只保留最后那次上游 `usage` 里的值（与 prompt / completion 同源）。
     pub credit: Option<f64>,
+    /// `credit` 的**单位**（原生积分 / 美元成本）。与 `credit` 同源同覆盖口径 ——
+    /// 两者必须一起被覆盖，否则「美元数 + 积分单位」会拼出一条假读数。
+    pub credit_unit: CreditUnit,
     pub quota_channel: String,
     /// 上游首帧到达的**绝对时刻**（毫秒 Unix 时间戳；None = 全程没有帧到达，
     /// 例如转发前就失败 / 请求尚未开始下发）。
@@ -529,6 +601,13 @@ struct LiveStamp {
     last_finished_at: Option<i64>,
     route_revision: u64,
     sensitive: usize,
+    /// **最后一条**明细的出口记录（条数 + 截断位）。
+    ///
+    /// 只看最后一条的理由与上面那几项相同（明细严格串行，前面的轮次一旦定局
+    /// 就不再变化）；但出口这一项**必须**进指纹 —— 它在同一轮内也会变（轮询档
+    /// 的 429 补救原地换出口重发），不进指纹的话进行中的行会一直停在第一个出口，
+    /// 而那正是排障时最想看到「什么时候换了」的那一列。
+    egress: (usize, bool),
 }
 
 impl LiveStamp {
@@ -552,6 +631,7 @@ impl LiveStamp {
             last_finished_at: last.and_then(|item| item.finished_at),
             route_revision: snapshot.route_revision,
             sensitive: snapshot.sensitive_hits.len(),
+            egress: last.map(|item| (item.egress_nodes.len(), item.egress_nodes_truncated)).unwrap_or((0, false)),
         }
     }
 }
@@ -997,6 +1077,8 @@ impl RequestTelemetry {
         guard.total_tokens = tokens.total;
         guard.cache_read_tokens = tokens.cache_read;
         guard.credit = tokens.credit;
+        // 单位与数值**一起覆盖**：只改一个会拼出「美元数 + 积分单位」的假读数
+        guard.credit_unit = tokens.credit_unit;
     }
 
     /// 记一次「上游首帧已到达」。
@@ -1261,5 +1343,115 @@ mod body_bytes_observation {
         // 负数只可能来自手改的库：夹成 0，展示层不为一位数写分支
         telemetry.note_attempt_body_bytes(-5);
         assert_eq!(Some(0), telemetry.snapshot().attempts_detail[1].body_bytes);
+    }
+}
+
+#[cfg(test)]
+mod egress_node_observation {
+    //! 「这一轮实际从哪儿出去」的采集侧（存储侧的透传见 `request_stats::record` 与 `api::pipeline`）。
+
+    use super::*;
+    use crate::server::core::egress::EgressNode;
+    use crate::server::core::proxies::ResolvedProxy;
+
+    fn node(id: &str) -> EgressNode {
+        EgressNode {
+            id: id.to_string(), name: id.to_string(), host: "127.0.0.1".into(),
+            port: Some(19101), temporary: false, kind: Some("proxy".into()),
+        }
+    }
+
+    /// 环→空表、相邻去重、非相邻重复照留、换号后归到新一轮。
+    ///
+    /// 相邻去重是**真实需求**而不是修饰：同一轮里网络容错会改址重发，出口没变，
+    /// 每次都追加会让「换过出口吗」这个唯一要看的问题被淹没。
+    #[test]
+    fn egress_records_switches_but_not_repeats_of_the_same_exit() {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_egress_node(node("no-attempt-yet"));
+        assert!(
+            telemetry.snapshot().attempts_detail.is_empty(),
+            "没有起头时不该凭空多一条明细"
+        );
+        telemetry.note_attempt_started("codearts", "GT-a");
+        telemetry.note_egress_node(node("a"));
+        telemetry.note_egress_node(node("a"));
+        assert_eq!(1, telemetry.snapshot().attempts_detail[0].egress_nodes.len(), "相邻的同一出口只记一次");
+        telemetry.note_egress_node(node("b"));
+        telemetry.note_egress_node(node("a"));
+        let first = telemetry.snapshot().attempts_detail[0].egress_nodes.clone();
+        assert_eq!(vec!["a", "b", "a"], first.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), "摆动是真实发生过的，不能合并");
+        telemetry.note_attempt_started("workbuddy", "wb-1");
+        telemetry.note_egress_node(node("c"));
+        let details = telemetry.snapshot().attempts_detail;
+        assert_eq!(1, details[1].egress_nodes.len(), "换号后归到新一轮，不落在上一轮尾巴上");
+        assert_eq!("c", details[1].egress_nodes[0].id);
+    }
+
+    /// 满上限后**保留最早的**那批并置截断位；后续溢出不再改写任何东西。
+    #[test]
+    fn the_cap_keeps_the_head_and_flags_truncation_once() {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt_started("codearts", "GT-a");
+        for index in 0..MAX_ATTEMPT_EGRESS_NODES {
+            telemetry.note_egress_node(node(&index.to_string()));
+        }
+        let full = telemetry.snapshot().attempts_detail[0].clone();
+        assert_eq!(MAX_ATTEMPT_EGRESS_NODES, full.egress_nodes.len());
+        assert!(!full.egress_nodes_truncated, "刚好用满不算截断");
+        telemetry.note_egress_node(node("overflow"));
+        telemetry.note_egress_node(node("ignored-too"));
+        let capped = telemetry.snapshot().attempts_detail[0].clone();
+        assert_eq!(full.egress_nodes, capped.egress_nodes, "溢出不再追加，也不顶掉开头那批");
+        assert!(capped.egress_nodes_truncated);
+    }
+
+    /// 出口变化会在进行中回写一次；没变化就不写。
+    #[test]
+    fn a_changed_exit_flushes_live_but_a_repeat_does_not() {
+        let telemetry = RequestTelemetry::new();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sink = writes.clone();
+        telemetry.set_live_sink(move |snapshot| sink.lock().unwrap().push(snapshot.clone()));
+        telemetry.note_attempt_started("codearts", "GT-a");
+        telemetry.note_egress_node(node("a"));
+        let seen = writes.lock().unwrap().len();
+        telemetry.note_egress_node(node("a"));
+        assert_eq!(seen, writes.lock().unwrap().len(), "同一出口重复上报不该写库");
+        telemetry.note_egress_node(node("b"));
+        let after = writes.lock().unwrap();
+        assert!(after.len() > seen, "换出口是进行中行最该看到的一步");
+        let last = after.last().unwrap();
+        assert_eq!(2, last.attempts_detail[0].egress_nodes.len());
+    }
+
+    /// 旧行（本字段引入前落盘的）读成空表 —— 显示层据此说「未记录」，而不是「直连」。
+    #[test]
+    fn legacy_rows_mean_unrecorded_and_the_json_round_trips() {
+        let legacy: AttemptDetail = serde_json::from_value(serde_json::json!({"provider": "p"})).unwrap();
+        assert!(legacy.egress_nodes.is_empty());
+        assert!(!legacy.egress_nodes_truncated);
+        let repacked = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(serde_json::json!([]), repacked["egressNodes"]);
+        assert!(repacked.get("egressNodesTruncated").is_none(), "未截断时不写这个键，省掉每行一个 false");
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt_started("codearts", "GT-a");
+        telemetry.note_egress_node(node("a"));
+        let value = serde_json::to_value(&telemetry.snapshot().attempts_detail[0]).unwrap();
+        assert_eq!("a", value["egressNodes"][0]["id"]);
+        assert_eq!(Some(19101), value["egressNodes"][0]["port"].as_u64().map(|port| port as u16));
+        let decoded: AttemptDetail = serde_json::from_value(value).unwrap();
+        assert_eq!(vec![node("a")], decoded.egress_nodes);
+    }
+
+    /// `ResolvedProxy` → 快照的接线：池条目 id 落在 `id`，label 落在 `name`。
+    #[test]
+    fn observation_carries_the_pool_identity_named_by_the_caller() {
+        let back = ResolvedProxy {
+            source: "pool:p9".into(), protocol: "http".into(), host: "127.0.0.1".into(),
+            port: Some(19109), username: String::new(), password: String::new(), label: "香港九".into(),
+        };
+        let observed = crate::server::core::egress::observation(Some(&back), None, false, "p9");
+        assert_eq!(("p9", "香港九"), (observed.id.as_str(), observed.name.as_str()));
     }
 }

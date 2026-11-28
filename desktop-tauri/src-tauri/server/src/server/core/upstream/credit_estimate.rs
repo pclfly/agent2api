@@ -21,10 +21,14 @@
 //! ── 基准单价怎么来的（可核对，不是拍脑袋）──────────────────────
 //! 取**同一家、同一模型的实报样本**做最小二乘标定：以实测
 //! `Σcredit` 除以「按基准系数算出的无量纲用量」，得到这家相对基准的缩放。
-//! 目前唯一有实报样本的是 WorkBuddy（本地库实测 `deepseek-v4.1-flash`
-//! 104 条、26.95 积分 / 1748 万 Token），其后接入的家都应照此标定，
-//! 而不是复用别家的系数 —— 跨家的倍率基准互不相通（同一模型名在两家
-//! 目录里的 `x` 值含义不同）。
+//! WorkBuddy 是这一套的样本来源（本地库实测 `deepseek-v4.1-flash`
+//! 104 条、26.95 积分 / 1748 万 Token）。
+//!
+//! **小浣熊不走这一套**：它不是按 Token 单价计价，而是按「轮」结算
+//! （每轮 `ceil(上下文 Token × 倍率 / 47500)` 积分，缓存命中全额计入）。
+//! 用单价模型去套它，实测同一天会低报约 30 倍（估算 145 / 账单 4431）。
+//! 因此它在 [`estimate`] 最前面按 provider 分流到 [`raccoon_points`]，
+//! 公式与样本见那个函数。
 //!
 //! ── 只估成功请求 ────────────────────────────────────────────
 //! 失败请求的 token 在记账时已被清零（见 `NewRequestEntry::normalize`），
@@ -74,19 +78,9 @@ pub struct Estimator {
 pub fn estimator_for(provider: &str) -> Option<Estimator> {
     match provider {
         // ── 小浣熊 ─────────────────────────────────────────────
-        // 目录里每个模型都带 `billing_effective_multiplier`
-        // （实测 x1 / x0.75 / x0.5 / x0.25 / x0.2，见本地
-        // `kv.modelCatalogCache.raccoon`），语义与 WorkBuddy 的 `credits`
-        // 同构（都是「相对该家基准档的折扣」）。
-        //
-        // **未标定**：本地库没有小浣熊的实报样本（160 条明细 `credit` 全为
-        // NULL），拿不到「实扣积分 ÷ Token」这个比值。`scale: 1.0` 的语义是
-        // 「这家 x1 档按基准单价计价」，属**声明的假设**而不是实测结论 ——
-        // 接入实报样本后必须回来重标（标定方法见模块头）。
-        "raccoon" => Some(Estimator {
-            scale: 1.0,
-            per_model_multiplier: true,
-        }),
+        // **不在这张表里**：它按「轮」结算，与 Token 单价折算不是同一个模型。
+        // 实测公式见 [`RACCOON_TOKENS_PER_POINT`] 与 [`raccoon_points`]，
+        // `estimate` 在最前面按 provider 直接分流。
         // ── Loomy ──────────────────────────────────────────────
         // 目录的 `credits` 来自模型展示名尾部括号（`DeepSeek V4.1 Flash` 的
         // `x2.0` 等，见 `providers::loomy::models::split_rate_suffix`），是
@@ -178,6 +172,10 @@ fn multiplier_of(model: &Value) -> Option<f64> {
 /// `0.0` 是**合法返回值**：目录里 `x0` 的限免档估算出来就是 0，与「没有读数」
 /// 严格不同（前端显示 `≈0` 而不是 `—`）。
 pub fn estimate(provider: &str, model: &str, tokens: &UsageTokens, catalog: &[Value]) -> Option<f64> {
+    // 小浣熊按「轮」结算，公式与 Token 单价折算完全不同（见 `raccoon_points`）
+    if provider == "raccoon" {
+        return raccoon_points(model, tokens, catalog);
+    }
     let estimator = estimator_for(provider)?;
     let units = base_units(tokens)?;
     // 逐模型倍率：按 `id` 精确匹配（清单里 `id` 是上游真名，`name` 是展示名 ——
@@ -202,6 +200,53 @@ pub fn estimate(provider: &str, model: &str, tokens: &UsageTokens, catalog: &[Va
     Some((credit * 1_000_000.0).round() / 1_000_000.0)
 }
 
+/// 小浣熊：**按轮结算**的积分公式（不是 Token 单价折算）。
+///
+/// ── 标定依据 ────────────────────────────────────────────────
+/// 2026-11-09 / 11-10 两天把 3141 条网关请求与上游 `points/v2/bills` 逐条
+/// 对齐（按完工时刻做单调对齐，1443 + 1696 对），拟合出：
+///
+/// ```text
+/// points = ceil((prompt_tokens + completion_tokens) × 倍率 / 47500)
+/// ```
+///
+/// 关键结论（与目录里的 `billing_effective_multiplier` 完全吻合）：
+///   - **缓存命中的输入全额计入**：实测 prompt 里 99% 是 cache_read，账单
+///     并不打折 —— 按「未命中输入」算会直接少两个数量级；
+///   - **倍率是线性的**：同一批请求全部落在 x0.25 档，观测阈值 ≈190K Token
+///     换 1 积分；`47500 = 190000 × 0.25` 即 x1 档的基准；
+///   - 输出 Token 计入，但量级只有输入的千分之一，影响很小。
+///
+/// 逐条准确率：**88% 精确命中**，平均绝对误差 0.23 积分，其余基本是 ±1
+/// （上游计费侧的 Token 口径比 usage 略大，少数轮次会拆成多笔账单）。
+/// 改造前按 Token 单价折算的估算对同一批请求平均只有 0.10 分、误差约 30 倍。
+///
+/// ── 边界 ────────────────────────────────────────────────────
+///   - `x0` 限免档：`Some(0.0)`（合法读数，与「没采集」不同）；
+///   - 模型不在目录里：按 1.0 倍率估（目录未刷新是常态，不能因此不出数）；
+///   - 没有任何 Token：`None`（失败请求不该产出一条假消费）。
+const RACCOON_TOKENS_PER_POINT: f64 = 47_500.0;
+
+fn raccoon_points(model: &str, tokens: &UsageTokens, catalog: &[Value]) -> Option<f64> {
+    let total = tokens.prompt.max(0).saturating_add(tokens.completion.max(0));
+    if total <= 0 {
+        return None;
+    }
+    let multiplier = catalog
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(model))
+        .and_then(multiplier_of)
+        .unwrap_or(1.0);
+    if !multiplier.is_finite() || multiplier < 0.0 {
+        return None;
+    }
+    if multiplier == 0.0 {
+        return Some(0.0);
+    }
+    let points = (total as f64 * multiplier / RACCOON_TOKENS_PER_POINT).ceil();
+    points.is_finite().then_some(points)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +259,9 @@ mod tests {
             total: prompt + completion,
             cache_read: cached,
             credit: None,
+            // 估算只读 token 三件套；单位这一槽与估算无关 —— 预估值一律按
+            // **原生积分**记账（见 `pipeline.rs` 里构造估算入参的那一处）
+            credit_unit: Default::default(),
         }
     }
 
@@ -237,6 +285,35 @@ mod tests {
     }
 
     #[test]
+    fn raccoon_is_billed_per_turn_not_per_token_price() {
+        // 真实样本（2026-11-10，sn-deepseek x0.25）：P+C 与账单逐条对齐后的
+        // 典型值。公式 = ceil((P+C) × 0.25 / 47500)
+        let catalog = [json!({ "id": "sn-deepseek-v4-1-flash-1017", "credits": "x0.25 credits" })];
+        for (prompt, completion, expected) in [
+            (149_045, 107, 1.0),   // 149152 × 0.25 / 47500 = 0.785 → 1
+            (255_669, 438, 2.0),   // 1.348 → 2
+            (455_461, 441, 3.0),   // 2.399 → 3
+            (657_028, 360, 4.0),   // 3.459 → 4
+            (862_026, 366, 5.0),   // 4.539 → 5
+        ] {
+            let value = estimate(
+                "raccoon",
+                "sn-deepseek-v4-1-flash-1017",
+                &tokens(prompt, prompt * 99 / 100, completion),
+                &catalog,
+            )
+            .unwrap();
+            assert_eq!(value, expected, "P={prompt} C={completion}");
+        }
+        // 缓存命中的输入**全额计入**：同一份 prompt 无论缓存多少，账单相同
+        let with_cache = estimate("raccoon", "sn-deepseek-v4-1-flash-1017",
+            &tokens(149_045, 148_000, 107), &catalog).unwrap();
+        let all_cached = estimate("raccoon", "sn-deepseek-v4-1-flash-1017",
+            &tokens(149_045, 149_045, 107), &catalog).unwrap();
+        assert_eq!(with_cache, all_cached, "缓存不改变小浣熊的按轮计价");
+    }
+
+    #[test]
     fn per_model_multiplier_scales_the_reading() {
         let catalog = vec![
             json!({"id": "cheap", "credits": "x0.25 credits"}),
@@ -245,8 +322,11 @@ mod tests {
         let usage = tokens(1_000_000, 0, 0);
         let cheap = estimate("raccoon", "cheap", &usage, &catalog).unwrap();
         let pricey = estimate("raccoon", "pricey", &usage, &catalog).unwrap();
-        // x0.25 与 x20 相差 80 倍：同一家里不同模型不能用同一个价
-        assert!((pricey / cheap - 80.0).abs() < 0.01, "{pricey} vs {cheap}");
+        // x0.25 → ceil(250000/47500) = 6；x20 → ceil(20M/47500) = 422
+        assert_eq!(cheap, 6.0);
+        assert_eq!(pricey, 422.0);
+        // 倍率仍是线性的：贵档的单次读数远大于便宜档
+        assert!(pricey > cheap * 50.0, "{pricey} vs {cheap}");
     }
 
     #[test]

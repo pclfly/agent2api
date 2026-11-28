@@ -11,6 +11,7 @@ import {
 } from '@ui'
 import { t } from '../i18n'
 import { HtmlContent } from '@ui'
+import { AttemptNodeSequence } from './node-visibility-view'
 import {
   PreviewPane, RawPane, RequestEmpty as Empty, hasDebugTraffic,
   type RawState, type DebugState, type DebugTraffic,
@@ -95,6 +96,10 @@ type AttemptDetail = {
   notice?: unknown
   /** 这一轮实际发给上游的体字节数（缺 = 没发出去过）*/
   bodyBytes?: unknown
+  /** 这一轮实际走出的出口，按记录顺序（缺 / 空表 = 没记录，**不是**直连 —— 见 `node-visibility`）*/
+  egressNodes?: unknown
+  /** 出口记录被上限截断（保头） */
+  egressNodesTruncated?: unknown
 }
 
 /** 敏感词命中：词 + 次数 */
@@ -447,7 +452,13 @@ function AttemptsTable({ row }: { row: RequestRow }) {
               <TableCell className={ATTEMPT_CELL}>
                 {providerName(item) || (item?.provider ? String(item.provider) : t('未知'))}
               </TableCell>
-              <TableCell className={ATTEMPT_CELL}>{item?.account ? String(item.account) : '—'}</TableCell>
+              <TableCell className={ATTEMPT_CELL}>
+                {item?.account ? String(item.account) : '—'}
+                {/* 出口序列挂在账号格里，不另开一列（表头是硬编码的 7 列，下面的
+                    补齐行也按 7 列算）：它回答的是「这一轮这个账号从哪儿出去」，
+                    与上面那行账号名本就是一体的 */}
+                <AttemptNodeSequence attempt={item} />
+              </TableCell>
               <TableCell className={ATTEMPT_CELL}>{attemptResult(item)}</TableCell>
               <TableCell className={`${ATTEMPT_CELL} whitespace-nowrap`} title={bodyTitle}>
                 {bodyText}

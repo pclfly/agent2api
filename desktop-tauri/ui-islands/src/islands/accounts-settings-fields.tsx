@@ -15,6 +15,7 @@ export type ProviderSettings = {
   protocol?: string
   baseUrl?: string
   clientEmulation?: string
+  insecureTls?: boolean
 }
 
 export function AccountSettingsIcon({ name, size = 16 }: { name: string; size?: number }) {
@@ -127,8 +128,8 @@ export function CustomCredentialFields({ hasApiKey, noAuth, value, onValue, onTo
 /** 与后端 custom_providers::MAX_NAME_CHARS 一致。 */
 const MAX_PROVIDER_NAME_CHARS = 64
 
-export function ProviderSection({ provider, name, protocol, baseUrl, accountBaseUrl, count, emulation,
-  onName, onProtocol, onBaseUrl, onEmulation, onRemove, onModels, onClearAccountBaseUrl, disabled }: {
+export function ProviderSection({ provider, name, protocol, baseUrl, accountBaseUrl, count, emulation, insecureTls,
+  onName, onProtocol, onBaseUrl, onEmulation, onInsecureTls, onRemove, onModels, onClearAccountBaseUrl, disabled }: {
   provider: ProviderSettings
   name: string
   protocol: string
@@ -137,6 +138,8 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
   accountBaseUrl: string
   count: number
   emulation: string
+  insecureTls: boolean
+  onInsecureTls: (next: boolean) => void
   onName: (next: string) => void
   onProtocol: (next: string) => void
   onBaseUrl: (next: string) => void
@@ -197,6 +200,13 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
           </div> : null}
         </Field>
       </div>
+      {protocol === 'vertex' ? <Field className='acct-dlg-toggle-field'>
+        <div><FieldLabel htmlFor='account-provider-insecure-tls'>{t('允许代理重签证书（跳过证书校验）')}</FieldLabel>
+          <FieldDescription>{t('仅适用于 Vertex 提供商，影响该提供商全部账号的实际请求与链路测试。默认严格校验；开启后不验证证书签发者和主机身份。修改后先保存，再测试。')}</FieldDescription>
+        </div>
+        <Switch id='account-provider-insecure-tls' checked={insecureTls} disabled={disabled}
+          onCheckedChange={onInsecureTls} />
+      </Field> : null}
       {endpoint ? <div className='acct-dlg-endpoint'><span>{t('请求端点')}</span><code>{endpoint}</code></div> : null}
       <div className='acct-dlg-model-link'><span>{t('模型清单与映射在「模型管理」中维护。')}</span>
         <Button variant='link' size='xs' disabled={disabled} onClick={onModels}>{t('模型管理')}<AccountSettingsIcon name='caretRight' size={12} /></Button>

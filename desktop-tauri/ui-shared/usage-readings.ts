@@ -126,7 +126,8 @@ export function snapshotReadingOf(pack: UsageObject, t: Translate, format: (valu
     : rawName === '冻结余额' ? t('冻结余额')
       : rawName === '今日已用' ? t('今日已用')
         : rawName === '今日发放' ? t('今日发放')
-          : rawName || t('明细')
+          : rawName === '今日消耗' ? t('今日消耗')
+            : rawName || t('明细')
   const view = value === null ? '—'
     : unit === '次' ? t('{count} 次', { count: format(value) })
       : unit ? `${format(value)} ${usageUnitLabel(unit, t)}` : format(value)

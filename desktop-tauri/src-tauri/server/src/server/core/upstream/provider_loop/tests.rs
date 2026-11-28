@@ -40,6 +40,8 @@ async fn mock_upstream(
             system_proxy_when_unset: false,
             // 测试不走两跳（前置跳的存在性由 `validate_account_route` 管）
             front_proxy: None,
+            prepared_route: None,
+            accept_invalid_certs: false,
         },
         hits,
         task,
@@ -331,6 +333,7 @@ async fn a_real_413_response_is_sent_once_and_handed_back() {
         // 给「非图片 + 无策略」的默认值
         None,
         None,
+        None,
     )
     .await;
     task.abort();
@@ -373,4 +376,93 @@ fn a_deterministic_404_skips_the_in_place_resend() {
         fallback_retry_advice(&bad_request, 3, 400).is_some(),
         "404 的豁免不许顺手把 400 也豁免了"
     );
+}
+
+// ── 出口记账：`send_or_cancel` 里那一行 note_egress_node ─────────────────────
+//
+// 这一条钉的是**接线**，不是判据。三档怎么分、名字怎么兜底由 `core::egress` 的
+// 用例覆盖，落库形态由 `request_stats::record` 覆盖 —— 唯一没人管的是「真正发出
+// 的那一刻，那一行调用还在不在」。少调一次不会报任何错，界面上的表现是一整列
+// 「未记录」，只有真发一次请求才看得见。
+
+/// 发一次（成败不论）之后，**这一轮**明细里记下的出口。
+///
+/// 用 413 收场是刻意的：它必然发出去、必然一次就交回（见上面那条用例），
+/// 于是这个辅助函数不必为「没发出去所以没记」写分支 —— 记账发生在发送之前，
+/// 与上游怎么回无关，正好把这一点也钉住。
+async fn egress_after_one_send(
+    proxy: Option<crate::server::core::proxies::ResolvedProxy>,
+    prepared: Option<crate::server::core::proxy_rotate::PreparedRoute>,
+    system_proxy_when_unset: bool,
+) -> (Vec<crate::server::core::egress::EgressNode>, usize) {
+    let (mut transport, hits, task) =
+        mock_upstream(413, "application/json; charset=utf-8", APIG_TOO_LARGE_BODY).await;
+    transport.proxy = proxy;
+    transport.prepared_route = prepared;
+    transport.system_proxy_when_unset = system_proxy_when_unset;
+    let telemetry = Arc::new(RequestTelemetry::new());
+    // 记账挂在「最后一条尝试」上（与 note_attempt_notice 同一契约），所以这里
+    // 必须先起一轮 —— 生产里那一步由 provider_loop 的账号循环做
+    telemetry.note_attempt_started("workbuddy", "wb-1");
+    let mut budget = RetryBudget::new(3);
+    let _ = send_with_retry(
+        adapter_for(ProviderKind::WorkBuddy),
+        &transport,
+        &mut budget,
+        None,
+        &telemetry,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await;
+    task.abort();
+    let details = telemetry.snapshot().attempts_detail;
+    assert_eq!(1, details.len(), "一轮尝试应当只留一条明细");
+    (details[0].egress_nodes.clone(), hits.load(Ordering::SeqCst))
+}
+
+/// 明确直连：既没有代理也没开系统代理，就要留下**一条** `direct` ——
+/// 空表意味着「没记录」，与「确实直连」是两件事。
+#[tokio::test]
+async fn a_direct_send_records_an_explicit_direct_exit() {
+    let (nodes, hits) = egress_after_one_send(None, None, false).await;
+    assert_eq!(1, hits, "用例前提：这一发真的打到了替身");
+    assert_eq!(1, nodes.len());
+    assert_eq!(Some("direct"), nodes[0].kind.as_deref());
+    assert!(nodes[0].host.is_empty() && nodes[0].id.is_empty(), "直连没有端点也没有池条目");
+}
+
+/// 轮询档：出口的**池条目 id** 要带上（名字会随订阅刷新变、端口会随监听器重建变，
+/// 只有 id 能把日志里这一次和池里那一条对上），档位是 `proxy`。
+///
+/// `proxy` 与 `prepared_route` 都要给：生产里编排层照着准备结果把两者一起填上
+/// （见 `provider_loop` 的 `TransportRequest` 构造）。出口快照认的是 **`plan.proxy`**
+/// —— 那才是 `client_for_route_tls` 真正拿去建客户端的字段 —— 而 `prepared_route`
+/// 只额外提供池条目 id。只给后者是个生产里不存在的状态，测不出真话。
+#[tokio::test]
+async fn a_rotated_send_records_the_pool_identity_it_actually_used() {
+    let back = crate::server::core::proxies::ResolvedProxy {
+        source: "custom".into(), protocol: "http".into(), host: "127.0.0.1".into(),
+        // 指向一个没人监听的端口：出口在**发送之前**就已记账，这里刻意让请求
+        // 失败，为的是证明「记的是打算走的出口」而不是「记的是成功的那些出口」
+        port: Some(1), username: String::new(), password: String::new(), label: "香港一".into(),
+    };
+    let prepared = crate::server::core::proxy_rotate::PreparedRoute::for_test(back.clone(), "pool-node-7");
+    let (nodes, _) = egress_after_one_send(Some(back), Some(prepared), false).await;
+    assert_eq!(1, nodes.len());
+    assert_eq!(("pool-node-7", "香港一"), (nodes[0].id.as_str(), nodes[0].name.as_str()));
+    assert_eq!(Some("proxy"), nodes[0].kind.as_deref());
+    assert_eq!(Some(1), nodes[0].port);
+}
+
+/// 账号没配代理但本家能力位要求跟随系统代理：那一档说得出「走系统代理」，
+/// 端点则由操作系统决定 —— 如实标成 `system`，不能糊成直连。
+#[tokio::test]
+async fn a_system_proxy_send_is_not_reported_as_direct() {
+    let (nodes, _) = egress_after_one_send(None, None, true).await;
+    assert_eq!(1, nodes.len());
+    assert_eq!(Some("system"), nodes[0].kind.as_deref());
+    assert_ne!(Some("direct"), nodes[0].kind.as_deref());
 }

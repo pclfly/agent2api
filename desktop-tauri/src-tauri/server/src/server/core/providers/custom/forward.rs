@@ -58,7 +58,8 @@
 //!     刷新的凭证（key 是用户填的），所以**不映射成 TokenExpired**（那会触发
 //!     一次注定失败的刷新重试）—— 按普通失败落到编排层：记入 tried →
 //!     顺延下一个账号；
-//!   - 429 → 限额（`GatewayError::is_quota_limit` 的既有判据只认状态码 429）。
+//!   - 429 → 保持限额分类；经实际URL/凭证/最终headers确认的匿名官方免费轮询
+//!     另带内部出口限额凭证，编排仅冷却/轮换出口，不处罚或顺延整个账号。
 //!     恢复时间按 `Retry-After` 头解析（秒数或 HTTP 日期），解析不出再从
 //!     错误文案里找（`errors::parse_quota_reset_at`）—— 解析结果以 UTC+8
 //!     文案形态并回 message，于是 `rotate::mark_account_limited` 不用改签名
@@ -83,7 +84,7 @@ use crate::server::core::protocol::{
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::core::providers::custom::emulation;
 use crate::server::core::upstream::connections::ConnectionGuard;
-use crate::server::core::upstream::request::{read_upstream_error, send_chat_request, TransportRequest};
+use crate::server::core::upstream::request::{read_upstream_error, send_chat_request_observed, TransportRequest};
 // `FramePolicy::with_rewrite(...)`：自定义家只带 model 回写，保活换行的丢弃
 // 保持关闭 —— 那一项的依据是 WorkBuddy / AutoClaw 两条上游的实测，不能替
 // 用户自配的上游猜。
@@ -92,6 +93,13 @@ use crate::server::core::upstream::usage::RequestTelemetry;
 use crate::server::core::upstream::{ForwardOutcome, ForwardStream, InFlightGuard};
 use crate::server::errors::GatewayError;
 use crate::server::logging;
+
+#[cfg(test)]
+#[path = "forward_tests.rs"]
+mod tests;
+
+#[path = "opencode_free.rs"]
+pub(crate) mod opencode_free;
 
 /// 一次自定义家转发的入口（编排层的 `attempt_custom` 调用）。
 ///
@@ -112,6 +120,8 @@ pub(crate) async fn forward(
     body: &Value,
     route_model: Option<&str>,
     proxy: Option<ResolvedProxy>,
+    front_proxy: Option<ResolvedProxy>,
+    prepared_route: Option<crate::server::core::proxy_rotate::PreparedRoute>,
     stream: bool,
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
@@ -184,6 +194,11 @@ pub(crate) async fn forward(
     // 最终地址之后**再过一次读侧迁移（提供商层已在 `custom_providers::item_of`
     // 过了一遍，账号覆盖项只在这里能碰到）。
     let base_url = custom_providers::migrate_base_url(&base_url, quirks.emulate_opencode);
+    // 明确的无需鉴权 + 无私人 Key + 本次真正准备了轮询出口；不能把临时出口覆盖
+    // 或仅带伪装开关的私人账号归到免费 IP 额度。最终 URL/头还须在分类前复核。
+    let anonymous_rotating = credential.no_auth && credential.api_key.trim().is_empty()
+        && prepared_route.is_some()
+        && credential.proxy_config.as_ref().is_some_and(crate::server::core::proxies::is_rotate_config);
     if let Some(kind) = kind {
         return forward_translated(
             kind,
@@ -192,9 +207,12 @@ pub(crate) async fn forward(
             &credential.api_key,
             &base_url,
             &quirks,
+            anonymous_rotating,
             body,
             route_model,
             proxy,
+            front_proxy,
+            prepared_route,
             stream,
             telemetry,
             slot,
@@ -267,6 +285,12 @@ pub(crate) async fn forward(
     }
     quirks.apply_emulation_headers(&mut headers, api_key, &outbound, &base_url);
     quirks.apply_to(&mut headers);
+    let egress_quota_identity = opencode_free::is_anonymous_request(
+        &url, credential.no_auth, !api_key.is_empty(), anonymous_rotating,
+        quirks.emulate_opencode, &headers,
+    );
+    #[cfg(test)]
+    let url = opencode_free::fixture::url(account_id, url);
 
     logging::verbose(
         "[CustomProvider]",
@@ -284,10 +308,11 @@ pub(crate) async fn forward(
         proxy,
         // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
         system_proxy_when_unset: false,
-        // 前置跳由调用方在拿到账号记录后补（见 `TransportRequest::with_front_proxy`）
-        front_proxy: None,
+        front_proxy,
+        prepared_route,
+        accept_invalid_certs: quirks.insecure_tls,
     };
-    let response = send_chat_request(&transport)
+    let response = send_chat_request_observed(&transport, Some(telemetry))
         .await
         .map_err(|error| error.to_gateway_error())?;
 
@@ -303,11 +328,9 @@ pub(crate) async fn forward(
             .filter(|text| !text.is_empty())
             .map(str::to_string);
         let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
-        return Err(classify_custom_error(
-            status,
-            &detail.message,
-            retry_after.as_deref(),
-        ));
+        let mut error = classify_custom_error(status, &detail.message, retry_after.as_deref());
+        error.egress_quota = status == 429 && egress_quota_identity;
+        return Err(error);
     }
 
     if stream {
@@ -330,7 +353,7 @@ pub(crate) async fn forward(
             telemetry.clone(),
             FramePolicy::with_rewrite(rewrite),
         )
-        .await?;
+        .await.map_err(|error| error.with_code("upstream_body_error"))?;
         Ok(ForwardOutcome::Completion {
             body: aggregated.body,
         })
@@ -435,10 +458,9 @@ impl ProviderQuirks {
                 .is_some_and(|text| {
                     text.eq_ignore_ascii_case(custom_providers::CLIENT_EMULATION_OPENCODE)
                 }),
-            insecure_tls: provider
-                .get("insecureTls")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            insecure_tls: provider.get("protocol").and_then(Value::as_str)
+                == Some(custom_providers::PROTOCOL_VERTEX)
+                && provider.get("insecureTls").and_then(Value::as_bool) == Some(true),
         }
     }
 
@@ -538,9 +560,12 @@ async fn forward_translated(
     api_key: &str,
     base_url: &str,
     quirks: &ProviderQuirks,
+    anonymous_rotating: bool,
     body: &Value,
     route_model: Option<&str>,
     proxy: Option<ResolvedProxy>,
+    front_proxy: Option<ResolvedProxy>,
+    prepared_route: Option<crate::server::core::proxy_rotate::PreparedRoute>,
     stream: bool,
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
@@ -725,6 +750,12 @@ async fn forward_translated(
     };
     let payload = serde_json::to_string(&payload)
         .map_err(|error| GatewayError::with_status(500, format!("请求体序列化失败: {error}")))?;
+    let egress_quota_identity = opencode_free::is_anonymous_request(
+        &url, anonymous_rotating, has_key, anonymous_rotating,
+        quirks.emulate_opencode, &headers,
+    );
+    #[cfg(test)]
+    let url = opencode_free::fixture::url(account_id, url);
 
     logging::verbose(
         "[CustomProvider]",
@@ -742,10 +773,11 @@ async fn forward_translated(
         proxy,
         // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
         system_proxy_when_unset: false,
-        // 前置跳由调用方在拿到账号记录后补（见 `TransportRequest::with_front_proxy`）
-        front_proxy: None,
+        front_proxy,
+        prepared_route,
+        accept_invalid_certs: quirks.insecure_tls,
     };
-    let response = send_chat_request(&transport)
+    let response = send_chat_request_observed(&transport, Some(telemetry))
         .await
         .map_err(|error| error.to_gateway_error())?;
 
@@ -764,11 +796,9 @@ async fn forward_translated(
             .filter(|text| !text.is_empty())
             .map(str::to_string);
         let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
-        return Err(classify_custom_error(
-            status,
-            &detail.message,
-            retry_after.as_deref(),
-        ));
+        let mut error = classify_custom_error(status, &detail.message, retry_after.as_deref());
+        error.egress_quota = status == 429 && egress_quota_identity;
+        return Err(error);
     }
 
     // 上游字节流先过协议翻译（→ 标准 chat SSE），再交给既有消费层：
@@ -793,7 +823,7 @@ async fn forward_translated(
             telemetry.clone(),
             FramePolicy::with_rewrite(rewrite),
         )
-        .await?;
+        .await.map_err(|error| error.with_code("upstream_body_error"))?;
         Ok(ForwardOutcome::Completion { body: aggregated.body })
     }
 }
@@ -1116,9 +1146,8 @@ fn describe_proxy(proxy: Option<&ResolvedProxy>) -> String {
 
 /// 这条**账号公开形态**是不是「轮询出网」档（`proxy.config.source == "rotate"`）。
 ///
-/// 编排层（`attempt_custom`）用它决定「429 时要不要原地换出口」：轮询档的 429
-/// 是**按 IP** 判的（这个出口的免费额度用完，见 `core::proxy_rotate` 的模块头），
-/// 换一个出口重发往往就过了；别的档没有这层语义，429 就是账号/模型的限额。
+/// 这里只回答配置是否轮询，不能据此断言429按IP计额。匿名官方免费出口429
+/// 的判定必须同时核验实际URL、noAuth/私人Key及最终请求头（见opencode_free）。
 ///
 /// 判据读账号公开形态里的 `proxy.config`（路由层拿到的就是它，形状见
 /// `core::proxies` 的模块头）而不是转发用的 `ResolvedProxy`：解析结果里

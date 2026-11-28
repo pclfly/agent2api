@@ -333,6 +333,14 @@ export function KernelDialog({ kernel, busy, onClose }: { kernel: KernelStatus |
                     : t('未安装'),
               })}</span>
               <span>{t('版本：{version}', { version: kernel?.version || '—' })}</span>
+              {/* 后端报的是内核**自己上报**的版本；与仓库 pin 的那一版不同时
+                  明说一句 —— 用户手放的 / 自己升级的二进制本来就该这样，
+                  但对着「支持的版本」排查问题得先看到这个差异 */}
+              {kernel?.pinnedVersion && kernel.pinnedVersion !== kernel.version ? (
+                <span className='text-subtle'>
+                  {t('（仓库推荐 {pinned}，当前运行的这一版可以正常使用）', { pinned: kernel.pinnedVersion })}
+                </span>
+              ) : null}
               <span>{t('存放目录：{dir}', { dir: kernel?.kernelDir || '—' })}</span>
               {kernel?.running ? <span>{t('监听节点数：{count}', { count: kernel.listenerCount })}</span> : null}
             </div>

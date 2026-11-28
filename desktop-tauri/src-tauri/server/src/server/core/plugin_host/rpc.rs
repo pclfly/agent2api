@@ -373,9 +373,9 @@ impl ProviderAdapter for RpcAdapter {
         Box::pin(async move {
             let mut params = self.base();
             params.insert("account".into(), Value::String(account_id_of(account)));
-            params.insert("proxy".into(), proxy_of(account));
-            params.insert("proxy_override".into(), Value::Bool(account.get("proxy").and_then(|proxy| proxy.get("source"))
-                .and_then(Value::as_str) == Some("direct")));
+            params.insert("proxy".into(), proxy_of(account)?);
+            params.insert("proxy_override".into(), Value::Bool(account.get("proxy_override").and_then(Value::as_bool) == Some(true)
+                || account.get("proxy").and_then(|proxy| proxy.get("source")).and_then(Value::as_str) == Some("direct")));
             params.insert("body".into(), body.clone());
             params.insert("headers".into(), headers_json(client_headers));
             params.insert("stream".into(), Value::Bool(true));
@@ -445,7 +445,8 @@ impl ProviderAdapter for RpcAdapter {
             let params = serde_json::json!({
                 "provider": self.id,
                 "account": account_id_of(account),
-                "proxy": proxy_of(account),
+                "proxy": proxy_of(account)?,
+                "proxy_override": account.get("proxy_override").and_then(Value::as_bool) == Some(true),
                 "body": body,
                 "headers": headers_json(client_headers),
                 "wire_model": body.get("model").and_then(Value::as_str).unwrap_or(""),
@@ -924,6 +925,7 @@ impl ProviderAdapter for RpcAdapter {
             let mut params = self.base();
             params.insert("account".into(), Value::String(account_id.to_string()));
             params.insert("proxy".into(), proxy.map_or(Value::Null, |proxy| wire_proxy(proxy)));
+            params.insert("proxy_override".into(), Value::Bool(true));
             params.insert("body".into(), body.clone());
             params.insert("headers".into(), headers_json(client_headers));
             // ── 恒发 `stream: true` ────────────────────────────────
@@ -1672,7 +1674,9 @@ impl RpcAdapter {
                 return Err(crate::server::core::upstream::cancellation::cancelled_error());
             }
             if strict && aggregated.as_ref().err().is_some_and(|error| error.message.starts_with("非流式响应超时(")) {
-                return Err(strict::fatal(self.id, 504, "upstream_timeout"));
+                let mut error = strict::fatal(self.id, 504, "upstream_timeout");
+                error.code = Some("upstream_body_error".into());
+                return Err(error);
             }
             let upstream = failure.and_then(|slot| {
                 let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1684,20 +1688,25 @@ impl RpcAdapter {
                     guard.take()
                 });
                 if strict::stopped(&error) || error.conversation_class.is_some() && private.is_none() {
-                    return Err(strict::reproject(self.id, &error));
+                    let mut error = strict::reproject(self.id, &error);
+                    if error.status_code != 499 { error.code = Some("upstream_body_error".into()); }
+                    return Err(error);
                 }
                 let status = u16::try_from(error.status_code).unwrap_or(502);
                 let detail = strict::classification_input(&error, private.as_ref());
                 let class = self.classify_error_async(status, &detail).await;
                 let mut classified = strict::conversation(self.id, status, class, &detail, response_headers.as_ref());
                 strict::preserve_retry(&mut classified, &error);
+                if classified.status_code != 499 { classified.code = Some("upstream_body_error".into()); }
                 return Err(classified);
             }
             // 流被 drop 时会 `close_stream` + abort（见 `RpcStream`）
             return match aggregated {
                 Ok(done) => Ok(ForwardOutcome::Completion { body: done.body }),
                 Err(error) => {
-                    if strict { return Err(strict::reproject(self.id, &error)); }
+                    let mut error = if strict { strict::reproject(self.id, &error) } else { error };
+                    // 已收到成功head，正文中断后不得重放有状态上游请求。
+                    if error.status_code != 499 { error.code = Some("upstream_body_error".into()); }
                     Err(error)
                 }
             };
@@ -1932,68 +1941,44 @@ fn account_id_of(account: &Value) -> String {
         .to_string()
 }
 
-/// 从账号会话形态里取代理（转成线上形态）。
-fn proxy_of(account: &Value) -> Value {
-    let Some(proxy) = account.get("proxy") else {
-        return Value::Null;
-    };
-    if proxy.is_null() {
-        return Value::Null;
+/// 解析失败不再用 Null 表示；Null 专用于无配置/已准备的显式直连。
+fn proxy_of(account: &Value) -> Result<Value, GatewayError> {
+    if let Some(error) = account.get("proxyError").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+        return Err(GatewayError::with_status(502, format!("账号出口不可用：{error}")));
     }
-    // 两跳（`frontProxy` + `proxy`）：协议里的 `WireProxy` 只能表达**一跳**，
-    // 插件也没有建隧道的通道。所以由宿主先在本机起中转，把中转端点当普通
-    // 单跳代理下发给插件 —— 插件侧一个字节都不用改，出口语义与内置家一致。
-    //
-    // 建链失败一律返回 Null（= 跟随默认出口）而不是让插件直连：与下面
-    // 「代理数据坏了」同一口径，可用性优先，真实原因在账号页的出口测试里看。
-    if let Some(wire) = chained_proxy(account, proxy) {
-        return wire;
+    let proxy = account.get("proxy").unwrap_or(&Value::Null);
+    if account.get("proxy_override").and_then(Value::as_bool) == Some(true) {
+        return ResolvedProxy::from_json(proxy)
+            .map(|proxy| proxy.map_or(Value::Null, wire_proxy))
+            .map_err(|error| GatewayError::with_status(502, format!("已准备出口无效：{error}")));
     }
-    match serde_json::from_value::<proto::WireProxy>(proxy.clone()) {
-        Ok(wire) => serde_json::to_value(wire).unwrap_or(Value::Null),
-        // 代理数据坏了：按「跟随默认出口」处理（与网关 `ResolvedProxy::from_json`
-        // 的第三态口径一致 —— 可用性优先，出口测试才如实报错）。
-        Err(_) => Value::Null,
+    if let Some(wire) = chained_proxy(account, proxy)? { return Ok(wire); }
+    // 展示投影中的 config 需要与普通扁平会话都兼容，并按账号id保持粘性。
+    let config = proxy.get("config").filter(|value| value.is_object()).unwrap_or(proxy);
+    if config.is_null() { return Ok(Value::Null); }
+    if config.get("source").and_then(Value::as_str) == Some("direct") { return Ok(Value::Null); }
+    if let Ok(Some(resolved)) = ResolvedProxy::from_json(config) {
+        crate::server::core::egress::validate_account_route(Some(&resolved), None)
+            .map_err(|reason| GatewayError::with_status(502, reason))?;
+        return Ok(wire_proxy(resolved));
     }
+    let mut record = account.clone();
+    record["proxy"] = config.clone();
+    crate::server::core::provider_route::resolve(&record).map(|proxy| proxy.map_or(Value::Null, wire_proxy))
 }
 
-/// 前置跳存在时，建两跳中转并返回「中转端点」的线上形态。
-///
-/// 返回 `None` = 没有前置跳（调用方走单跳原路），或前置跳解析/建链失败
-/// （同样回到 `None`，由调用方的单跳分支处理 —— 但此时 `proxy` 本身可能
-/// 仍可用，不能因为前置跳坏了就整条链路不通）。
-///
-/// ── `proxy` 的两种形状都要认（第二跳）───────────────────────────
-/// `proxy_of` 拿到的 `account.proxy` 是 `describe_account_proxy` 的**展示
-/// 形态**（`{source, label, error, config:{host,port,…}}`），原始配置在
-/// `.config` 里；`ResolvedProxy::from_json` 读的是**扁平形态**（顶层
-/// `host`/`port`）。只喂展示形态会得到 `Err("代理配置缺少主机地址")`，
-/// 于是这里静默回落 `None` → 单跳：账号页配好了两跳，日志里却只有第二跳的
-/// CONNECT（实测踩到）。所以这里与 `resolve_front_proxy` 同一条纪律 ——
-/// `config` 是对象就用它，否则用整个对象。
-fn chained_proxy(account: &Value, proxy: &Value) -> Option<Value> {
-    let front = account.get("frontProxy").filter(|value| !value.is_null())?;
-    let config = front.get("config").filter(|value| !value.is_null())?;
-    let back_config = proxy
-        .get("config")
-        .filter(|value| value.is_object())
-        .unwrap_or(proxy);
-    let back = ResolvedProxy::from_json(back_config).ok()??;
-    let normalized = crate::server::core::proxies::normalize_account_proxy(config).ok()??;
-    let front = match crate::server::core::proxies::resolve_account_proxy(Some(&normalized)) {
-        Some(crate::server::core::proxies::ProxyResolution::Resolved(proxy)) => proxy,
-        _ => return None,
-    };
-    let (_, local) = crate::server::core::egress::client_for_route(Some(&back), Some(&front)).ok()?;
-    let local = local?;
-    serde_json::to_value(proto::WireProxy {
-        protocol: local.protocol,
-        host: local.host,
-        port: local.port,
-        username: local.username,
-        password: local.password,
-    })
-    .ok()
+/// None 仅表示未配置前置跳；解析/建链失败必须返回 Err，绝不能回到单跳。
+fn chained_proxy(account: &Value, proxy: &Value) -> Result<Option<Value>, GatewayError> {
+    let Some(front) = account.get("frontProxy").filter(|value| !value.is_null()) else { return Ok(None) };
+    let front_config = front.get("config").filter(|value| value.is_object()).unwrap_or(front);
+    if front_config.get("source").and_then(Value::as_str) == Some("direct") { return Ok(None); }
+    let back_config = proxy.get("config").filter(|value| value.is_object()).unwrap_or(proxy);
+    let mut record = account.clone();
+    record["proxy"] = back_config.clone();
+    record["frontProxy"] = front_config.clone();
+    let effective = crate::server::core::provider_route::resolve(&record)?
+        .ok_or_else(|| GatewayError::with_status(502, "前置代理已配置但链路为空"))?;
+    Ok(Some(wire_proxy(effective)))
 }
 
 /// 把客户端入站头转成协议里的 `BTreeMap<String, String>`。
@@ -2009,4 +1994,27 @@ fn headers_json(headers: &HeaderMap) -> Value {
         }
     }
     Value::Object(map)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn broken_front_is_an_error_not_a_single_hop_fallback() {
+        let account = json!({"proxy":{"source":"custom","protocol":"http","host":"127.0.0.1","port":8080},
+            "frontProxy":{"source":"unknown"}});
+        assert!(proxy_of(&account).is_err());
+        assert!(proxy_of(&json!({"frontProxy":{"source":"custom","protocol":"http","host":"127.0.0.1","port":8081}})).is_err());
+    }
+
+    #[test]
+    fn prepared_override_does_not_resolve_account_route_again() {
+        let direct = json!({"proxy_override":true,"proxy":null,"frontProxy":{"source":"invalid"}});
+        assert!(proxy_of(&direct).unwrap().is_null());
+        let prepared = json!({"proxy_override":true,"proxy":{"protocol":"http","host":"127.0.0.1","port":4321},
+            "frontProxy":{"source":"invalid"}});
+        assert_eq!(proxy_of(&prepared).unwrap()["port"],4321);
+    }
 }

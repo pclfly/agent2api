@@ -94,6 +94,20 @@ pub fn resolve_batch_targets(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    resolve_targets_in(&accounts, provider, id)
+}
+
+/// 同一套目标口径的**纯函数**形态：调用方手里已经有账号快照时直接复用它。
+///
+/// 定时清扫（`sweep_due`）每 10 秒要的正是同一份「全部账号」快照 —— 它先用
+/// `list_accounts()` 刷新限制器事实，再调一次 `resolve_batch_targets` 会**再读
+/// 一遍全库**（账号多时这是每轮两次解密 + 两次公开形态投影）。把判定抽出来，
+/// 「查哪些账号」仍然只有一份实现，调用方不必为了省一次读库而复制过滤规则。
+pub fn resolve_targets_in(
+    accounts: &[Value],
+    provider: Option<&str>,
+    id: Option<&str>,
+) -> Result<(Vec<Value>, usize), TargetError> {
     // provider 缺失的账号按默认 provider 归属（与 store 的兜底口径一致：
     // 旧记录没有这个字段），否则它们会在两种过滤下都被漏掉
     let in_scope = |account: &Value| match provider {
@@ -123,9 +137,9 @@ pub fn resolve_batch_targets(
     // 目标集合 = 范围内全部**可用**账号（不看 enabled，见函数头）；
     // skipped 记的是范围内不可用的数量，供界面说清「为什么少了几行」
     let (mut targets, mut skipped) = (Vec::new(), 0usize);
-    for account in accounts.into_iter().filter(in_scope) {
-        if is_available(&account) {
-            targets.push(account);
+    for account in accounts.iter().filter(|account| in_scope(account)) {
+        if is_available(account) {
+            targets.push(account.clone());
         } else {
             skipped += 1;
         }
@@ -555,7 +569,10 @@ async fn sweep_due(store: &AccountStore) {
         limiter::refresh_token_facts(&kinds);
         enforce_token_disable(store, &all_accounts, now);
     }
-    let due: Vec<(Value, i64)> = match resolve_batch_targets(store, None, None) {
+    // 目标集合走**本轮已经读到的**那份快照（`all_accounts` 就是 `list_accounts()`
+    // 的 accounts 数组）。再调一次 `resolve_batch_targets` 会重复读一遍全库：
+    // 账号上千时那是每 10 秒多一次解密 + 公开形态投影，纯属白烧 CPU。
+    let due: Vec<(Value, i64)> = match resolve_targets_in(&all_accounts, None, None) {
         Ok((targets, _skipped)) => targets,
         Err(_) => return, // 目标集合解析失败（库不可用等）：这一轮什么都不做
     }

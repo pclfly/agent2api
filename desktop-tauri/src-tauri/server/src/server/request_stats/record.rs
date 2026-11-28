@@ -337,6 +337,17 @@ pub struct AttemptDetail {
     /// 「只记体积不记内容」的口径见 `core::upstream::usage::AttemptDetail::body_bytes`。
     #[serde(rename = "bodyBytes", default)]
     pub body_bytes: Option<i64>,
+    /// 这一轮**实际走出**的出口，按记录顺序（空表 = 没记录，**不是**直连）。
+    ///
+    /// 采集侧的口径见 `core::upstream::usage::AttemptDetail::egress_nodes`；这里
+    /// 与那一份同形但各自独立定义（理由同 `AttemptDetail` 本身）。字段来源是
+    /// `core::egress::EgressNode`，同样走 `attemptDetails` 那个 **JSON 文本列**
+    /// —— 加的是 JSON 内部的键，**不需要动数据库 schema**，旧行读成空表。
+    #[serde(rename = "egressNodes", default)]
+    pub egress_nodes: Vec<crate::server::core::egress::EgressNode>,
+    /// 出口记录被上限截断（保头）。旧行没有这个键，读成 false。
+    #[serde(rename = "egressNodesTruncated", default, skip_serializing_if = "std::ops::Not::not")]
+    pub egress_nodes_truncated: bool,
 }
 
 /// 一次尝试内部的退避重试（存储契约，与采集侧同形各自定义）。
@@ -622,6 +633,22 @@ impl NewRequestEntry {
                     notice: item.notice.filter(|text| !text.is_empty()),
                     // 体字节数原样透传（None = 这一轮没发出去；采集侧的理由见 usage 的字段说明）
                     body_bytes: item.body_bytes,
+                    // 出口记录：清掉「没有信息量」的空项 + trim，截断位原样透传。
+                    // 判据是**三个身份字段全空**才算空项 —— 静态档位（直连 / 系统
+                    // 代理）本来就没有 host 与 id，只有 name 与 kind，按 host 判空
+                    // 会把它们整批丢掉，而那正是「没记录」与「确实直连」的区别所在。
+                    egress_nodes: item
+                        .egress_nodes
+                        .into_iter()
+                        .filter(|node| !(node.name.trim().is_empty() && node.host.trim().is_empty() && node.kind.as_deref().unwrap_or("").is_empty()))
+                        .map(|node| crate::server::core::egress::EgressNode {
+                            id: node.id.trim().to_string(),
+                            name: node.name.trim().to_string(),
+                            host: node.host.trim().to_string(),
+                            ..node
+                        })
+                        .collect(),
+                    egress_nodes_truncated: item.egress_nodes_truncated,
                 })
                 .collect(),
             sensitive_hits: self
@@ -784,6 +811,81 @@ impl DailyEntry {
     }
 }
 
+/// 一组的**计费读数**：原生积分与美元成本**两个独立通道**。
+///
+/// ── 为什么必须分开而不是一个 `credit` ────────────────────────
+/// 上游那个「消耗」槽里装的是两种东西：该家自己的积分（WorkBuddy 的
+/// `usage.credit`、Loomy 的 `points_consumed`），以及**美元成本**
+/// （Cline / OpenRouter 的 `usage.cost`，见
+/// `core::upstream::usage::CreditUnit`）。一积分不等于一美元，把它们加进同一个
+/// 合计得到的是一笔糊涂账 —— 用户同时有这两类账号时，排行卡那个数没有意义。
+///
+/// 两个通道各有自己的**覆盖率**（`*Requests`）：合计只覆盖了一部分请求时，
+/// 界面要能说「12/40 条有读数」，否则部分覆盖会被当成全量结论。
+///
+/// ── 为什么用 `flatten` ──────────────────────────────────────
+/// 三个维度（账号 / 提供商 / 模型）共用这一份字段，摊平之后日报 JSON 里的键
+/// 与改造前**逐字相同**（`credit` / `creditRequests` / `creditEstimated`），
+/// 新增的只有 `cost` / `costRequests` —— 旧日报行照常读成「这两个通道都没有
+/// 读数」，不需要迁移。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CreditTotals {
+    /// 原生积分合计。`None` = 一条读数都没有（旧数据、上游不报且不做估算的家）；
+    /// `Some(0.0)` = 读了、合计确实是 0（限免档）。合成 0 会把「没采集」
+    /// 显示成「免费」，所以两者必须区分。
+    #[serde(default)]
+    pub credit: Option<f64>,
+    /// 参与积分合计的**请求条数**（覆盖率分子）。
+    #[serde(rename = "creditRequests", default)]
+    pub credit_requests: i64,
+    /// 积分合计里是否混入了预估值（前端据此打 `≈`）。
+    #[serde(rename = "creditEstimated", default)]
+    pub credit_estimated: bool,
+    /// **美元成本**合计（`credit_source = "cost"` 的那些请求）。
+    /// 口径与 `credit` 相同：`None` ≠ `Some(0.0)`。
+    #[serde(default)]
+    pub cost: Option<f64>,
+    /// 参与美元成本合计的请求条数。
+    #[serde(rename = "costRequests", default)]
+    pub cost_requests: i64,
+}
+
+impl CreditTotals {
+    /// 是否两个通道都没有读数（读数侧据此决定显示「—」）。
+    pub fn is_empty(&self) -> bool {
+        self.credit.is_none() && self.cost.is_none()
+    }
+
+    /// 把一个读数并进它该去的那条通道。
+    ///
+    /// `None` 与 NaN / inf 一律按「这条没读数」处理：既不合计、也不动覆盖率
+    /// （把「没上报」算成一条有读数会把覆盖率虚高，那是另一种假读数）。
+    /// 估算标记只在原生通道上取「或」：预估本身只对原生计费的家生产
+    /// （见 `core::upstream::credit_estimate`），美元通道不存在预估值。
+    pub fn add(
+        &mut self,
+        credit: Option<f64>,
+        measured: i64,
+        estimated: bool,
+        unit: crate::server::core::upstream::usage::CreditUnit,
+    ) {
+        let Some(credit) = credit.filter(|value| value.is_finite()) else {
+            return;
+        };
+        match unit {
+            crate::server::core::upstream::usage::CreditUnit::Cost => {
+                self.cost = Some(self.cost.unwrap_or(0.0) + credit);
+                self.cost_requests += measured.max(0);
+            }
+            crate::server::core::upstream::usage::CreditUnit::Native => {
+                self.credit = Some(self.credit.unwrap_or(0.0) + credit);
+                self.credit_requests += measured.max(0);
+                self.credit_estimated |= estimated;
+            }
+        }
+    }
+}
+
 /// 单个模型在某天的累计（聚合行的组成部分）
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelAccum {
@@ -792,6 +894,11 @@ pub struct ModelAccum {
     pub requests: i64,
     #[serde(default)]
     pub tokens: i64,
+    /// 模型维度的计费读数。与账号 / 提供商同一份结构（两个通道 + 覆盖率）——
+    /// 一个模型可能被路由到多家（其中一家按美元计费），所以这一维**天然可能
+    /// 两个通道都有值**，这也是通道必须分开的直接原因。
+    #[serde(flatten)]
+    pub billing: CreditTotals,
 }
 
 /// 单个 provider 在某天的累计（聚合行的组成部分，W4 新增）。
@@ -812,6 +919,9 @@ pub struct ProviderAccum {
     pub successful: i64,
     #[serde(default)]
     pub tokens: i64,
+    /// 这一组的计费读数（原生积分 + 美元成本，见 [`CreditTotals`]）。
+    #[serde(flatten)]
+    pub billing: CreditTotals,
 }
 
 /// 单个账号在某天的累计（聚合行的组成部分）。
@@ -834,25 +944,12 @@ pub struct AccountAccum {
     pub account_id: String,
     #[serde(rename = "accountName", default)]
     pub account_name: String,
-    /// 这一组**已采集到的**积分合计。
+    /// 这一组的计费读数（原生积分 + 美元成本，见 [`CreditTotals`]）。
     ///
-    /// `None` 与 `Some(0.0)` 是两件事：前者是「一条读数都没有」（旧数据、
-    /// 上游不报且不做估算的家），后者是「读了，合计确实是 0」（限免档）。
-    /// 合成 0 会让报表把「没采集」显示成「免费」。
-    #[serde(default)]
-    pub credit: Option<f64>,
-    /// 参与积分合计的**请求条数**（覆盖率）。
-    ///
-    /// 与 `requests` 的差别就是「这一组里有多少条带读数」—— 报表据此显示
-    /// 「12/40 条有读数」，避免把部分覆盖的合计当成全量结论。
-    #[serde(rename = "creditRequests", default)]
-    pub credit_requests: i64,
-    /// 这一组的积分合计里**是否混入了预估值**（`credit_source = "estimate"`）。
-    ///
-    /// 前端据此给整组打 `≈`：实报与预估混在一起时，界面必须说明「其中有估算」，
-    /// 否则用户会把折算值当成真实扣费。
-    #[serde(rename = "creditEstimated", default)]
-    pub credit_estimated: bool,
+    /// 一个账号只会在**一家**名下计费，所以它的两个通道天然只有一条有值 ——
+    /// 但结构上与另外两维共用同一份定义：三处一份实现，界面才能用同一个组件。
+    #[serde(flatten)]
+    pub billing: CreditTotals,
     #[serde(default)]
     pub requests: i64,
     #[serde(default)]
@@ -888,4 +985,86 @@ pub struct RequestQuery {
     pub start: Option<i64>,
     /// 结束毫秒时间戳（**开**区间上界）
     pub end: Option<i64>,
+}
+
+#[cfg(test)]
+mod egress_nodes_storage {
+    //! 出口记录这条观测的**存储侧契约**（采集侧见 `core::upstream::usage::egress_node_observation`）。
+
+    use super::*;
+
+    fn node(id: &str, port: Option<u16>) -> crate::server::core::egress::EgressNode {
+        crate::server::core::egress::EgressNode {
+            id: id.to_string(), name: id.to_string(), host: "127.0.0.1".into(),
+            port, temporary: false, kind: Some("proxy".into()),
+        }
+    }
+
+    fn attempt_with(nodes: Vec<crate::server::core::egress::EgressNode>, truncated: bool) -> AttemptDetail {
+        AttemptDetail {
+            provider: "p".into(), account: "a".into(), account_id: String::new(),
+            candidate_id: String::new(), member_id: String::new(), model: String::new(),
+            reasoning: String::new(), reason: String::new(), sticky_hit: false,
+            started_at: None, response_at: None, finished_at: None, status: Some(200),
+            error: None, retries: Vec::new(), notice: None, body_bytes: None,
+            egress_nodes: nodes, egress_nodes_truncated: truncated,
+        }
+    }
+
+    /// 顺序 / null 端口 / 截断位原样往返；未截断时不写那个键（省掉每行一个 false）。
+    #[test]
+    fn order_null_port_and_the_truncation_flag_survive_a_round_trip() {
+        let entry = attempt_with(vec![node("a", Some(19101)), node("b", None), node("a", Some(19101))], true);
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            vec!["a", "b", "a"],
+            value["egressNodes"].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap()).collect::<Vec<_>>()
+        );
+        assert_eq!(serde_json::Value::Null, value["egressNodes"][1]["port"]);
+        assert_eq!(true, value["egressNodesTruncated"]);
+        let decoded: AttemptDetail = serde_json::from_value(value).unwrap();
+        assert_eq!(entry.egress_nodes, decoded.egress_nodes, "摆动过 A → B → A 就该读出三段，合并会让「换过没有」失真");
+        assert!(decoded.egress_nodes_truncated);
+        let clean = serde_json::to_value(attempt_with(vec![node("a", Some(1))], false)).unwrap();
+        assert!(clean.get("egressNodesTruncated").is_none());
+    }
+
+    /// 本字段引入前落盘的行读成空表、截断位 false —— 展示层据此说「未记录」，而不是「直连」。
+    #[test]
+    fn legacy_rows_mean_unrecorded_not_direct() {
+        let legacy: RequestEntry = serde_json::from_value(serde_json::json!({
+            "ts": 1, "model": "m", "attemptDetails": [{"provider": "p", "status": 200}],
+        })).unwrap();
+        assert!(legacy.attempt_details[0].egress_nodes.is_empty());
+        assert!(!legacy.attempt_details[0].egress_nodes_truncated);
+        let repacked = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(serde_json::json!([]), repacked["attemptDetails"][0]["egressNodes"]);
+    }
+
+    /// 归一：空项丢弃、静态档位（只有 name/kind）**必须留下**、身份字段 trim。
+    ///
+    /// 静态档位那一条是反空跑：按 host 判空实现的话，`direct` / `system` 会被整批
+    /// 丢掉，于是「确实直连」变回「未记录」—— 而这两者的区别正是这个字段的全部意义。
+    #[test]
+    fn normalize_drops_noise_but_keeps_static_kinds() {
+        let mut entry = NewRequestEntry::new("m", 200);
+        let mut uninformative = node("", None);
+        uninformative.name = "   ".into();
+        uninformative.host = String::new();
+        uninformative.kind = None;
+        let direct = crate::server::core::egress::EgressNode {
+            id: String::new(), name: "直连".into(), host: String::new(),
+            port: None, temporary: false, kind: Some("direct".into()),
+        };
+        let mut padded = node("p1", Some(19101));
+        padded.id = "  p1  ".into();
+        padded.name = " 香港一 ".into();
+        entry.attempt_details = vec![attempt_with(vec![uninformative, direct, padded], false)];
+        let record = entry.normalize();
+        let nodes = &record.attempt_details[0].egress_nodes;
+        assert_eq!(2, nodes.len(), "无信息量的空项该丢，静态档位不该跟着一起丢");
+        assert_eq!(Some("direct"), nodes[0].kind.as_deref());
+        assert_eq!(("p1", "香港一"), (nodes[1].id.as_str(), nodes[1].name.as_str()));
+        assert!(nodes[1].host.trim() == nodes[1].host, "trim 过就不该再有前后空白");
+    }
 }

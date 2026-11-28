@@ -1,7 +1,7 @@
 /* Agent2API · 报表数据契约、读数口径与热力图布局 */
 
 import { t } from '../i18n'
-import { creditReading } from './credit-measurement'
+import { creditCellText, creditReadings, creditReadingNote, type CreditReading } from './credit-measurement'
 import { DATE_RANGES, readCustomRange as readDates, saveCustomRange as saveDates, type CustomDates } from '../../../ui-shared/date-range'
 export { dayKey, defaultCustomRange, DAY_KEY_RE } from '../../../ui-shared/date-range'
 
@@ -29,6 +29,12 @@ export type StatsGroup = {
   creditRequests?: number
   /** 这份合计里是否混入了预估值（`≈` 的依据） */
   creditEstimated?: boolean
+  /** 原生积分的来源：`ledger` = 上游账单实测（见 `credit-measurement`） */
+  creditSource?: string
+  /** **美元成本**合计（`null` / 缺省 = 这一组没有美元读数；口径同 `credit`） */
+  cost?: number | null
+  /** 参与美元成本合计的条数 */
+  costRequests?: number
   source?: string; filterValue?: string; state?: 'enabled' | 'disabled' | 'deleted'
 }
 export type StatsOverview = {
@@ -202,6 +208,10 @@ export type RankRowView = {
   key: string; id: string; name: string
   full: string; tip: string
   tokensText: string; percentText: string; barWidth: string
+  /** 积分消耗这一列的读数：`—` = 这一组一条读数都没有（不是 0） */
+  creditText: string
+  /** 这一格自己的悬停说明（只说积分，不重复行级 tip 里的 Token 占比） */
+  creditTitle: string
 }
 
 /** null 表示契约没有这一维；空数组表示这个区间没有用量。 */
@@ -213,11 +223,19 @@ export function rankRows(list: StatsGroup[] | undefined): RankRowView[] | null {
       id: String(item?.id ?? '').trim(),
       label: String(item?.label ?? '').trim(),
       tokens: Number(item?.totalTokens ?? item?.tokens) || 0,
-      // 积分读数只在**有值**时带出来：`null` / 缺省表示「一条都没读到」，
-      // 与「读了、合计是 0」是两件事（后者要显示 0，前者显示「—」）
+      // `success` 只服务积分的覆盖率读数（`*` 与「N/M 条有读数」）：
+      // 少了它 `creditReading` 会把每一组都判成「覆盖不全」，见那边的说明
+      success: Number(item?.success) || 0,
+      // 两个通道都原样带出来（`creditReadings` 自己判「有没有值」）：
+      // `null` / 缺省 = 这一条都没读到，与「读了、合计是 0」是两件事
       credit: typeof item?.credit === 'number' && Number.isFinite(item.credit) ? item.credit : null,
       creditRequests: Number(item?.creditRequests) || 0,
       creditEstimated: item?.creditEstimated === true,
+      // `ledger` = 上游账单实测（小浣熊「今天」的账号/提供商行）。缺省按
+      // 请求侧采集处理 —— 老后端没有这个键，不能把它们的读数误标成账单
+      creditSource: typeof item?.creditSource === 'string' ? item.creditSource : '',
+      cost: typeof item?.cost === 'number' && Number.isFinite(item.cost) ? item.cost : null,
+      costRequests: Number(item?.costRequests) || 0,
     }))
     .filter(item => item.tokens > 0)
 
@@ -232,23 +250,37 @@ export function rankRows(list: StatsGroup[] | undefined): RankRowView[] | null {
     const text = formatTokens(item.tokens)
     const name = item.label || item.id || t('未知')
     const full = item.id ? t('{name}（{id}）', { name, id: item.id }) : name
+    // 列表列与悬停说明共用**同一次**读数：两处各算一遍迟早在「有没有 `*`」
+    // 上分叉，而那个标记正是「这个合计不能当全量看」的唯一提示
+    const readings = creditReadings({
+      credit: item.credit, creditRequests: item.creditRequests,
+      creditEstimated: item.creditEstimated,
+      creditSource: item.creditSource,
+      cost: item.cost, costRequests: item.costRequests,
+      success: item.success,
+    })
     return {
       key: `${index}-${item.id || name}`,
       id: item.id,
       name,
       full,
-      tip: creditTip(full, text, percent, item.credit, item.creditRequests, item.creditEstimated),
+      tip: creditTip(full, text, percent, readings),
       tokensText: text,
       percentText: `${percent.toFixed(1)}%`,
       barWidth: `${percent.toFixed(1)}%`,
+      creditText: creditCellText(readings),
+      creditTitle: creditCellTitle(readings),
     }
   })
 }
 
 /**
- * 排行行的悬停说明：Token 占比 + **积分读数**（有读数时追加）。
+ * 排行行的悬停说明：Token 占比 + **计费读数**（有读数时追加）。
  *
- * `creditReading` 决定 `≈`（含预估）与 `*`（覆盖不全）两个前缀/后缀；
+ * 读数由调用方算好再传进来：旁边的「积分消耗」列读的是**同一次**计算结果，
+ * 两处各自算一遍迟早会在 `≈` / `*` 与覆盖率上分叉（曾经就是这样：漏传
+ * `success` 让每一组都被判成覆盖不全，于是每一行都挂着 `*` 配「N/0 条有读数」）。
+ *
  * 没有读数时整段不出现 —— 不写「积分 0」是最重要的一条：那会把「没采集」
  * 读成「免费」。
  */
@@ -256,18 +288,34 @@ function creditTip(
   name: string,
   tokensText: string,
   percent: number,
-  credit: number | null,
-  creditRequests: number,
-  creditEstimated: boolean,
+  readings: CreditReading[],
 ): string {
   const base = t('{name}：{tokens} tokens · 占 {pct}%', { name, tokens: tokensText, pct: percent.toFixed(1) })
-  if (credit === null) return base
-  const reading = creditReading({ credit, creditRequests, creditEstimated })
-  const note = reading.estimated ? t('（含预估值）') : ''
-  const coverage = reading.partial
-    ? t('（{measured}/{successful} 条有读数）', { measured: reading.measured, successful: reading.successful })
-    : ''
-  return `${base} · ${t('积分 {value}', { value: reading.text })}${note}${coverage}`
+  if (!readings.length) return base
+  return readings.reduce(
+    (text, reading) => `${text} · ${creditSegment(reading)}`,
+    base,
+  )
+}
+
+/** 一个读数在悬停里的那一段：单位 + `≈`/`*` + 覆盖率说明。 */
+function creditSegment(reading: CreditReading): string {
+  const value = `${reading.estimated ? '≈' : ''}${reading.text}`
+  const label = reading.unit === 'cost' ? t('成本 {value}', { value }) : t('积分 {value}', { value })
+  return `${label}${creditReadingNote(reading, t)}`
+}
+
+/**
+ * 「积分消耗」那一格自己的悬停说明。
+ *
+ * 列没有表头（这张卡的行本来就没有表头：Token 与百分比两列同样只有数），
+ * 所以「这个数字是什么、什么单位」只能靠这一句说明。没有读数时**直说没采集**，
+ * 不写「0」——那是把「没上报」读成「不花钱」，方向正好相反。
+ */
+function creditCellTitle(readings: CreditReading[]): string {
+  if (!readings.length) return t('积分消耗：这条记录没有积分读数')
+  const parts = readings.map(reading => `${reading.estimated ? '≈' : ''}${reading.text}${creditReadingNote(reading, t)}`)
+  return `${t('积分消耗：')}${parts.join(' + ')}`
 }
 
 export function rankTotalText(list: StatsGroup[]): string {
@@ -296,6 +344,14 @@ function usageGroups(list: StatsGroup[] | undefined) {
       name: String(item?.label ?? item?.model ?? item?.id ?? '').trim(),
       tokens: Number(item?.totalTokens ?? item?.tokens) || 0,
       requests: Number(item?.requests) || 0,
+      success: Number(item?.success) || 0,
+      // 环形图的悬停也要看得见「这个模型花了多少」—— 与排行卡同一份读数口径
+      credit: typeof item?.credit === 'number' && Number.isFinite(item.credit) ? item.credit : null,
+      creditRequests: Number(item?.creditRequests) || 0,
+      creditEstimated: item?.creditEstimated === true,
+      creditSource: typeof item?.creditSource === 'string' ? item.creditSource : '',
+      cost: typeof item?.cost === 'number' && Number.isFinite(item.cost) ? item.cost : null,
+      costRequests: Number(item?.costRequests) || 0,
     }))
     .filter(item => Number.isFinite(item.tokens) && item.tokens > 0)
     .sort((left, right) => right.tokens - left.tokens)
@@ -324,9 +380,18 @@ export function donutView(list: StatsGroup[] | undefined, unknownLabel: string):
       key: `${index}-${name}`, name,
       fill: colors.get(name) ?? SLICE_COLORS[index % SLICE_COLORS.length],
       tokens: item.tokens, requests: item.requests, percentage,
-      tip: t('{name} · {tokens} tokens · {n} 次请求 · {pct}', {
-        name, tokens: formatTokens(item.tokens), n: formatInt(item.requests), pct: formatPercent(percentage),
-      }),
+      tip: creditTip(
+        name,
+        formatTokens(item.tokens),
+        percentage * 100,
+        creditReadings({
+          credit: item.credit, creditRequests: item.creditRequests,
+          creditEstimated: item.creditEstimated,
+          creditSource: item.creditSource,
+          cost: item.cost, costRequests: item.costRequests,
+          success: item.success,
+        }),
+      ) + ` · ${t('{n} 次请求', { n: formatInt(item.requests) })}`,
     }
   })
   return { size: 220, data, totalText: formatTokens(total) }

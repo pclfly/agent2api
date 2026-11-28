@@ -47,6 +47,9 @@ pub struct GatewayError {
     pub retry_after_secs: Option<u64>,
     /// 仅新增 scoped runtime 的内部分类凭证；不序列化，也不替换上游业务 code。
     pub(crate) conversation_class: Option<crate::server::core::providers::adapter::UpstreamErrorClass>,
+    /// 真实匿名官方免费请求的 HTTP 429：只限制当前出口，不处罚/顺延整个账号。
+    /// 内部凭证，不改变对外状态、限额分类或错误 payload。
+    pub(crate) egress_quota: bool,
 }
 
 impl GatewayError {
@@ -59,6 +62,7 @@ impl GatewayError {
             code: None,
             retry_after_secs: None,
             conversation_class: None,
+            egress_quota: false,
         }
     }
 
@@ -71,6 +75,7 @@ impl GatewayError {
             code: None,
             retry_after_secs: None,
             conversation_class: None,
+            egress_quota: false,
         }
     }
 

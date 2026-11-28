@@ -26,7 +26,7 @@ impl AccountStore {
             .into_iter().map(|(_, record)| record).collect()
     }
 
-    pub(super) fn read_state(&self) -> AccountState {
+    pub(crate) fn read_state(&self) -> AccountState {
         let Some(db) = self.database() else { return AccountState::default() };
         let result = {
             let _guard = self.guard();

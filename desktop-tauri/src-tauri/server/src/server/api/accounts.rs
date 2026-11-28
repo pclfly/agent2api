@@ -106,6 +106,16 @@ async fn add_plugin_account(
         },
         None => None,
     };
+    let front_config = match payload.get("frontProxy") {
+        Some(value) if !value.is_null() && !value.is_object() => {
+            return management_error(400, "前置跳配置必须是对象或 null");
+        }
+        Some(value) => match normalize_account_proxy(value) {
+            Ok(config) => Some(config.unwrap_or(Value::Null)),
+            Err(error) => return proxy_error(error),
+        },
+        None => None,
+    };
     // normalize 与落账号共用同一归一配置；pool/Clash 解析失败不能静默直连。
     //
     // ── 指定即启用 ──────────────────────────────────────────────
@@ -115,7 +125,36 @@ async fn add_plugin_account(
     // 真实凭证校验，解析不了就没法继续（不像 PATCH 那条可以只落配置）。
     // 后续账号落库失败时条目会留在启用状态：那不算错，用户的意图已经表达。
     let proxy_note = super::proxies::enable_referenced_proxy(proxy_config.as_ref());
-    let selected_proxy = match proxy_config.as_ref() {
+    let front_note = super::proxies::enable_referenced_proxy(front_config.as_ref());
+    let front = match front_config.as_ref() {
+        None | Some(Value::Null) => None,
+        Some(config) if config.get("source").and_then(Value::as_str) == Some("direct") => None,
+        Some(config) => {
+            if crate::server::core::proxies::is_rotate_config(config) {
+                return management_error(400, "前置跳请选择固定代理，不能使用轮询");
+            }
+            match resolve_account_proxy(Some(config)) {
+                Some(crate::server::core::proxies::ProxyResolution::Resolved(proxy)) => Some(proxy),
+                Some(crate::server::core::proxies::ProxyResolution::Failed(error)) => return management_error(400, error),
+                None => return management_error(400, "前置跳未解析出出口，未回退单跳"),
+            }
+        }
+    };
+    // 创建时没有持久账号 id；只用于本次归一请求的有界临时 owner，不发布主备。
+    let prepared_route = if let Some(config) = proxy_config.as_ref().filter(|config| crate::server::core::proxies::is_rotate_config(config)) {
+        use sha2::{Digest, Sha256};
+        let owner = format!("create:{provider}:{:x}", Sha256::digest(payload.to_string().as_bytes()));
+        match crate::server::core::proxy_rotate::prepare_test_route(
+            &owner, config, front.as_ref(), "", &std::collections::HashSet::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        ).await {
+            Ok(route) => Some(route),
+            Err(error) => return management_error(400, error.to_string()),
+        }
+    } else { None };
+    let selected_proxy = if let Some(route) = prepared_route.as_ref() {
+        Some(route.proxy.clone())
+    } else { match proxy_config.as_ref() {
         None => None,
         Some(config) if config.get("source").and_then(Value::as_str) == Some("direct") => None,
         Some(config) => {
@@ -145,6 +184,10 @@ async fn add_plugin_account(
                 _ => return management_error(400, "账号代理出口无效，请检查主机与端口；未回退直连"),
             }
         }
+    }};
+    let selected_proxy = match crate::server::core::provider_route::chain(selected_proxy, front) {
+        Ok(proxy) => proxy,
+        Err(error) => return management_error(400, error.message),
     };
     let proxy = selected_proxy.map(|proxy| agent2api_provider_protocol::WireProxy {
         protocol: proxy.protocol,
@@ -187,9 +230,9 @@ async fn add_plugin_account(
         if crate::server::core::providers::is_scoped_runtime_provider(provider) {
             if let Some(fields) = manual_payload.as_object_mut() {
                 if fields.get("methodIndex").is_some() {
-                    for key in ["provider", "name", "proxy"] { fields.remove(key); }
+                    for key in ["provider", "name", "proxy", "frontProxy"] { fields.remove(key); }
                 } else if account_source == "builtin" {
-                    for key in ["name", "proxy"] { fields.remove(key); }
+                    for key in ["name", "proxy", "frontProxy"] { fields.remove(key); }
                 }
             }
         }
@@ -210,6 +253,7 @@ async fn add_plugin_account(
         }
     };
 
+    drop(prepared_route); // normalize 完成后才释放临时监听器租约。
     let id = account.identity.clone();
     let name = account
         .public
@@ -218,7 +262,7 @@ async fn add_plugin_account(
         .filter(|value| !value.trim().is_empty())
         .or(import_name)
         .unwrap_or(adapter.label());
-    match state.store().plugin_upsert_account_with_source_and_proxy(
+    match state.store().plugin_upsert_account_with_source_and_proxies(
         &id,
         provider,
         name,
@@ -227,6 +271,7 @@ async fn add_plugin_account(
         account.desktop,
         account_source,
         proxy_config.as_ref(),
+        front_config.as_ref(),
     ) {
         Ok((record, proxy_saved)) => {
             // 新账号刚引用了订阅节点：内核上一轮启动时还不知道它，很可能没有
@@ -238,15 +283,10 @@ async fn add_plugin_account(
                 // 自动启用过的条目：给界面一句可读的说明（与 PATCH 那条的 `changes`
                 // 说明同口径），让用户知道「刚选的禁用节点被打开了」
                 "proxyNotice": proxy_note,
+                "frontProxyNotice": front_note,
                 "list": state.store().list_visible_accounts(),
             });
-            let reconcile = if proxy_config.as_ref().is_some_and(|config| {
-                config.get("source").and_then(Value::as_str) != Some("direct")
-            }) {
-                super::proxies::reconcile_listeners(state.store())
-            } else {
-                super::proxies::ListenerReconcile::Settled
-            };
+            let reconcile = super::proxies::reconcile_listeners(state.store());
             super::proxies::annotate_listener_reconcile(&mut data, reconcile);
             ok_json(data)
         }
@@ -650,13 +690,19 @@ pub async fn add_account(state: &ServerState, body: &Bytes) -> Response {
     if crate::server::core::custom_providers::is_custom_provider_id(provider) {
         let result = store.add_custom_account(provider, &payload, import_name);
         return match result {
-            Ok(upsert) => ok_json(json!({
-                "account": upsert.account,
-                // 幂等合并（同 key / 同家无需鉴权）时为 false：前端据此把提示
-                // 说成「已更新」而不是「已添加」，见 CustomAccountUpsert 的说明
-                "created": upsert.created,
-                "list": store.list_visible_accounts(),
-            })),
+            Ok(upsert) => {
+                let notes: Vec<String> = ["proxy", "frontProxy"].into_iter()
+                    .filter_map(|key| payload.get(key))
+                    .filter_map(|config| super::proxies::enable_referenced_proxy(Some(config))).collect();
+                let mut data = json!({
+                    "account": upsert.account,
+                    "created": upsert.created,
+                    "proxyNotices": notes,
+                    "list": store.list_visible_accounts(),
+                });
+                super::proxies::annotate_listener_reconcile(&mut data, super::proxies::reconcile_listeners(store));
+                ok_json(data)
+            },
             Err(error) => store_error(error),
         };
     }
@@ -928,7 +974,20 @@ pub async fn import_accounts(state: &ServerState, body: &Bytes) -> Response {
         None => payload,
     };
     match crate::server::core::account_transfer::import_accounts(state.store(), &payload) {
-        Ok(result) => ok_json(result),
+        Ok(mut result) => {
+            // 只根据成功导入后的本机配置启用固定引用，不拿失败项的草稿改池。
+            let imported: std::collections::HashSet<&str> = result.get("importedIds").and_then(Value::as_array)
+                .into_iter().flatten().filter_map(Value::as_str).collect();
+            let snapshot = state.store().list_accounts();
+            for account in snapshot.get("accounts").and_then(Value::as_array).into_iter().flatten()
+                .filter(|account| account.get("id").and_then(Value::as_str).is_some_and(|id| imported.contains(id))) {
+                for key in ["proxy", "frontProxy"] {
+                    super::proxies::enable_referenced_proxy(account.get(key).and_then(|public| public.get("config")));
+                }
+            }
+            super::proxies::annotate_listener_reconcile(&mut result, super::proxies::reconcile_listeners(state.store()));
+            ok_json(result)
+        },
         Err(error) => store_error(error),
     }
 }
@@ -1353,6 +1412,9 @@ pub async fn patch_account(state: &ServerState, id: &str, body: &Bytes) -> Respo
     if !patch.is_object() {
         return management_error(400, "请求内容必须是 JSON 对象");
     }
+    if let Err(error) = state.store().validate_account_patch(id, &patch) {
+        return store_error(error);
+    }
     // CatPaw 的余额查询凭证（`balanceToken`）先落盘：它是**这一家独有**的字段，
     // 通用 `update_account` 不认识它（见 `update_catpaw_balance_token` 的说明：
     // 不把它塞进四家共用的 apply_patch）。放在通用 patch 之前做，于是同一次
@@ -1503,22 +1565,29 @@ pub async fn patch_account(state: &ServerState, id: &str, body: &Bytes) -> Respo
     // 判据用**写入结果里的变更项**（`apply_patch` 只在值真的变化时才记一条
     // 「代理 → …」）：一次「原样提交」不该把用户后来手动禁用的条目又拉起来。
     // 变更列表里的代理说明不算在前面 `balance_changes` 里，所以扫全量。
-    let proxy_patch = patch
-        .get("proxy")
+    let normalized_proxy = |key| patch.get(key)
         .and_then(|value| crate::server::core::proxies::normalize_account_proxy(value).ok().flatten());
+    let proxy_patch = normalized_proxy("proxy");
+    let front_patch = normalized_proxy("frontProxy");
     match state.store().update_account(&id, &patch) {
         Ok((account, mut changes)) => {
             changes.extend(balance_changes);
             let proxy_changed = changes.iter().any(|item| item.starts_with("代理 → "));
-            if proxy_changed {
-                if let Some(note) = super::proxies::enable_referenced_proxy(proxy_patch.as_ref()) {
-                    changes.push(note);
+            let front_changed = changes.iter().any(|item| item.starts_with("前置跳 → "));
+            for (changed, config) in [(proxy_changed, proxy_patch.as_ref()), (front_changed, front_patch.as_ref())] {
+                if changed {
+                    if let Some(note) = super::proxies::enable_referenced_proxy(config) { changes.push(note); }
                 }
+            }
+            if proxy_changed || front_changed {
                 // 对账在启用之后：账号刚选了这条节点，它可能本来就启用着、但从未
                 // 分配过监听端口（内核上一轮启动时还没人引用它）。那种情况启用那
                 // 一步什么都不会返回，却正是用户接下来撞上「未分配端口」的原因。
                 match super::proxies::reconcile_listeners(state.store()) {
                     super::proxies::ListenerReconcile::Settled => {}
+                    super::proxies::ListenerReconcile::Reclaimed(stale) => changes.push(format!(
+                        "发现 {stale} 个闲置常驻监听器，已请求内核回收"
+                    )),
                     super::proxies::ListenerReconcile::Requested(missing) => changes.push(format!(
                         "发现 {missing} 个引用的订阅节点还没有监听端口，已请求内核补建"
                     )),
@@ -1655,7 +1724,9 @@ pub fn delete_account(state: &ServerState, id: &str) -> Response {
     // （最后一个引用消失 → 这个节点的监听器该收了）
     match state.store().remove_account(id) {
         Ok(()) => {
-            ok_json(json!({ "list": state.store().list_visible_accounts() }))
+            let mut data = json!({ "list": state.store().list_visible_accounts() });
+            super::proxies::annotate_listener_reconcile(&mut data, super::proxies::reconcile_listeners(state.store()));
+            ok_json(data)
         }
         Err(error) => store_error(error),
     }

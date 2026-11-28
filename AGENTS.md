@@ -21,6 +21,16 @@ cargo build --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-serv
 
 运行现有 server 使用 `start-plugin-server.bat` 或 `start-plugin-server.ps1`；调试构建输出为 `target/debug/agent2api-server.exe`，release 输出为 `target/release/agent2api-server.exe`。启动调试实例时使用独立测试数据目录和空闲端口，不得抢占正在运行的服务或复用生产数据库。
 
+## 账号轮询与监听就绪
+
+- 轮询保持“主用 + 1 个备用”，入口为 `desktop-tauri/src-tauri/server/src/server/core/proxy_rotate/selection.rs` 与 `warm.rs`；临时内核与账号/响应租约在 `core/sub_kernel/temporary.rs`。不要用旧项目的 task-local 轮询实现覆盖本仓显式 `PreparedRoute` 契约。
+- 池中的常驻 `port` 只是调度线索，不代表监听仍有效；请求复用缓存前须在锁外做有界 TCP 就绪检查，回锁后复核账号代次、候选/端点与代理池写入版本。常驻端口失效时可按需准备临时端点，不能回退直连。
+- 临时端口由租约拥有，不写回代理池的持久端口字段。后台复检主用与备用；主用监听故障只撤销对应槽位，保留有效备用与在途响应。端点就绪不等于上游健康，预热不发送推理或绕过第一跳直接探测远端第二跳。
+- 轮询按账号**全局优先级**稳定错开初始候选（`all: true` 与显式 `proxyIds` 都适用；候选集合不变，只改变各账号的起始位置），避免所有账号共用同一主备；错开以优先级为主键、账号 id 排序为次键的 **rank**（`warm.rs` 的 `reconcile()` 分配），不得用账号 id 哈希取模，两个候选时会出现同奇偶账号同序。新增账号在真实请求先于 reconcile 到达时按已有同配置账号数计数同样口径。主备按底层订阅节点去重，不能是同一节点。节点后来获得主内核常驻端口时，缓存中的临时槽位应失效并迁回常驻口（旧请求租约不动）。
+- 临时槽位是缓存而非永久设施：账号 15 分钟没有被真实请求触达时释放缓存槽位并进入 dormant，真实请求到达才唤醒，防止后台立刻重新拉起；仍持有请求/响应租约的槽位不得回收。启动时清扫 `TMP/agent2api-egress-*` 中已退出且超过 10 分钟的目录（仍在监听的活跃 sidecar 跳过），避免残留代理配置。
+- 保留每账号 2 个、全局 16 个临时节点上限及后台每轮最多 2 次临时准备；stale 数字端口进入临时准备也须计入预算。故障回收不得强制中断仍持有租约的请求。主内核默认只给固定引用节点开监听器（lazy listeners）；轮询冷候选使用临时 sidecar，不要为了让轮询全部走主内核而把 100+ 候选加入常驻监听器（默认端口区间仅 101 个，且会增加主内核启动/内存开销）。
+- 受影响验证：`cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-server --locked --lib proxy_rotate`；监听回归见 `proxy_rotate/selection/readiness_tests.rs` 与 `proxy_rotate/warm/readiness_tests.rs`。共享网页使用 `ui-islands/tests/proxy-column.test.mjs` 核对“等待监听 / 临时监听”和实际地址；临时端口提示必须写明主内核未分配常驻端口，不能把它与池候选的“按需”混用。
+
 ## 保留与清理边界
 
 - 不得整体删除 `desktop-tauri/`：其中 `src-tauri/server/` 是 server 源码，`ui/` 是共享网页资源。
@@ -67,3 +77,9 @@ cargo build --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-serv
 安装 / 部署 / 升级 / 排错说明只在 `docs/install.md`（另有 5 份译文 `docs/install.{en,zh-Hant,ja,ko,pt-BR}.md`，六份一一对应）里维护；各语言 README 只留「快速开始」速查表 + 一个指向安装文档的链接，**不要再把安装细节写回 README**。产物名、端口、环境变量、安装脚本参数有改动时，六份一起改。
 
 **README 语言落点：根 `README.md` 是英文**（GitHub 默认展示），简体中文在 `docs/README.zh-CN.md`，其余四份为 `docs/README.{zh-Hant,ja,ko,pt-BR}.md`。中文仍是文案源语言，改支持矩阵等内容时六份同步，别把中文写回根目录。
+
+## 记忆维护
+
+- 当前 Proma `agent2api` 工作区的协作记忆索引：[MEMORY.md](C:/Users/Administrator/.proma/agent-workspaces/agent2api/memory/MEMORY.md)；全局用户画像：[user_profile.md](C:/Users/Administrator/.proma/memory/user_profile.md)。
+- 跨项目核心偏好维护在全局画像；本项目协作边界与历史目录适用范围维护在索引对应主题，新增/改名/归档主题时同步索引。架构与真实命令以本文件和本仓实际代码为准，不把旧目录运行记录套用于本仓。
+- 按证据更新、保留来源和历史，不存凭据，不把旧重启/构建流程视为本轮授权；过期的运行事实使用前重新核验。只读、计划模式或用户禁止写入时不修改记忆。

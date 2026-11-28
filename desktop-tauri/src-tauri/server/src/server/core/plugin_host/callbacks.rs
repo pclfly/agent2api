@@ -45,6 +45,42 @@ pub trait GatewayCallbacks: Send + Sync + 'static {
         >,
     >;
 
+    /// Only real account-store implementations opt in to Host route preflight.
+    /// Mock/custom callbacks keep their existing authorization/call behavior.
+    fn maintenance_routes_enabled(&self) -> bool { false }
+
+    /// Optional async maintenance preflight. The default keeps custom/test
+    /// callbacks source-compatible; only the real store reads trusted raw routes.
+    fn prepare_operation(
+        &self,
+        params: serde_json::Value,
+        _scope: super::MaintenanceScope,
+        _deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>> {
+        Box::pin(async move { Ok(params) })
+    }
+
+    /// The protocol has no parent trace. Host supplies a bounded call-wave scope
+    /// explicitly rather than guessing a parent from task-local state.
+    fn store_get_scoped(
+        &self,
+        provider: String,
+        account: String,
+        _scope: super::MaintenanceScope,
+        _deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>> {
+        self.store_get(provider, account)
+    }
+
+    fn store_list_scoped(
+        &self,
+        provider: String,
+        _scope: super::MaintenanceScope,
+        _deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, proto::WireError>> + Send + '_>> {
+        self.store_list(provider)
+    }
+
     fn store_update(
         &self,
         account: String,
@@ -136,7 +172,7 @@ pub trait GatewayCallbacks: Send + Sync + 'static {
 impl Host {
     /// 授权只来自当前 Host 的声明与网关授予的包范围，不能信任请求里的 owner。
     /// 锁只用于同步读取，绝不持 providers 锁跨 store 回调或 await。
-    fn authorize_callback_provider(&self, provider: &str) -> Result<(), proto::WireError> {
+    pub(super) fn authorize_callback_provider(&self, provider: &str) -> Result<(), proto::WireError> {
         let declared = !provider.is_empty() && self.providers.lock().ok()
             .is_some_and(|providers| providers.iter().any(|info| info.id.as_str() == provider));
         let current_owner = runtime::host_for_provider(provider);
@@ -151,7 +187,7 @@ impl Host {
     }
 
     /// account 的归属必须由账号库顶层确认；secret/provider 参数都不是授权事实。
-    fn authorize_callback_account(&self, account: &str, provider: Option<&str>) -> Result<(), proto::WireError> {
+    pub(super) fn authorize_callback_account(&self, account: &str, provider: Option<&str>) -> Result<(), proto::WireError> {
         if account.is_empty() {
             return Err(proto::WireError::with_code("账号不存在", proto::WireError::NOT_FOUND));
         }
@@ -217,9 +253,13 @@ impl Host {
         let outcome: Result<serde_json::Value, proto::WireError> = match method.as_str() {
             "transport.capabilities" => Ok(serde_json::json!({ "multipart": true })),
             proto::methods::plugin::STORE_GET => {
-                self.callbacks.store_get(text("provider"), text("account")).await
+                self.callbacks.store_get_scoped(text("provider"), text("account"),
+                    self.maintenance.callback_scope(run.generation),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(120)).await
             }
-            proto::methods::plugin::STORE_LIST => self.callbacks.store_list(text("provider")).await,
+            proto::methods::plugin::STORE_LIST => self.callbacks.store_list_scoped(text("provider"),
+                self.maintenance.callback_scope(run.generation),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(120)).await,
             proto::methods::plugin::STORE_UPDATE => {
                 self.callbacks
                     .store_update_with_public(text("account"), value("expect"), value("secret"), value("public"))

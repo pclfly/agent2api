@@ -45,15 +45,17 @@ impl AccountStore {
     /// 摘掉**两个**令牌本体：`accessToken` 与 `refreshToken`。只摘前者的那套
     /// 在这里是漏的 —— refreshToken 是长期有效的续期凭据，不能随账号列表下发。
     pub fn to_atomcode_public_account(&self, record: &StoredAccount) -> Value {
+        let has_session =
+            record.get("accessToken").is_some() || record.get("tokenTail").is_some();
         let mut value = record.to_value();
         if let Some(object) = value.as_object_mut() {
             object.remove("accessToken");
             object.remove("refreshToken");
-            object.insert("available".to_string(), Value::Bool(record.enabled()));
-            object.insert(
-                "hasSession".to_string(),
-                Value::Bool(record.get("accessToken").is_some() || record.get("tokenTail").is_some()),
-            );
+            // `available` 只表达「凭证完整」，不跟 `enabled` 走 —— 禁用只表示
+            // 不参与转发，余额查询 / 签到 / 续期仍然要能跑（见
+            // `usage_query` 与 `billing::checkin` 的模块头）。
+            object.insert("available".to_string(), Value::Bool(has_session));
+            object.insert("hasSession".to_string(), Value::Bool(has_session));
         }
         value
     }

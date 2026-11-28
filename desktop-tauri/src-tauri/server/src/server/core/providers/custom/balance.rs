@@ -53,14 +53,12 @@ use url::Url;
 
 use crate::server::core::account_store::custom_accounts::{CustomBalanceQuery, CustomCredential};
 use crate::server::core::account_store::AccountStore;
-use crate::server::core::auth_http::send_raw;
 use crate::server::core::custom_providers::{
     self, BALANCE_SCHEME_DEEPSEEK, BALANCE_SCHEME_NEW_API, BALANCE_SCHEME_OPENCODE,
     BALANCE_SCHEME_SENSENOVA, BALANCE_SCHEME_SUB2API, BALANCE_SCHEME_ZHIPU,
     BALANCE_SCHEME_ZHIPU_ZAI,
 };
 use crate::server::core::egress;
-use crate::server::core::proxies::ResolvedProxy;
 use crate::server::core::providers::adapter::usage_not_configured;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
@@ -194,7 +192,18 @@ pub async fn query_usage(store: &AccountStore, account_id: &str) -> Result<Value
     let query = store
         .custom_balance_query_by_id(account_id)
         .unwrap_or_else(empty_query);
-    let proxy = credential.proxy.as_ref();
+    let accept_any_cert = provider.get("protocol").and_then(Value::as_str) == Some("vertex")
+        && provider.get("insecureTls").and_then(Value::as_bool) == Some(true);
+    let route_origin = match scheme {
+        Scheme::Zhipu => ZHIPU_CONSOLE_BASE,
+        Scheme::ZhipuZai => ZHIPU_ZAI_BALANCE_URL,
+        Scheme::Sensenova => sensenova_auth::PLATFORM_BASE,
+        _ => base_url.as_str(),
+    };
+    let (client, _prepared_route) = crate::server::core::provider_route::custom_client(
+        &credential, route_origin, accept_any_cert,
+    ).await?;
+    let proxy = client.as_ref();
     let label = label.as_str();
     // 错误与日志文案一律用**提供商的展示名**（用户在界面上看到的那一个），
     // 而不是方案名 —— 同一种方案的两个人可能有完全不同的名字
@@ -236,7 +245,7 @@ pub async fn query_usage(store: &AccountStore, account_id: &str) -> Result<Value
 async fn query_new_api(
     base_url: &str,
     query: &CustomBalanceQuery,
-    proxy: Option<&ResolvedProxy>,
+    proxy: &reqwest::Client,
     label: &str,
 ) -> Result<Value, GatewayError> {
     let scheme = Scheme::NewApi;
@@ -275,7 +284,7 @@ async fn query_new_api(
 /// 令牌是控制台登录 Cookie `bigmodel_token_production` 的值（源实现同口径）。
 async fn query_zhipu(
     query: &CustomBalanceQuery,
-    proxy: Option<&ResolvedProxy>,
+    proxy: &reqwest::Client,
     label: &str,
 ) -> Result<Value, GatewayError> {
     let scheme = Scheme::Zhipu;
@@ -301,7 +310,7 @@ async fn query_zhipu(
 /// 同一档，界面不出现任何输入框。
 async fn query_zhipu_zai(
     credential: &CustomCredential,
-    proxy: Option<&ResolvedProxy>,
+    proxy: &reqwest::Client,
     label: &str,
 ) -> Result<Value, GatewayError> {
     let scheme = Scheme::ZhipuZai;
@@ -373,7 +382,7 @@ async fn query_sensenova(
     store: &AccountStore,
     credential: &CustomCredential,
     query: &CustomBalanceQuery,
-    proxy: Option<&ResolvedProxy>,
+    proxy: &reqwest::Client,
     label: &str,
 ) -> Result<Value, GatewayError> {
     let scheme = Scheme::Sensenova;
@@ -383,7 +392,7 @@ async fn query_sensenova(
         if username.is_empty() || query.password.is_empty() {
             return Err(usage_not_configured(label, scheme.credential_hint()));
         }
-        let result = sensenova_auth::login(username, &query.password, proxy)
+        let result = sensenova_auth::login_with_client(username, &query.password, proxy)
             .await
             .map_err(|message| GatewayError::with_status(502, message))?;
         // 回写缓存：写失败只影响下一次查询（那次会再登一次），不能让它把
@@ -527,17 +536,22 @@ fn ends_with(parts: &[String], suffix: &[&str]) -> bool {
 async fn get_json(
     url: &str,
     headers: &[(String, String)],
-    proxy: Option<&ResolvedProxy>,
+    proxy: &reqwest::Client,
     what: &str,
 ) -> Result<Value, GatewayError> {
-    let response = send_raw("GET", url, None, headers, proxy, Some(REQUEST_TIMEOUT_MS))
-        .await
-        .map_err(|error| {
-            GatewayError::with_status(
-                502,
-                format!("{what}请求失败：{}", egress::describe_error_detail(&error)),
-            )
-        })?;
+    let mut request = proxy.get(url).timeout(std::time::Duration::from_millis(REQUEST_TIMEOUT_MS));
+    for (name, value) in headers { request = request.header(name, value); }
+    let response = request.send().await.map_err(|error| GatewayError::with_status(
+        502, format!("{what}请求失败：{}", egress::describe_error_detail(&error)),
+    ))?;
+    let status = response.status().as_u16();
+    let ok = response.status().is_success();
+    let text = response.text().await.map_err(|error| GatewayError::with_status(
+        502, format!("{what}响应读取失败：{}", egress::describe_error_detail(&error)),
+    ))?;
+    let response = crate::server::core::auth_http::ApiResponse {
+        status, ok, payload: serde_json::from_str(&text).ok(),
+    };
     if !response.ok {
         // 401 / 403 原样透出（「令牌不对 / 没权限」与「上游挂了」是两件事），
         // 其余按 502 收敛 —— 与各家余额实现的错误分类同一取向

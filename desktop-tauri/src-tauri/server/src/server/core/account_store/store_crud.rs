@@ -496,6 +496,7 @@ impl AccountStore {
         // 两者不必（也不该）嵌套（见 `invalidate_catpaw_sessions` 的说明）
         drop(_guard);
         self.invalidate_catpaw_sessions(id, &provider);
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         Ok(())
     }
 
@@ -636,6 +637,17 @@ impl AccountStore {
         Ok(result)
     }
 
+    /// API 在提供商专用字段落盘前预检通用 patch，非法两跳配置不能先改掉凭证。
+    pub(crate) fn validate_account_patch(&self, id: &str, patch: &Value) -> Result<(), AccountStoreError> {
+        let patch = patch.as_object().ok_or_else(|| AccountStoreError::bad_request("请求内容必须是 JSON 对象"))?;
+        let guard = self.guard();
+        let mut record = self.record_by_id(&guard, id).ok_or_else(|| AccountStoreError::not_found("账号不存在"))?;
+        Self::apply_patch(&mut record, patch, |next| {
+            self.with_conn(&guard, |conn| sql::priority_holder(conn, next, id))
+        })?;
+        Ok(())
+    }
+
     /// 修改账号的运营属性：备注名 / 优先级 / 启用状态 / 代理。
     ///
     /// 只处理显式传入的字段（patch 语义），未传字段保持不变。
@@ -683,6 +695,7 @@ impl AccountStore {
         // 原地更新（物理位置不动）：旧实现在下标上改字段，数组顺序本来就不变 ——
         // 界面上的行序是按优先级排的，不该因为一次「改备注名」而跳动
         self.with_conn(&_guard, |conn| sql::update_in_place(conn, &record))?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         logging::log(
             "[Accounts]",
             &format!("✏️  账号已更新: {name}（{}）", changes.join("，")),
@@ -714,6 +727,19 @@ impl AccountStore {
     /// `pub(crate)`：批量操作在 `store_batch.rs`（同一 `impl` 的另一个分块），
     /// 私有方法对**兄弟模块**不可见 —— 拆分时把可见性放宽到这里。
     pub(crate) fn apply_patch(
+        record: &mut StoredAccount,
+        patch: &Map<String, Value>,
+        find_holder: impl FnOnce(i64) -> Result<Option<String>, AccountStoreError>,
+    ) -> Result<Vec<String>, AccountStoreError> {
+        // 先在副本上完成全部验证。即使后面的 frontProxy/限制器校验失败，
+        // 调用方持有的记录也不能留下 name/proxy 等半份更新。
+        let mut candidate = record.clone();
+        let changes = Self::apply_patch_inner(&mut candidate, patch, find_holder)?;
+        *record = candidate;
+        Ok(changes)
+    }
+
+    fn apply_patch_inner(
         record: &mut StoredAccount,
         patch: &Map<String, Value>,
         find_holder: impl FnOnce(i64) -> Result<Option<String>, AccountStoreError>,
@@ -792,36 +818,6 @@ impl AccountStore {
             // serde_json 的序列化键序由插入序决定，与 JS 的对象字面量序一致。
             let before = value_or_nullish(record.get("proxy"), Value::Null);
             if next != before {
-                // ── 「轮询」档的唯一准入闸门（写入侧收口）────────────────
-                // 它只对 OpenCode Zen 有意义：那个免费档不用 API Key、**按 IP
-                // 限流**（某个 IP 的额度用完就对这个 IP 一律 429），轮换出口正是
-                // 解法；别的家按 Key / 订阅额度计费，轮换出口只会让上游看到一串
-                // 互不相关的 IP，属于误用。判据放在这里而不是归一里：归一不认识
-                // 记录，而「这条账号是谁家的」只有记录知道（`is_opencode_zen_account`
-                // 同时排除同域不同档的 OpenCode Go）。
-                //
-                // 闸门在**值真的变化**时才判（不是每次提交都判）：设置弹窗每次
-                // 保存都会把 proxy 原样发回来，而导入进来的记录可能本来就带着
-                // 轮询档（导入刻意不过这道闸，见下）—— 那种账号改个备注名不该
-                // 被一条与本次改动无关的规则挡下。批量改代理同样走本函数
-                // （store_batch 逐账号调 apply_patch），混选里那几条非 Zen 账号
-                // 会各自记入 failed，其余照常生效。
-                //
-                // **导入（account_transfer）刻意不过这道闸**：导出文件要能原样
-                // 搬回来，而导入那一刻本机可能还没有那家提供商（判据会假阴性，
-                // 把一条合法记录挡在门外）；那种情况下轮询取用会按「池里没有
-                // 候选」如实报错，用户看得见原因也能修。
-                if crate::server::core::proxies::is_rotate_config(&next)
-                    && !crate::server::core::custom_providers::is_opencode_zen_account(
-                        &record.provider(),
-                        record.get("baseUrl").and_then(Value::as_str),
-                    )
-                {
-                    return Err(AccountStoreError::bad_request(
-                        "轮询出网只对 OpenCode Zen 账号开放：该上游按 IP 限流，\
-                         轮换出口可以绕开单个 IP 的 429；别的提供商请用「已保存的代理」",
-                    ));
-                }
                 record.set_proxy(next.clone());
                 let label = if next.is_null() {
                     "代理 → 无代理（直连）".to_string()
@@ -1182,6 +1178,28 @@ impl AccountStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn front_proxy_patch_preserves_omission_and_clears_null_atomically() {
+        let base = json!({"id":"a", "provider":"workbuddy", "name":"original", "frontProxy":{"source":"pool","proxyId":"front"}});
+        let mut record = StoredAccount::from_value(base.clone()).unwrap();
+        AccountStore::apply_patch(&mut record, json!({"enabled":false}).as_object().unwrap(), |_| Ok(None)).unwrap();
+        assert_eq!(record.get("frontProxy"), base.get("frontProxy"));
+        AccountStore::apply_patch(&mut record, json!({"frontProxy":null}).as_object().unwrap(), |_| Ok(None)).unwrap();
+        assert_eq!(record.get("frontProxy"), Some(&Value::Null));
+        let before = record.to_value();
+        let invalid = json!({"name":"changed","proxy":{"source":"pool","proxyId":"new"},"frontProxy":{"source":"unknown"}});
+        assert!(AccountStore::apply_patch(&mut record, invalid.as_object().unwrap(), |_| Ok(None)).is_err());
+        assert_eq!(record.to_value(), before);
+    }
+
+    #[test]
+    fn rotation_is_not_restricted_to_a_provider() {
+        let mut record = StoredAccount::from_value(json!({"id":"a","provider":"workbuddy"})).unwrap();
+        let config = json!({"source":"rotate","all":false,"proxyIds":["one"],"failureMode":"all_errors"});
+        AccountStore::apply_patch(&mut record, json!({"proxy":config}).as_object().unwrap(), |_| Ok(None)).unwrap();
+        assert_eq!(record.proxy(), config);
+    }
 
     /// 备注名标记只随「真正改到 name」出现：设置表单每次都原样回传 name（含从未
     /// 设过备注的账号），按「提交过」打标会把它们的显示顶成种子值（见 mark_name_custom）。

@@ -315,6 +315,7 @@ fn item_of(object: &Map<String, Value>) -> Value {
         "headers": headers_of(object.get("headers")),
         "anthropicToolType": tool_type_of(object.get("anthropicToolType")),
         "clientEmulation": client_emulation,
+        "insecureTls": object.get("insecureTls").and_then(Value::as_bool).unwrap_or(false),
         // 余额查询方案：**读侧也会按 baseUrl 兜底识别**（存量记录没有这个键，
         // 见 BALANCE_SCHEMES 的说明），所以这里给的不是原始值而是归一结果
         "balanceScheme": balance_scheme_of_record(object),
@@ -441,8 +442,12 @@ fn url_suffix_of(value: Option<&Value>) -> String {
 /// 「超长截断不丢弃」同一取向）；同名的最后一条赢，落盘前排序使形态稳定。
 fn headers_of(value: Option<&Value>) -> Map<String, Value> {
     let mut out = Map::new();
-    let Some(entries) = value.and_then(Value::as_array) else {
-        return out;
+    // 写侧validate_headers返回object，读取必须幂等；也兼容编辑器的数组形态。
+    // 两者共用同一套trim/限额/最后值覆盖规则，不能丢掉静态私人凭证覆盖。
+    let entries: &[Value] = match value {
+        Some(value @ Value::Object(_)) => std::slice::from_ref(value),
+        Some(Value::Array(entries)) => entries,
+        _ => return out,
     };
     for entry in entries.iter().take(MAX_HEADER_ENTRIES * 2) {
         let Some(object) = entry.as_object() else { continue };
@@ -476,6 +481,25 @@ fn headers_of(value: Option<&Value>) -> Map<String, Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod header_read_tests {
+    use super::*;
+
+    #[test]
+    fn static_header_objects_are_idempotent_and_arrays_still_work() {
+        let input = json!({" Authorization ":" Bearer fixture-private ", "X-Test":" value "});
+        let written = validate_headers(Some(&input)).unwrap();
+        let written = Value::Object(written);
+        let normalized = headers_of(Some(&written));
+        assert_eq!(normalized["Authorization"], "Bearer fixture-private");
+        assert_eq!(headers_of(Some(&Value::Object(normalized.clone()))), normalized);
+        let array = json!([{ "name":"Authorization", "value":"Bearer old" },
+            {"Authorization":" Bearer fixture-private "}, {"name":"X-Test","value":" value "}]);
+        assert_eq!(headers_of(Some(&array)), normalized);
+        assert!(headers_of(Some(&json!({"":"bad", "bad:name":"bad", "X":" "}))).is_empty());
+    }
 }
 
 /// 读侧归一：工具 type 补齐。目前只有 `custom` 一个合法值（空 = 默认）。
@@ -711,6 +735,7 @@ pub fn create(payload: &Value) -> Result<Value, String> {
         "headers": validate_headers(object.get("headers"))?,
         "anthropicToolType": validate_tool_type(object.get("anthropicToolType"))?,
         "clientEmulation": validate_client_emulation(object.get("clientEmulation"))?,
+        "insecureTls": validate_insecure_tls(object.get("insecureTls"))?,
         // 余额查询方案（预置卡片提交，见 BALANCE_SCHEMES 的说明）
         "balanceScheme": validate_balance_scheme(object.get("balanceScheme"))?,
     });
@@ -789,6 +814,9 @@ pub fn update(id: &str, payload: &Value) -> Result<Value, String> {
             "clientEmulation".to_string(),
             Value::String(validate_client_emulation(Some(value))?),
         );
+    }
+    if let Some(value) = object.get("insecureTls") {
+        merged.insert("insecureTls".into(), Value::Bool(validate_insecure_tls(Some(value))?));
     }
     // 余额查询方案：与上面同一 patch 语义（带键才动）。编辑弹窗不发它 ——
     // 方案是「这一家是谁」的派生事实，用户改协议 / 改名不该顺手把它改掉；
@@ -1011,7 +1039,11 @@ pub async fn fetch_upstream_models(
             "请先添加账号：拉取模型清单需要一条启用且可用（填了 apiKey，或声明了无需鉴权）的账号"
                 .to_string()
         })?;
-    let client = egress::client_for(credential.proxy.as_ref());
+    let accept_any_cert = protocol == PROTOCOL_VERTEX
+        && provider.get("insecureTls").and_then(Value::as_bool) == Some(true);
+    let (client, _prepared_route) = crate::server::core::provider_route::custom_client(
+        &credential, &url, accept_any_cert,
+    ).await.map_err(|error| error.message)?;
     let mut builder = client
         .get(&url)
         .timeout(Duration::from_millis(FETCH_MODELS_TIMEOUT_MS));
@@ -1495,4 +1527,9 @@ fn validate_balance_scheme(value: Option<&Value>) -> Result<String, String> {
         "balanceScheme 只支持 {}（留空表示不查询余额）",
         BALANCE_SCHEMES.join(" / ")
     ))
+}
+
+/// TLS 安全开关只认显式布尔值，实际放宽仅在 Vertex 的网络调用生效。
+fn validate_insecure_tls(value: Option<&Value>) -> Result<bool, String> {
+    match value { None => Ok(false), Some(value) => value.as_bool().ok_or_else(|| "insecureTls 必须是布尔值".into()) }
 }

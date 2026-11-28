@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::server::core::account_store::state::StoredAccount;
 use crate::server::core::account_store::store_util::js_truthy;
 use crate::server::core::account_store::AccountStore;
-use crate::server::core::proxies::{describe_account_proxy, normalize_account_proxy, resolve_account_proxy, ProxyResolution};
+use crate::server::core::proxies::{describe_account_proxy, normalize_account_proxy};
 use crate::server::logging;
 
 /// 凭证键（不透明 JSON；公开出口只读取白名单标量派生字段）。
@@ -144,55 +144,14 @@ impl AccountStore {
         let record = self.read_record(id)?;
         let secret = secret_of(&record);
         let public = self.public_account(&record);
-        let config = record
-            .get("proxy")
-            .or_else(|| secret.get("proxy"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        // 出口不能并进 secret：代理池更新不应让凭证的比较再写失效。
-        let config = config
-            .get("config")
-            .filter(|value| value.is_object())
-            .unwrap_or(&config);
-        let source = config.get("source").and_then(Value::as_str).unwrap_or("");
-        let proxy = if source == "direct" {
-            serde_json::json!({ "state": "static", "config": { "source": "direct" } })
-        } else if !matches!(source, "pool" | "rotate" | "clash" | "system")
-            && ["url", "proxy", "address", "server"]
-                .into_iter()
-                .any(|key| {
-                    config
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.trim().is_empty())
-                })
-        {
-            serde_json::json!({ "state": "static", "config": config })
-        } else {
-            match resolve_account_proxy(Some(config)) {
-                Some(ProxyResolution::Resolved(proxy)) if proxy.host.trim().is_empty() => {
-                    serde_json::json!({ "state": "failed", "message": "代理配置缺少主机地址" })
-                }
-                Some(ProxyResolution::Resolved(proxy)) if proxy.port.is_none() => {
-                    serde_json::json!({ "state": "failed", "message": "代理端口必须是 1-65535 的整数" })
-                }
-                Some(ProxyResolution::Resolved(proxy)) => serde_json::json!({
-                    "state": "resolved",
-                    "proxy": agent2api_provider_protocol::WireProxy {
-                        protocol: proxy.protocol,
-                        host: proxy.host,
-                        port: proxy.port,
-                        username: proxy.username,
-                        password: proxy.password,
-                    },
-                }),
-                Some(ProxyResolution::Failed(message)) => serde_json::json!({
-                    "state": "failed",
-                    "message": message,
-                }),
-                None => serde_json::json!({ "state": "unset" }),
-            }
-        };
+        // 维护请求与转发统一解析完整路由；None 仅代表无配置，失败返回 failed。
+        // 动态轮询由异步宿主提前准备并覆盖；同步读不得获取后立即丢弃租约。
+        let mut route = serde_json::json!({ "id": record.id(), "provider": record.provider() });
+        for field in ["proxy", "frontProxy"] {
+            let config = record.get(field).or_else(|| secret.get(field)).cloned().unwrap_or(Value::Null);
+            route[field] = config.get("config").filter(|value| value.is_object()).unwrap_or(&config).clone();
+        }
+        let proxy = plugin_route_value(&route);
         Some(serde_json::json!({
             "id": record.id(),
             "provider": record.provider(),
@@ -448,6 +407,30 @@ impl AccountStore {
         source: &str,
         proxy: Option<&Value>,
     ) -> Result<(Value, bool), String> {
+        self.plugin_upsert_account_with_source_and_proxies(
+            id, provider, name, secret, public, desktop, source, proxy, None,
+        )
+    }
+
+    /// 两个代理字段与凭证同事务保存；缺键保留，显式 null 清除。
+    pub fn plugin_upsert_account_with_source_and_proxies(
+        &self,
+        id: &str,
+        provider: &str,
+        name: &str,
+        secret: &Value,
+        public: &Value,
+        desktop: bool,
+        source: &str,
+        proxy: Option<&Value>,
+        front_proxy: Option<&Value>,
+    ) -> Result<(Value, bool), String> {
+        let normalize = |value: &Value| normalize_account_proxy(value)
+            .map(|value| value.unwrap_or(Value::Null)).map_err(|error| error.to_string());
+        let proxy = proxy.map(normalize).transpose()?;
+        let front_proxy = front_proxy.map(normalize).transpose()?;
+        let proxy = proxy.as_ref();
+        let front_proxy = front_proxy.as_ref();
         if provider.trim().is_empty() {
             return Err("插件账号缺少提供商".to_string());
         }
@@ -485,6 +468,12 @@ impl AccountStore {
                         record.set_proxy(previous);
                     }
                 }
+                if front_proxy.is_none() && record.get("frontProxy").is_none() {
+                    if let Some(previous) = secret_of(&record).get("frontProxy").filter(|value| !value.is_null()).cloned() {
+                        let previous = normalize_account_proxy(&previous).ok().flatten().unwrap_or(previous);
+                        record.set("frontProxy", previous);
+                    }
+                }
                 record.set(SECRET_KEY, secret.clone());
                 record.set(PUBLIC_KEY, public.clone());
                 super::plugin_identity::remember_identity(&mut record, provider, identity);
@@ -513,6 +502,8 @@ impl AccountStore {
             super::plugin_identity::mirror_identity(&mut record, provider);
             // RAW secret 原样保留；旧凭证镜像契约不变，代理配置只写账号顶层。
             if let Some(proxy) = proxy { record.set_proxy(proxy.clone()); }
+            if let Some(front) = front_proxy { record.set("frontProxy", front.clone()); }
+            if let Err(error) = validate_saved_route(&record) { return Ok(Err(error)); }
             record.set_updated_at(logging::now_ms());
             if is_new {
                 crate::server::core::account_store::sql::put(&tx, &record)?;
@@ -524,13 +515,17 @@ impl AccountStore {
             };
             if saved.get(SECRET_KEY) != record.get(SECRET_KEY) || saved.get(PUBLIC_KEY) != record.get(PUBLIC_KEY)
                 || saved.get("proxy") != record.get("proxy")
+                || saved.get("frontProxy") != record.get("frontProxy")
+                || front_proxy.is_some_and(|config| saved.get("frontProxy") != Some(config))
                 || proxy.is_some_and(|config| saved.get("proxy") != Some(config))
             {
                 return Ok(Err("账号凭证或代理回读不一致，本次保存已回滚".to_string()));
             }
             tx.commit()?;
-            Ok(Ok((saved, proxy.is_some())))
+            Ok(Ok((saved, proxy.is_some() || front_proxy.is_some())))
         }).map_err(|error| format!("保存账号与代理失败（请确认优先级号段未满且账号库可用）: {}", error.message))??;
+        drop(guard);
+        crate::server::core::proxy_rotate::notify_accounts_changed();
         Ok((self.public_account(&saved), proxy_saved))
     }
 
@@ -592,5 +587,100 @@ impl AccountStore {
             }
         }
         Value::Object(public)
+    }
+}
+
+fn plugin_route_value(route: &Value) -> Value {
+    use crate::server::core::{provider_route, proxies};
+    if ["proxy", "frontProxy"].iter().any(|field| route.get(*field).is_some_and(proxies::is_rotate_config)) {
+        return serde_json::json!({"state":"failed", "message":"轮询出口必须由异步宿主准备，未回退直连"});
+    }
+    match provider_route::resolve(route) {
+        Ok(Some(proxy)) => serde_json::json!({
+            "state": "resolved", "proxy": agent2api_provider_protocol::WireProxy {
+                protocol: proxy.protocol, host: proxy.host, port: proxy.port,
+                username: proxy.username, password: proxy.password,
+            },
+        }),
+        Ok(None) => serde_json::json!({"state":"static", "config":{"source":"direct"}}),
+        Err(error) => serde_json::json!({"state":"failed", "message":error.message}),
+    }
+}
+
+/// 配置归一之后做不出网的组合校验；引用的可达性由异步发送层严格校验。
+fn validate_saved_route(record: &StoredAccount) -> Result<(), String> {
+    let active = |config: Option<&Value>| config.is_some_and(|config| !config.is_null()
+        && config.get("source").and_then(Value::as_str) != Some("direct"));
+    let front = record.get("frontProxy");
+    if !active(front) { return Ok(()); }
+    if !active(record.get("proxy")) { return Err("frontProxy 需要同时配置 proxy（第二跳代理）".into()); }
+    if front.is_some_and(crate::server::core::proxies::is_rotate_config) {
+        return Err("frontProxy 不支持轮询出口".into());
+    }
+    for config in [record.get("proxy"), front].into_iter().flatten() {
+        if config.get("source").and_then(Value::as_str) == Some("custom")
+            && config.get("protocol").and_then(Value::as_str) != Some("http") {
+            return Err("两跳代理链只支持 HTTP CONNECT".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod route_storage_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn hop(port: u16) -> Value {
+        json!({"source":"custom", "protocol":"http", "host":"127.0.0.1", "port":port})
+    }
+
+    #[test]
+    fn failed_plugin_route_never_means_unset_or_single_hop() {
+        for route in [
+            json!({"frontProxy":hop(1001)}),
+            json!({"proxy":hop(1002), "frontProxy":{"source":"unknown"}}),
+            json!({"proxy":{"source":"rotate", "proxyIds":["missing"]}}),
+        ] {
+            assert_eq!(plugin_route_value(&route)["state"], "failed", "{route}");
+        }
+        assert_eq!(plugin_route_value(&json!({"proxy":{"source":"direct"}}))["state"], "static");
+    }
+
+    #[test]
+    fn two_proxy_fields_commit_preserve_clear_and_rollback_together() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("plugin-dual-proxy-atomic");
+        let store = AccountStore::with_db(Some(db));
+        let (account, saved) = store.plugin_upsert_account_with_source_and_proxies(
+            "route-test", "workbuddy", "test", &json!({"uid":"route-test-user","token":"one"}), &json!({}), false,
+            "plugin", Some(&hop(1002)), Some(&hop(1001)),
+        ).unwrap();
+        assert!(saved);
+        let id = account["id"].as_str().unwrap();
+        let before = store.read_record(id).unwrap();
+        assert_eq!(before.get("frontProxy").unwrap()["port"], 1001);
+        assert!(store.plugin_upsert_account_with_source_and_proxies(
+            "route-test", "workbuddy", "test", &json!({"uid":"route-test-user","token":"two"}), &json!({}), false,
+            "plugin", Some(&Value::Null), None,
+        ).is_err());
+        let unchanged = store.read_record(id).unwrap();
+        assert_eq!(unchanged.get(SECRET_KEY), before.get(SECRET_KEY));
+        assert_eq!(unchanged.get("proxy"), before.get("proxy"));
+        let (_, saved) = store.plugin_upsert_account_with_source_and_proxies(
+            "route-test", "workbuddy", "test", &json!({"uid":"route-test-user","token":"three"}), &json!({}), false,
+            "plugin", None, None,
+        ).unwrap();
+        assert!(!saved);
+        let preserved = store.read_record(id).unwrap();
+        assert_eq!(preserved.get("frontProxy"), before.get("frontProxy"));
+        assert_eq!(preserved.get("proxy"), before.get("proxy"));
+        store.plugin_upsert_account_with_source_and_proxies(
+            "route-test", "workbuddy", "test", &json!({"uid":"route-test-user","token":"four"}), &json!({}), false,
+            "plugin", Some(&Value::Null), Some(&Value::Null),
+        ).unwrap();
+        let cleared = store.read_record(id).unwrap();
+        assert!(cleared.get("proxy").unwrap().is_null());
+        assert!(cleared.get("frontProxy").unwrap().is_null());
+        drop(store);
     }
 }

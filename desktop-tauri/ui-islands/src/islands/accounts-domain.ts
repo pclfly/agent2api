@@ -1261,8 +1261,8 @@ export type AccountTag = { text: string; kind: 'plain' | 'bad'; title: string }
  *
  * 「限流」不在这里 —— 限额按模型记，它有自己的一列。**只标「需要关注的状态」，
  * 一切正常时返回空数组**：启用 / 禁用由开关自身表达，再补一枚「启用」徽章是在同一格
- * 里说第二遍同一件事。「不可用」也不再渲染（`available` 把手动禁用也算进去，
- * 禁用的账号开关明明是关着的，再标一枚是把同一件事说两遍）。
+ * 里说第二遍同一件事。「不可用」也不再渲染（`available` 只表达凭证是否完整，
+ * 缺凭证已经由「未配置凭证」那一条单独说明，再标一枚同样是把同一件事说两遍）。
  */
 export function accountTags(account: AccountRecord): AccountTag[] {
   const suspendedReason = upstreamSuspendedReasonOf(account)
@@ -1302,12 +1302,12 @@ export function accountTags(account: AccountRecord): AccountTag[] {
         title: t('这条自定义账号既没有 API Key，也没有勾选「无需鉴权」：转发时会被跳过，该提供商下的模型也不会出现在模型列表里。去账号「设置」里补上 Key，或勾选「该上游无需鉴权」'),
       }
       : null,
-    // 代理配了解析不出来时明确标出：转发会回退直连，属于需要留意的情况
-    account.proxy?.error
+    // 任一跳代理不可用时失败关闭，不得静默回退直连。
+    (account.frontProxy?.error || account.proxy?.error)
       ? {
         text: t('代理异常'),
         kind: 'bad' as const,
-        title: t('{error}（转发时会回退直连）', { error: account.proxy.error }),
+        title: t('{error}（请求失败，不会回退直连）', { error: account.frontProxy?.error || account.proxy?.error || '' }),
       }
       : null,
     // 走套餐池（Start Plan）通道时标出来：它不是默认值，而「这条请求到底花的

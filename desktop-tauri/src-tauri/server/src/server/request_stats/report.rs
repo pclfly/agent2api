@@ -20,7 +20,8 @@ use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
 use serde_json::{json, Value};
 
 use super::clock::{date_key, hour_floor, hour_key, ms_to_local, now_ms};
-use super::record::{AccountAccum, DailyEntry, ModelAccum, ProviderAccum, RequestEntry};
+use super::record::{AccountAccum, CreditTotals, DailyEntry, ModelAccum, ProviderAccum, RequestEntry};
+use crate::server::core::upstream::usage;
 
 /// 未知 provider 的展示名（`id` 为空串的那一组：旧版本写出的明细、
 /// 以及「一次都没发出去就失败」的请求）。前端也会用同样的文案做降级显示。
@@ -195,6 +196,25 @@ pub(super) fn range_totals(
         }
         for acc in &day.model_tokens {
             push_model_accum(&mut totals.model_totals, &acc.model, acc.tokens, acc.requests);
+            // 模型维度与另外两维同一套：每个通道 **原样搬运自己的合计与覆盖率**。
+            // 这里不能像明细那样按 `credit_source` 判单位 —— 日报行里存的已经是
+            // 分好通道的两个数（`credit` / `cost`），各自带自己的条数。
+            push_model_credit(
+                &mut totals.model_totals,
+                &acc.model,
+                acc.billing.credit,
+                acc.billing.credit_requests,
+                acc.billing.credit_estimated,
+                usage::CreditUnit::Native,
+            );
+            push_model_credit(
+                &mut totals.model_totals,
+                &acc.model,
+                acc.billing.cost,
+                acc.billing.cost_requests,
+                false,
+                usage::CreditUnit::Cost,
+            );
         }
         for acc in &day.provider_stats {
             push_provider_accum(
@@ -203,6 +223,25 @@ pub(super) fn range_totals(
                 acc.requests,
                 acc.successful,
                 acc.tokens,
+            );
+            // 计费读数并进同一个 provider 组（与账号那一段逐字对应：组已由上一行
+            // 建好，否则 push_provider_credit 找不到目标而静默丢弃）。
+            // 两个通道各搬各的：把美元并进积分合计就是本轮要修的那个错。
+            push_provider_credit(
+                &mut totals.provider_totals,
+                &acc.provider,
+                acc.billing.credit,
+                acc.billing.credit_requests,
+                acc.billing.credit_estimated,
+                usage::CreditUnit::Native,
+            );
+            push_provider_credit(
+                &mut totals.provider_totals,
+                &acc.provider,
+                acc.billing.cost,
+                acc.billing.cost_requests,
+                false,
+                usage::CreditUnit::Cost,
             );
         }
         for acc in &day.account_stats {
@@ -214,14 +253,23 @@ pub(super) fn range_totals(
                 acc.successful,
                 acc.tokens,
             );
-            // 积分并进同一个账号组：组已由上一行建好（否则 push_account_credit
+            // 计费读数并进同一个账号组：组已由上一行建好（否则 push_account_credit
             // 找不到目标而静默丢弃）。覆盖率按「这一组有多少条带读数」累计。
             push_account_credit(
                 &mut totals.account_totals,
                 &acc.account_id,
-                acc.credit,
-                acc.credit_requests,
-                acc.credit_estimated,
+                acc.billing.credit,
+                acc.billing.credit_requests,
+                acc.billing.credit_estimated,
+                usage::CreditUnit::Native,
+            );
+            push_account_credit(
+                &mut totals.account_totals,
+                &acc.account_id,
+                acc.billing.cost,
+                acc.billing.cost_requests,
+                false,
+                usage::CreditUnit::Cost,
             );
         }
     }
@@ -279,7 +327,24 @@ pub(super) fn push_model_accum(list: &mut Vec<ModelAccum>, model: &str, tokens: 
             model: model.to_string(),
             requests,
             tokens,
+            // 与另外两维同一取舍：新建的组从「没有读数」起步，计费读数由
+            // `push_model_credit` 在拿到读数时才填（None ≠ 0）
+            billing: CreditTotals::default(),
         }),
+    }
+}
+
+/// 把一个模型组的计费读数并进它该去的通道（口径与账号 / 提供商两维完全一致）。
+pub(super) fn push_model_credit(
+    list: &mut [ModelAccum],
+    model: &str,
+    credit: Option<f64>,
+    measured: i64,
+    estimated: bool,
+    unit: crate::server::core::upstream::usage::CreditUnit,
+) {
+    if let Some(item) = list.iter_mut().find(|item| item.model == model) {
+        item.billing.add(credit, measured, estimated, unit);
     }
 }
 
@@ -377,7 +442,30 @@ pub(super) fn push_provider_accum(
             requests,
             successful,
             tokens,
+            // 新建的组从「没有读数」起步：两个通道都由 `push_provider_credit`
+            // 在拿到读数时才填（None ≠ 0，见 `CreditTotals` 的说明）
+            billing: CreditTotals::default(),
         }),
+    }
+}
+
+/// 把一个 provider 组的计费读数并进它该去的通道。
+///
+/// 与 `push_account_credit` / `push_model_credit` 完全同形（同一条「只加 `Some`」
+/// 纪律、同一份 `CreditTotals::add`），差别只在分组字段 —— 三维共用一套累计
+/// 规则，报表里三处的读数才可能对得上账。分成几个函数而不是泛型化：匹配字段
+/// 的类型各不相同（`String` 对 `&str`，还有一个是 `provider` 另一个是 `model`），
+/// 泛型化只会把「跳过 None」这条关键判据藏进 trait 里。
+pub(super) fn push_provider_credit(
+    list: &mut [ProviderAccum],
+    provider: &str,
+    credit: Option<f64>,
+    measured: i64,
+    estimated: bool,
+    unit: crate::server::core::upstream::usage::CreditUnit,
+) {
+    if let Some(item) = list.iter_mut().find(|item| item.provider == provider) {
+        item.billing.add(credit, measured, estimated, unit);
     }
 }
 
@@ -416,11 +504,9 @@ pub(super) fn push_account_accum(
         None => list.push(AccountAccum {
             account_id: account_id.to_string(),
             account_name: account_name.to_string(),
-            // 新建的组从「没有读数」起步：credit / credit_estimated 由
-            // `push_account_credit` 在拿到读数时才填（None ≠ 0，见结构体说明）
-            credit: None,
-            credit_requests: 0,
-            credit_estimated: false,
+            // 新建的组从「没有读数」起步：两个通道都由 `push_account_credit`
+            // 在拿到读数时才填（None ≠ 0，见 `CreditTotals` 的说明）
+            billing: CreditTotals::default(),
             requests,
             successful,
             tokens,
@@ -445,15 +531,10 @@ pub(super) fn push_account_credit(
     credit: Option<f64>,
     measured: i64,
     estimated: bool,
+    unit: crate::server::core::upstream::usage::CreditUnit,
 ) {
-    // 非有限值（手改库、上游溢出）按「没上报」处理，不是 0
-    let Some(credit) = credit.filter(|value| value.is_finite()) else {
-        return;
-    };
     if let Some(item) = list.iter_mut().find(|item| item.account_id == account_id) {
-        item.credit = Some(item.credit.unwrap_or(0.0) + credit);
-        item.credit_requests += measured.max(0);
-        item.credit_estimated |= estimated;
+        item.billing.add(credit, measured, estimated, unit);
     }
 }
 
@@ -500,7 +581,7 @@ pub(super) fn build_providers(totals: &[ProviderAccum]) -> Vec<Value> {
     });
     rows.into_iter()
         .map(|item| {
-            json!({
+            let row = json!({
                 "id": item.provider,
                 "label": if item.provider.is_empty() {
                     UNKNOWN_PROVIDER_LABEL.to_string()
@@ -513,9 +594,27 @@ pub(super) fn build_providers(totals: &[ProviderAccum]) -> Vec<Value> {
                 "success": item.successful,
                 "failures": (item.requests - item.successful).max(0),
                 "totalTokens": item.tokens,
-            })
+            });
+            with_billing(row, &item.billing)
         })
         .collect()
+}
+
+/// 把一组的计费读数并进这一行的 JSON。
+///
+/// ── 为什么不让三个 builder 各写一遍键名 ──────────────────────
+/// 三个维度（账号 / 提供商 / 模型）喂的是**同一个前端组件**，字段名一旦哪一处
+/// 写岔，那一张卡就会静默显示「—」（改造前 `build_providers` 漏掉积分就是这个
+/// 形状）。这里直接从 `CreditTotals` 的 `Serialize` 派生键名，三处不可能分叉；
+/// 加字段时也只改结构体一处。
+fn with_billing(row: Value, billing: &CreditTotals) -> Value {
+    let mut row = row;
+    if let (Some(target), Ok(Value::Object(source))) = (row.as_object_mut(), serde_json::to_value(billing)) {
+        for (key, value) in source {
+            target.insert(key, value);
+        }
+    }
+    row
 }
 
 /// 未知模型的展示名（模型名为空串的那一组）。
@@ -555,7 +654,7 @@ pub(super) fn build_models(totals: &[ModelAccum]) -> Vec<Value> {
     });
     rows.into_iter()
         .map(|item| {
-            json!({
+            let row = json!({
                 "model": item.model,
                 "label": if item.model.is_empty() {
                     UNKNOWN_MODEL_LABEL.to_string()
@@ -564,7 +663,10 @@ pub(super) fn build_models(totals: &[ModelAccum]) -> Vec<Value> {
                 },
                 "requests": item.requests,
                 "totalTokens": item.tokens,
-            })
+            });
+            // 模型维度从本次起也带计费读数（此前只有请求数与 Token）：
+            // 「这个模型花了多少」在报表里原本一处都看不到
+            with_billing(row, &item.billing)
         })
         .collect()
 }
@@ -603,19 +705,15 @@ pub(super) fn build_accounts(totals: &[AccountAccum]) -> Vec<Value> {
             } else {
                 UNKNOWN_ACCOUNT_LABEL.to_string()
             };
-            json!({
+            let row = json!({
                 "id": item.account_id,
                 "label": label,
                 "requests": item.requests,
                 "success": item.successful,
                 "failures": (item.requests - item.successful).max(0),
                 "totalTokens": item.tokens,
-                // 积分三件套：合计 / 覆盖率 / 是否含估算。
-                // `credit` 为 null 时前端显示「—」而不是 0（见 AccountAccum 的说明）
-                "credit": item.credit,
-                "creditRequests": item.credit_requests,
-                "creditEstimated": item.credit_estimated,
-            })
+            });
+            with_billing(row, &item.billing)
         })
         .collect()
 }
@@ -918,4 +1016,156 @@ pub(super) fn normalize_status_filter(value: Option<&str>) -> Option<StatusFilte
 /// `YYYY-MM-DD` → NaiveDate（手改文件里的坏值返回 None，调用方各自兜底）
 fn parse_key(text: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok()
+}
+
+#[cfg(test)]
+mod billing_tests {
+    //! 计费读数的**两个通道**（原生积分 / 美元成本）与三维同形契约。
+    //!
+    //! 三维（账号 / 提供商 / 模型）喂的是**同一个**前端组件
+    //! （`rankRows` + `RankPanel`），所以三处必须逐键同形 —— 分叉不会报错，
+    //! 只会让其中一张卡静默显示「—」。而「美元与积分混进同一个合计」正是本轮
+    //! 反馈出来的缺陷，故单列一组断言钉住通道分流。
+
+    use super::*;
+    use crate::server::core::upstream::usage::CreditUnit;
+
+    /// 没读数不等于 0；`Some(0.0)` 是「读了、确实是 0」；非有限值按没上报处理。
+    #[test]
+    fn a_reading_is_summed_only_when_it_exists() {
+        let mut providers = Vec::new();
+        push_provider_accum(&mut providers, "p", 1, 1, 10);
+        push_provider_credit(&mut providers, "p", None, 0, false, CreditUnit::Native);
+        assert_eq!(None, providers[0].billing.credit, "一条都没读到就是 None，不是 Some(0)");
+        assert_eq!(0, providers[0].billing.credit_requests, "没读数不该进覆盖率分子");
+
+        push_provider_credit(&mut providers, "p", Some(0.0), 1, false, CreditUnit::Native);
+        assert_eq!(Some(0.0), providers[0].billing.credit, "限免档的 0 要留下（它和「没采集」是两件事）");
+        assert_eq!(1, providers[0].billing.credit_requests);
+
+        // 手改的库 / 上游溢出出来的 NaN、inf：既不加值也不计覆盖
+        push_provider_credit(&mut providers, "p", Some(f64::NAN), 1, false, CreditUnit::Native);
+        push_provider_credit(&mut providers, "p", Some(f64::INFINITY), 1, false, CreditUnit::Native);
+        assert_eq!(Some(0.0), providers[0].billing.credit);
+        assert_eq!(1, providers[0].billing.credit_requests, "非有限值不该占覆盖率");
+
+        // 估算标记是「或」：混入过一次预估，整组的合计就永远是 ≈
+        push_provider_credit(&mut providers, "p", Some(2.0), 1, true, CreditUnit::Native);
+        push_provider_credit(&mut providers, "p", Some(3.0), 1, false, CreditUnit::Native);
+        assert_eq!(Some(5.0), providers[0].billing.credit);
+        assert_eq!(3, providers[0].billing.credit_requests);
+        assert!(providers[0].billing.credit_estimated, "后来的实报不该抹掉「其中有估算」");
+    }
+
+    /// **本轮的核心**：美元成本走自己那条通道，绝不并进积分合计。
+    #[test]
+    fn dollar_cost_never_joins_the_credit_total() {
+        let mut providers = Vec::new();
+        push_provider_accum(&mut providers, "openrouter", 2, 2, 500);
+        push_provider_credit(&mut providers, "openrouter", Some(0.0042), 2, false, CreditUnit::Cost);
+        assert_eq!(Some(0.0042), providers[0].billing.cost, "美元进成本通道");
+        assert_eq!(2, providers[0].billing.cost_requests);
+        assert_eq!(None, providers[0].billing.credit, "美元绝不能同时算进积分合计");
+        assert_eq!(0, providers[0].billing.credit_requests);
+
+        // 反过来也一样：积分不落进成本通道
+        push_provider_credit(&mut providers, "openrouter", Some(7.5), 1, false, CreditUnit::Native);
+        assert_eq!(Some(0.0042), providers[0].billing.cost);
+        assert_eq!(2, providers[0].billing.cost_requests, "积分不该抬高成本的覆盖率");
+        assert_eq!(Some(7.5), providers[0].billing.credit);
+        assert_eq!(1, providers[0].billing.credit_requests);
+
+        // 两个通道都出现时 API 两列都要吐出来，前端才分得开
+        let row = build_providers(&providers).remove(0);
+        assert_eq!(json!(7.5), row["credit"]);
+        assert_eq!(json!(0.0042), row["cost"]);
+        assert_eq!(json!(1), row["creditRequests"]);
+        assert_eq!(json!(2), row["costRequests"]);
+    }
+
+    /// 组不存在时静默丢弃：调用顺序写反（先计费后建组）不该 panic，
+    /// 也不该凭空造出一个没有 Token 的幽灵组。
+    #[test]
+    fn a_reading_for_an_unknown_group_is_dropped_without_creating_one() {
+        let mut providers = Vec::new();
+        push_provider_credit(&mut providers, "missing", Some(9.0), 1, false, CreditUnit::Native);
+        assert!(providers.is_empty());
+    }
+
+    /// 三个维度逐键同形：这是「共用同一个前端组件」的直接推论，也是唯一会静默坏的地方。
+    #[test]
+    fn all_three_dimensions_carry_the_same_billing_keys() {
+        let keys = ["credit", "creditRequests", "creditEstimated", "cost", "costRequests"];
+
+        let mut providers = Vec::new();
+        push_provider_accum(&mut providers, "workbuddy", 3, 2, 100);
+        push_provider_credit(&mut providers, "workbuddy", Some(1.5), 2, true, CreditUnit::Native);
+        let provider_row = build_providers(&providers).remove(0);
+
+        let mut accounts = Vec::new();
+        push_account_accum(&mut accounts, "acc-1", "A", 3, 2, 100);
+        push_account_credit(&mut accounts, "acc-1", Some(1.5), 2, true, CreditUnit::Native);
+        let account_row = build_accounts(&accounts).remove(0);
+
+        let mut models = Vec::new();
+        push_model_accum(&mut models, "m", 100, 3);
+        push_model_credit(&mut models, "m", Some(1.5), 2, true, CreditUnit::Native);
+        let model_row = build_models(&models).remove(0);
+
+        for key in keys {
+            assert_eq!(account_row.get(key), provider_row.get(key), "{key} 账号 / 提供商必须同形");
+            assert_eq!(account_row.get(key), model_row.get(key), "{key} 模型维度必须同形（它此前一个计费字段都没有）");
+        }
+        assert_eq!(json!(1.5), provider_row["credit"]);
+        assert_eq!(json!(2), provider_row["creditRequests"]);
+        assert_eq!(json!(true), provider_row["creditEstimated"]);
+        assert_eq!(Value::Null, provider_row["cost"], "没有美元读数时给 null，不是 0");
+        assert_eq!(json!(0), provider_row["costRequests"]);
+    }
+
+    /// 模型维度一个模型被两家承载、其中一家按美元计费：两个通道各自独立成值，
+    /// 界面据此分列显示（这正是通道必须分开的现场）。
+    #[test]
+    fn a_model_served_by_two_providers_keeps_both_channels() {
+        let mut models = Vec::new();
+        push_model_accum(&mut models, "claude-sonnet-4-6", 900, 5);
+        push_model_credit(&mut models, "claude-sonnet-4-6", Some(12.5), 3, false, CreditUnit::Native);
+        push_model_credit(&mut models, "claude-sonnet-4-6", Some(0.03), 2, false, CreditUnit::Cost);
+        let row = build_models(&models).remove(0);
+        assert_eq!(json!(12.5), row["credit"]);
+        assert_eq!(json!(3), row["creditRequests"]);
+        assert_eq!(json!(0.03), row["cost"]);
+        assert_eq!(json!(2), row["costRequests"]);
+    }
+
+    /// `credit_source` → 单位：只有 `"cost"` 是美元，其余（含旧行的空串与
+    /// 认不出的取值）一律按原生积分。保守方向见 `CreditUnit::from_source`。
+    #[test]
+    fn only_the_cost_source_means_dollars() {
+        assert_eq!(CreditUnit::Cost, CreditUnit::from_source("cost"));
+        for source in ["", "reported", "estimate", "unknown-future-value"] {
+            assert_eq!(CreditUnit::Native, CreditUnit::from_source(source), "{source} 应回落到原生积分");
+        }
+    }
+
+
+    /// 本次改动前写出的日报行：没有 `cost` / `costRequests`，也有的是老形状的
+    /// `credit` 三件套。必须读成「美元通道没有读数」，而不是把整行判成坏数据。
+    #[test]
+    fn daily_rows_written_before_this_change_decode_as_no_cost() {
+        let legacy: super::super::record::ProviderAccum = serde_json::from_value(json!({
+            "provider": "p", "requests": 2, "successful": 2, "tokens": 10,
+            "credit": 1.5, "creditRequests": 2, "creditEstimated": false,
+        }))
+        .unwrap();
+        assert_eq!(Some(1.5), legacy.billing.credit, "老行的积分要照常读到");
+        assert_eq!(2, legacy.billing.credit_requests);
+        assert_eq!(None, legacy.billing.cost, "没有这个键 = 没有美元读数，不是 0");
+        assert_eq!(0, legacy.billing.cost_requests);
+
+        // 更老的行连积分都没有
+        let older: super::super::record::ModelAccum =
+            serde_json::from_value(json!({"model": "m", "requests": 1, "tokens": 5})).unwrap();
+        assert!(older.billing.is_empty());
+    }
 }

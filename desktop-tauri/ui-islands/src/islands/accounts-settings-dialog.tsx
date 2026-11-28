@@ -27,7 +27,9 @@ import {
 import { limiterDraftOf, LimiterSection, readLimiterChanges } from './accounts-dialog-limiter'
 import { allAccounts, findAccount, proxyPoolSnapshot, refreshProxyPool, syncBalancesSnapshot } from './accounts-data'
 import { refreshSavedAccounts, updateAccountConfirmed, updateAccountWithChanges } from './accounts-update'
-import { draftOfProxy, ProxyForm, readProxyDraft, type ProxyDraft, type ProxyPayload } from './accounts-proxy-form'
+import {
+  accountRouteDrafts, accountRouteTestBlocked, ProxyForm, readAccountProxyPatch, type ProxyDraft,
+} from './accounts-proxy-form'
 import {
   AccountSettingsIcon, BalanceTokenField, CustomCredentialFields, ProviderSection, SettingGroup,
   type ProviderSettings,
@@ -55,7 +57,12 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
   const [enabled, setEnabled] = React.useState(account?.enabled !== false)
   const [allowRouteSkip, setAllowRouteSkip] = React.useState(account?.allowRouteSkip !== false)
   const [name, setName] = React.useState(account?.name || '')
-  const [proxyDraft, setProxyDraft] = React.useState<ProxyDraft>(() => draftOfProxy(account?.proxy))
+  const [proxyDraft, setProxyDraft] = React.useState<ProxyDraft>(() => accountRouteDrafts(account).first)
+  const [secondProxyDraft, setSecondProxyDraft] = React.useState<ProxyDraft>(() => accountRouteDrafts(account).second)
+  const [secondEnabled, setSecondEnabled] = React.useState(() => accountRouteDrafts(account).secondEnabled)
+  const [routeTesting, setRouteTesting] = React.useState(false)
+  const [routeResult, setRouteResult] = React.useState<React.ReactNode>(null)
+  const [providerInsecureTls, setProviderInsecureTls] = React.useState(false)
   const [balanceToken, setBalanceToken] = React.useState('')
   // ZCode 的「使用哪个套餐」草稿（非 ZCode 账号恒为空串，那一段也不渲染）
   const [planChannel, setPlanChannel] = React.useState(() => zcodePlanOf(account))
@@ -89,7 +96,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
   const paneScroll = React.useRef<HTMLDivElement | null>(null)
   const panePositions = React.useRef<Partial<Record<PaneId, number>>>({})
   const initial = React.useRef({
-    enabled, allowRouteSkip, name, proxyDraft, planChannel, usageDraft,
+    enabled, allowRouteSkip, name, proxyDraft, secondProxyDraft, secondEnabled, planChannel, usageDraft,
     balanceQueryDraft, limiterDraft, concDraft, noAuthDraft,
   })
   const credentialLabel = providerOf(account).startsWith('custom-') ? t('凭证设置') : t('凭证与套餐')
@@ -126,6 +133,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
       setProviderProtocol(found.protocol || 'chat_completions')
       setProviderBaseUrl(found.baseUrl || '')
       setProviderEmulation(typeof found.clientEmulation === 'string' ? found.clientEmulation : '')
+      setProviderInsecureTls(found.insecureTls === true)
     }).catch(() => { /* 目录不可用：退化成「不是自定义家」，不注入那一段 */ })
     return () => { alive = false }
   }, [id])
@@ -176,14 +184,16 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
       || noAuthDraft !== before.noAuthDraft || planChannel !== before.planChannel,
     query: !same(usageDraft, before.usageDraft) || !same(balanceQueryDraft, before.balanceQueryDraft),
     limiter: !same(limiterDraft, before.limiterDraft),
-    network: !same(proxyDraft, before.proxyDraft),
+    network: !same(proxyDraft, before.proxyDraft) || secondEnabled !== before.secondEnabled
+      || !same(secondProxyDraft, before.secondProxyDraft),
     provider: Boolean(provider && (
       providerName.trim() !== (provider.name || '') || providerProtocol !== (provider.protocol || 'chat_completions')
       || providerBaseUrl.trim() !== (provider.baseUrl || '') || providerEmulation !== (provider.clientEmulation || '')
+      || providerInsecureTls !== (provider.insecureTls === true)
     )),
   }
   const dirtyCount = Object.values(dirtyPanes).filter(Boolean).length
-  const interactionBusy = busy || confirming
+  const interactionBusy = busy || confirming || routeTesting
 
   async function askConfirmation(title: string, text: string, okText: string, danger = false): Promise<boolean> {
     if (actionLock.current) return false
@@ -351,7 +361,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
   }
 
   /** 读「提供商」那一段的改动：没这一段（内置家）或字段都没动 → null（不提交） */
-  function readProviderPatch(): { error: string } | { id: string; name: string; protocol: string; baseUrl: string; clientEmulation: string } | null {
+  function readProviderPatch(): { error: string } | { id: string; name: string; protocol: string; baseUrl: string; clientEmulation: string; insecureTls: boolean } | null {
     if (!provider) return null
     const nextName = providerName.trim()
     const nextBase = providerBaseUrl.trim()
@@ -368,19 +378,48 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
     if (
       provider.name === nextName && provider.protocol === providerProtocol
       && provider.baseUrl === nextBase && beforeEmulation === providerEmulation
+      && (provider.insecureTls === true) === providerInsecureTls
     ) return null
     return {
       id: provider.id, name: nextName, protocol: providerProtocol,
-      baseUrl: nextBase, clientEmulation: providerEmulation,
+      baseUrl: nextBase, clientEmulation: providerEmulation, insecureTls: providerInsecureTls,
+    }
+  }
+
+  async function testAccountRoute(): Promise<void> {
+    if (interactionBusy || actionLock.current) return
+    if (accountRouteTestBlocked(provider, {
+      protocol: providerProtocol, baseUrl: providerBaseUrl, insecureTls: providerInsecureTls,
+    })) {
+      setRouteResult(t('请先保存提供商协议、地址或 TLS 设置，再测试链路'))
+      return
+    }
+    actionLock.current = true
+    setRouteTesting(true)
+    setRouteResult(null)
+    try {
+      const route = readAccountProxyPatch(proxyDraft, secondProxyDraft, true, secondEnabled)
+      const result = await shared().workbuddyDesktop?.testProxy?.({ accountId: id, ...route })
+      setRouteResult(<span className={result?.success ? 'text-success' : 'text-destructive'}>
+        {result?.success ? `${result.status == null ? '' : `HTTP ${String(result.status)} — `}${t('链路可达（不代表模型权限验证成功）')}`
+          : result?.error || t('连接失败')}
+        {result?.targetUrl ? ` · ${result.targetUrl}` : ''}
+        {result?.tlsVerification === 'disabled' ? ` · ${t('证书校验已关闭')}` : ''}
+      </span>)
+    } catch (error) {
+      setRouteResult(<span className='text-destructive'>{errorMessage(error)}</span>)
+    } finally {
+      actionLock.current = false
+      setRouteTesting(false)
     }
   }
 
   async function save(): Promise<void> {
     if (interactionBusy || actionLock.current || !dirtyCount) return
     setStatus('')
-    let proxy: ProxyPayload
+    let proxyPatch: ReturnType<typeof readAccountProxyPatch>
     try {
-      proxy = readProxyDraft(proxyDraft)
+      proxyPatch = readAccountProxyPatch(proxyDraft, secondProxyDraft, isCustomAccount, secondEnabled)
     } catch (error) {
       selectPane('network')
       setStatus(<span className='text-destructive'>{errorMessage(error)}</span>)
@@ -449,7 +488,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
         ...(nextName !== target.name ? { name: nextName } : {}),
         enabled,
         allowRouteSkip,
-        proxy,
+        ...proxyPatch,
         ...balancePatch,
         ...planPatch,
         ...credentialPatch,
@@ -462,6 +501,13 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
         throw new Error(t('账号更新结果未确认，请刷新后核对设置'))
       }
       setAccount(saved)
+      // 用已确认的公开形态回填，提供商保存失败而留窗时也不会重发旧链路。
+      const savedRoute = accountRouteDrafts(saved)
+      setProxyDraft(savedRoute.first)
+      setSecondProxyDraft(savedRoute.second)
+      setSecondEnabled(savedRoute.secondEnabled)
+      initial.current = { ...initial.current, proxyDraft: savedRoute.first,
+        secondProxyDraft: savedRoute.second, secondEnabled: savedRoute.secondEnabled }
       // 提供商那一段排在账号之后（账号是本弹窗的主角，先落库）。它失败时账号已经存下了，
       // 所以留在弹窗里把那句话说清楚 —— 笼统报成「保存失败」会把两件事混成一件
       if (providerPatch) {
@@ -674,18 +720,48 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, initialPane
                   </> : null}
 
                   {pane === 'network' ? <>
-                    <SettingGroup title={t('出网方式')}>
-                      <ProxyForm draft={proxyDraft} onChange={setProxyDraft} idPrefix='account-proxy' allowRotate={allowRotate} />
-                      {account.proxy?.error ? <p className='detail text-destructive acct-dlg-block'>
-                        {t('当前代理不可用：{error}（转发时会回退直连）', { error: account.proxy.error })}
+                    <SettingGroup title={isCustomAccount ? t('第一跳（常规出口）') : t('出网方式')}>
+                      <ProxyForm draft={proxyDraft} onChange={next => { setProxyDraft(next); setRouteResult(null) }}
+                        idPrefix='account-proxy' ariaLabel={t('第一跳代理方式')}
+                        allowRotate={allowRotate && !secondEnabled} showTest={!isCustomAccount} />
+                      {(accountRouteDrafts(account).secondEnabled ? account.frontProxy : account.proxy)?.error ? <p className='detail text-destructive acct-dlg-block'>
+                        {t('当前代理不可用：{error}（请求失败，不会回退直连）', {
+                          error: (accountRouteDrafts(account).secondEnabled ? account.frontProxy : account.proxy)?.error || '',
+                        })}
                       </p> : null}
                     </SettingGroup>
+                    {isCustomAccount ? <>
+                      <SettingGroup title={t('第二跳（可选）')}>
+                        <Field className='acct-dlg-toggle-field'>
+                          <div><FieldLabel htmlFor='account-second-enabled'>{t('启用第二跳')}</FieldLabel>
+                            <FieldDescription>{t('默认只使用第一跳；开启后按「第一跳 → 第二跳 → 上游」连接。已有两跳配置保持原顺序。')}</FieldDescription>
+                          </div>
+                          <Switch id='account-second-enabled' checked={secondEnabled}
+                            onCheckedChange={next => { setSecondEnabled(next); setRouteResult(null) }} />
+                        </Field>
+                        {secondEnabled ? <>
+                          <ProxyForm draft={secondProxyDraft} onChange={next => { setSecondProxyDraft(next); setRouteResult(null) }}
+                            idPrefix='account-second-proxy' ariaLabel={t('第二跳代理方式')} allowRotate={allowRotate} showTest={false} />
+                          {accountRouteDrafts(account).secondEnabled && account.proxy?.error
+                            ? <p className='detail text-destructive'>{account.proxy.error}</p> : null}
+                        </> : null}
+                        <p className='detail acct-dlg-block'>{t('订阅节点请选择「已保存的代理」，避免固定监听端口失效。两跳链路目前要求两端都支持 HTTP CONNECT。')}</p>
+                      </SettingGroup>
+                      <div className='field-row mt-4'>
+                        <Button variant='outline' disabled={interactionBusy || !provider}
+                          onClick={() => void testAccountRoute()}>{routeTesting ? t('测试中…') : t('测试当前链路')}</Button>
+                      </div>
+                      <p className='detail mt-2'>{t('测试使用当前代理草稿及已保存的提供商 TLS 设置，连接实际上游站点，不发送模型生成请求。')}</p>
+                      <div className='detail mt-2' role='status'>{routeResult}</div>
+                    </> : null}
                     <p className='detail acct-dlg-group-note'><AccountSettingsIcon name='shield' size={14} />{t('代理只作用于当前账号，不改变其他账号的出网方式。')}</p>
                   </> : null}
                   {pane === 'provider' && provider ? <ProviderSection provider={provider} count={providerCount}
                     name={providerName} protocol={providerProtocol} baseUrl={providerBaseUrl}
-                    accountBaseUrl={target.baseUrl || ''} emulation={providerEmulation}
-                    onName={setProviderName} onProtocol={setProviderProtocol} onBaseUrl={setProviderBaseUrl}
+                    accountBaseUrl={target.baseUrl || ''} emulation={providerEmulation} insecureTls={providerInsecureTls}
+                    onName={setProviderName} onProtocol={next => { setProviderProtocol(next); setRouteResult(null) }}
+                    onBaseUrl={next => { setProviderBaseUrl(next); setRouteResult(null) }}
+                    onInsecureTls={next => { setProviderInsecureTls(next); setRouteResult(null) }}
                     onEmulation={setProviderEmulation} onClearAccountBaseUrl={() => void clearAccountBaseUrl()}
                     disabled={interactionBusy} onRemove={() => void removeProvider()} onModels={() => void openModels()} /> : null}
                 </div>

@@ -155,6 +155,8 @@ pub enum AdmissionError {
     Timeout { seconds: u64 },
     /// 调用方取消
     Cancelled,
+    /// Rebound target is cooling or its half-open reservation is already held.
+    Cooling,
 }
 
 impl AdmissionError {
@@ -168,6 +170,7 @@ impl AdmissionError {
                 "等待空闲出口超时（最多 {seconds} 秒）；请求未发送，与上游额度无关"
             ),
             Self::Cancelled => "请求已取消（等待出口时被中止）".to_string(),
+            Self::Cooling => "出口对目标上游仍在冷却或已有半开请求（请求未发送）".to_string(),
         }
     }
 }
@@ -249,7 +252,27 @@ pub async fn admit(
             released: true,
         });
     };
-    let key = (origin.to_string(), exit_id(proxy));
+    admit_identity(origin, exit_id(proxy), settings, deadline).await
+}
+
+/// Stable route admission; sender owns the resulting permit through body drop.
+pub async fn admit_route(
+    origin: Option<&str>, route: &super::PreparedRoute, settings: RotateBalanceSettings,
+    deadline: tokio::time::Instant,
+) -> Result<Permit, AdmissionError> {
+    if !route.health_allowed() { return Err(AdmissionError::Cooling); }
+    let Some(origin) = origin else { return Ok(Permit { key: (String::new(), String::new()), released: true }); };
+    admit_identity(origin, route.identity.clone(), settings, deadline).await
+}
+pub fn try_admit_route(origin: Option<&str>, route: &super::PreparedRoute, settings: RotateBalanceSettings) -> Outcome {
+    if !route.health_allowed() { return Outcome::Busy; }
+    let Some(origin) = origin else { return Outcome::Admitted(Permit { key: (String::new(), String::new()), released: true }); };
+    match admission().try_take((origin.into(), route.identity.clone()), settings.max_concurrent_per_ip) {
+        Some(permit) => Outcome::Admitted(permit), None => Outcome::Busy,
+    }
+}
+async fn admit_identity(origin: &str, identity: String, settings: RotateBalanceSettings, deadline: tokio::time::Instant) -> Result<Permit, AdmissionError> {
+    let key = (origin.to_string(), identity);
     let admission = admission();
     // 队列上限用「等待中的人数」判定：这里用一个进程级计数（EnterGuard 形态），
     // 因为 tokio 的 Notify 不暴露等待者数量。

@@ -513,6 +513,8 @@ impl ServerState {
         // 订阅内核要读账号的 proxy 引用（决定给哪些节点开监听器），把账号库
         // 的轻量句柄给它。位置：账号库已就绪（上一行），内核 worker 已起。
         core::sub_kernel::install_store(Some(store.clone()));
+        // 主备异步预热不阻塞启动，也不把轮询候选加入常驻监听器。
+        core::proxy_rotate::start_warmer(store.clone());
         // ── 出口就绪检查（必须在这里之后）───────────────────────────
         // 它要读 `referenced_pool_ids()` 才知道「哪些账号绑了订阅节点」。
         // 早于 `install_store` 跑会读不到账号 → 误判「无需内核」→ 直接放行，
@@ -1011,11 +1013,12 @@ fn env_flag(names: &[&str]) -> bool {
     false
 }
 
-/// 多账号库里**可用**的账号数（`available` = 启用且凭证完整）。
+/// 多账号库里**可用于转发**的账号数（启用且凭证完整）。
 ///
-/// 判据与账号页、选路读的是同一份事实（`account_store::store_view` 的
-/// `public_account` 写这个键），所以这里不自己拼「启用 + 有凭证」两条件 ——
-/// 那是判据的第三份实现，迟早与前端徽章、选路口径分叉。
+/// 这两个键都是 `account_store::store_view::public_account` 统一注入的跨家
+/// 事实，插件家与内置家口径一致。**不能只看 `available`**：它只表达凭证
+/// 是否完整 —— 禁用账号不参与转发，但余额查询 / 签到 / 续期照常
+/// （见 `core::usage_query` 与 `core::billing::checkin` 的模块头）。
 ///
 /// 用在启动横幅：多账号模式下一个可用账号都没有，与「旧式单账号登录态没配」
 /// 才该报同一条警告（issue #178）。
@@ -1023,7 +1026,9 @@ fn available_account_count(state: &ServerState) -> usize {
     core::routing::accounts_of(&state.store.list_accounts())
         .iter()
         .filter(|account| {
-            account.get("available").and_then(serde_json::Value::as_bool) == Some(true)
+            account.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
+                && account.get("hasCredentials").and_then(serde_json::Value::as_bool)
+                    != Some(false)
         })
         .count()
 }

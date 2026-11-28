@@ -40,7 +40,7 @@ use crate::server::core::account_store::state::{
 use crate::server::core::endpoints::resolve_edition;
 use crate::server::core::providers::DEFAULT_PROVIDER_ID;
 use crate::server::core::proxies::{
-    resolve_account_proxy, resolve_account_proxy_rotating, ProxyResolution, ResolvedProxy,
+    resolve_account_proxy, ProxyResolution, ResolvedProxy,
 };
 use crate::server::db::Db;
 
@@ -299,7 +299,9 @@ impl AccountStore {
         state: &AccountState,
         guard: &MutexGuard<'_, ()>,
     ) -> Result<(), AccountStoreError> {
-        self.with_conn_mut(guard, |conn| sql::save_state(conn, state))
+        self.with_conn_mut(guard, |conn| sql::save_state(conn, state))?;
+        crate::server::core::proxy_rotate::notify_accounts_changed();
+        Ok(())
     }
 
     /// 供导入导出子模块复用：在已持锁的前提下读全部账号
@@ -523,7 +525,7 @@ impl AccountStore {
             .map(|region| region.edition())
             .unwrap_or_else(|| resolve_edition(None)),
         };
-        let resolution = resolve_account_proxy(Some(&record.proxy()));
+        let resolution = stored_proxy_resolution(&record.proxy());
         let (proxy, proxy_error) = split_resolution(resolution);
         let proxy_error_value = proxy_error
             .clone()
@@ -651,9 +653,8 @@ impl AccountStore {
             return None;
         }
         let edition = resolve_edition(record.edition().as_deref());
-        // 轮询档取**下一个**出口（游标属于「这条账号的出网进度」）：凭证读数是
-        // 一次真实的出网准备，与展示口径分开，见 `resolve_account_proxy_rotating`。
-        let resolution = resolve_account_proxy_rotating(Some(&record.proxy()), record.id());
+        // 轮询配置留给异步发送层准备；同步取凭证不能推进游标或丢掉 lease。
+        let resolution = stored_proxy_resolution(&record.proxy());
         let (proxy, proxy_error) = split_resolution(resolution);
         Some(CredentialsById {
             id: record.id().to_string(),
@@ -675,14 +676,13 @@ impl AccountStore {
 
     /// 指定账号的完整会话形态（Node 版 getSessionById）；不存在/无凭证时 None
     ///
-    /// 代理走 `resolve_account_proxy_rotating`：转发的每一次选路都从这里取出口，
-    /// 轮询档因此天然是「一请求一出口」（见 `core::proxy_rotate` 的模块头）。
+    /// 固定出口同步解析并保留错误；轮询只返回未准备状态，异步发送层负责持有租约。
     pub fn get_session_by_id(&self, id: &str) -> Option<SessionById> {
         let record = self.read_record(id)?;
         if !record.has_credentials() {
             return None;
         }
-        let resolution = resolve_account_proxy_rotating(Some(&record.proxy()), record.id());
+        let resolution = stored_proxy_resolution(&record.proxy());
         let (proxy, proxy_error) = split_resolution(resolution);
         Some(SessionById {
             id: record.id().to_string(),
@@ -761,6 +761,13 @@ pub(super) fn provider_forwards_requests(provider: &str) -> bool {
 pub(super) fn route_order_key(account: &Value) -> (i64, i64) {
     (account.get("priority").and_then(Value::as_i64).unwrap_or(super::priority::DEFAULT_PRIORITY),
         account.get("addedAt").and_then(Value::as_i64).unwrap_or(0))
+}
+
+/// 同步读取不为 rotate 选节点或创建租约。异步 prepare 依完整 config 选路；
+/// 固定引用仍解析并保留失败，绝不借延迟准备之名静默直连。
+fn stored_proxy_resolution(config: &Value) -> Option<ProxyResolution> {
+    if crate::server::core::proxies::is_rotate_config(config) { None }
+    else { resolve_account_proxy(Some(config)) }
 }
 
 /// 把解析结果拆成 `(proxy, proxyError)`：失败时 proxy 为 null、

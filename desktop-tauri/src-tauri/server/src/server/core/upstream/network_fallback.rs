@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::Value;
 
 use super::request::{self, TransportRequest, UpstreamRequestError};
+use super::usage::RequestTelemetry;
 use crate::server::core::{egress, providers::policy::NetworkPolicy};
 use crate::server::logging;
 
@@ -63,10 +64,10 @@ impl Fallback {
         &self.current
     }
 
-    pub async fn send(&mut self) -> Result<reqwest::Response, UpstreamRequestError> {
+    pub async fn send(&mut self, telemetry: &RequestTelemetry) -> Result<reqwest::Response, UpstreamRequestError> {
         self.attempts += 1;
         if self.policy.is_none() {
-            return request::send_chat_request(&self.current).await;
+            return request::send_chat_request_observed(&self.current, Some(telemetry)).await;
         }
         let host = url::Url::parse(&self.current.url)
             .ok()
@@ -77,19 +78,23 @@ impl Fallback {
             .into_iter()
             .map(|ip| SocketAddr::new(ip, 443))
             .collect();
-        let client = egress::resolved_client(
+        let client = egress::resolved_route_client(
             self.current.proxy.as_ref(),
+            self.current.front_proxy.as_ref(),
             self.current.system_proxy_when_unset,
             &host,
             &addresses,
+            self.current.accept_invalid_certs,
         )
         .map_err(|message| UpstreamRequestError {
             message,
             reason: "无法创建备用连接".into(),
-            safe_to_retry: true,
+            safe_to_retry: false,
             network_failure: false,
+            local: true,
+            capacity: false,
         })?;
-        request::send_chat_with_client(&self.current, &client).await
+        request::send_chat_with_client(&self.current, &client, Some(telemetry)).await
     }
 
     pub fn success(&self) {
@@ -168,7 +173,7 @@ impl Fallback {
             return false;
         };
         // 指定 HTTP/SOCKS 代理的 DNS 由代理负责，不能绕过它去直连解析或连接。
-        if !self.available() || self.current.proxy.is_some() || self.current.system_proxy_when_unset
+        if !self.available() || self.current.proxy.is_some() || self.current.front_proxy.is_some() || self.current.system_proxy_when_unset
         {
             return false;
         }
@@ -238,6 +243,9 @@ fn swap(transport: &mut TransportRequest, backup: &str) {
     }
     let _ = url.set_port(backup.port());
     transport.url = url.to_string();
+    transport.prepared_route = transport.prepared_route.as_ref().map(|route| {
+        crate::server::core::proxy_rotate::rebind_route(route, &origin(&transport.url))
+    });
     transport
         .headers
         .retain(|(name, _)| !name.eq_ignore_ascii_case("host"));
@@ -254,10 +262,9 @@ fn breaker_key(origin: &str, transport: &TransportRequest) -> String {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     digest.update(origin.as_bytes());
-    if let Some(proxy) = &transport.proxy {
-        digest.update(format!("{proxy:?}").as_bytes());
-    }
-    digest.update([u8::from(transport.system_proxy_when_unset)]);
+    digest.update(egress::route_identity(
+        transport.proxy.as_ref(), transport.front_proxy.as_ref(), transport.system_proxy_when_unset,
+    ).as_bytes());
     format!("{:x}", digest.finalize())
 }
 
@@ -342,4 +349,124 @@ fn has_business_code(node: &Value, depth: usize) -> bool {
     .into_iter()
     .flatten()
     .any(|node| has_business_code(node, depth - 1))
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::server::core::proxies::ResolvedProxy;
+
+    fn transport() -> TransportRequest {
+        let hop = |port| ResolvedProxy {
+            source: "temporary:instance-generation-7".into(), protocol: "http".into(),
+            host: "127.0.0.1".into(), port: Some(port), username: "user".into(),
+            password: "secret".into(), label: "test".into(),
+        };
+        TransportRequest {
+            url: "https://primary.invalid/v1/chat?stream=true".into(),
+            headers: vec![("Host".into(), "primary.invalid".into())], payload: "{}".into(),
+            proxy: Some(hop(1234)), front_proxy: Some(hop(1235)),
+            system_proxy_when_unset: false, prepared_route: None, accept_invalid_certs: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_observes_each_real_send_with_and_without_policy_clients() {
+        use crate::server::core::upstream::usage::RequestTelemetry;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { "local fallback response" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for policy_client in [false, true] {
+            let mut plan = transport();
+            plan.url = "http://primary.invalid/v1/chat".into();
+            plan.headers.clear();
+            plan.front_proxy = None;
+            let proxy = plan.proxy.as_mut().unwrap();
+            proxy.port = Some(port);
+            proxy.username.clear(); proxy.password.clear();
+            let mut fallback = Fallback::new(&plan, None);
+            if policy_client {
+                // Only replace the private test fixture: production trusted() still
+                // requires HTTPS. Plain local HTTP exercises resolved_route_client
+                // without certificates, DNS, or any real upstream connection.
+                fallback.policy = Some(NetworkPolicy {
+                    backup_origin: "http://backup.invalid".into(), max_attempts: 3,
+                    ..Default::default()
+                });
+            }
+            let telemetry = RequestTelemetry::new();
+            for index in 0..2 {
+                telemetry.note_attempt_started("test", &format!("fallback-{index}"));
+                let response = fallback.send(&telemetry).await.unwrap();
+                assert_eq!(response.text().await.unwrap(), "local fallback response");
+                assert_eq!(telemetry.snapshot().attempts_detail[index].egress_nodes.len(), 1,
+                    "every send must carry telemetry through its selected client");
+                if index == 0 && policy_client { assert!(fallback.switch_origin()); }
+            }
+            let attempts = telemetry.snapshot().attempts_detail;
+            assert_eq!(attempts[0].egress_nodes, attempts[1].egress_nodes,
+                "changing upstream origin does not change the proxy exit");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn fallback_client_construction_failure_is_not_observed() {
+        let mut plan = transport();
+        plan.proxy = None; // Front proxy without backend is an invalid local route.
+        let mut fallback = Fallback::new(&plan, None);
+        fallback.policy = Some(NetworkPolicy::default());
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt_started("test", "fallback-invalid-client");
+        let error = fallback.send(&telemetry).await.unwrap_err();
+        assert!(error.local && !error.network_failure);
+        assert!(telemetry.snapshot().attempts_detail[0].egress_nodes.is_empty());
+    }
+
+    #[test]
+    fn switching_origin_preserves_front_credentials_and_instance_generation() {
+        let mut request = transport();
+        let before = egress::route_identity(request.proxy.as_ref(), request.front_proxy.as_ref(), false);
+        let mut route = crate::server::core::proxy_rotate::PreparedRoute::for_test(
+            request.proxy.clone().unwrap(), "stable-route-identity",
+        );
+        route.front = request.front_proxy.clone();
+        let old_identity = route.identity.clone();
+        let old_source = route.proxy.source.clone();
+        request.prepared_route = Some(route);
+        swap(&mut request, "https://backup.invalid");
+        assert_eq!(request.url, "https://backup.invalid/v1/chat?stream=true");
+        assert!(request.headers.is_empty());
+        assert_eq!(before, egress::route_identity(request.proxy.as_ref(), request.front_proxy.as_ref(), false));
+        assert_eq!(request.proxy.as_ref().unwrap().source, "temporary:instance-generation-7");
+        assert_eq!(request.front_proxy.as_ref().unwrap().password, "secret");
+        let prepared = request.prepared_route.as_ref().unwrap();
+        assert_eq!(prepared.origin(), "https://backup.invalid");
+        assert_eq!(prepared.identity, old_identity);
+        assert_eq!(prepared.proxy.source, old_source);
+        assert_eq!(prepared.front.as_ref().unwrap().password, "secret");
+    }
+
+    #[test]
+    fn breakers_never_share_front_credentials_or_temporary_generations() {
+        let request = transport();
+        let key = breaker_key("https://primary.invalid", &request);
+        let mut other = request.clone();
+        other.front_proxy.as_mut().unwrap().password = "different".into();
+        assert_ne!(key, breaker_key("https://primary.invalid", &other));
+        other = request.clone();
+        other.proxy.as_mut().unwrap().source = "temporary:instance-generation-8".into();
+        assert_ne!(key, breaker_key("https://primary.invalid", &other));
+        other = request.clone();
+        other.front_proxy = None;
+        assert_ne!(key, breaker_key("https://primary.invalid", &other));
+    }
 }

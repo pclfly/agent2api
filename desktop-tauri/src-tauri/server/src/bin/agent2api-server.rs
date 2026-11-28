@@ -51,17 +51,21 @@ use std::process::ExitCode;
 
 use agent2api_server::server::{config, logging, start, ServerState};
 
-// ── 全局内存分配器（仅 Linux）──────────────────────────────────
+// ── 全局内存分配器（仅 Linux gnu）──────────────────────────────
 // 长稳、多账号并发转发的部署形态（Docker 容器 / Linux 服务端）改用 jemalloc，
 // 抑制 glibc malloc 的碎片与 RSS 缓慢增长（Issue #420）。为什么只在 Linux、
 // 为什么是 jemalloc、为什么不做成 feature，见 server/Cargo.toml 对应条目的
 // 注释 —— 这里只放"生效"那一行。
 //
+// musl（OpenWrt / 静态分发）不启用：jemalloc 的 configure + make 交叉链路在
+// musl 上成本高，musl 自带 mallocng 已够用。两边的 cfg 必须与 Cargo.toml 里
+// target 依赖段的 cfg 保持一致，否则会出现「依赖在、符号不在」的链接错误。
+//
 // 位置要求：全局分配器在整个进程里只能有一个，所以它只出现在本 headless
 // 入口，不写进 `agent2api_server` 库 —— 桌面端链接的是那个库，库一旦也定义，
 // 两边就会撞成「duplicate global allocator」。放在这里，桌面端进程里没有任何
 // 定义，回落到 Rust 默认分配器，行为逐字不变。
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

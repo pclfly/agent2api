@@ -7,6 +7,14 @@ pub const MAX_ATTEMPT_ERROR_CHARS: usize = 200;
 pub const MAX_ATTEMPT_ACCOUNT_CHARS: usize = 60;
 pub const MAX_ATTEMPT_RETRY_REASON_CHARS: usize = 120;
 pub const MAX_ATTEMPT_NOTICE_CHARS: usize = 200;
+/// 一轮尝试最多留几条出口记录。
+///
+/// 正常一轮只会有一条（一次尝试发一次上游）；到两位数说明这个账号在**同一轮
+/// 内**反复换出口（轮询档的 429 补救，见 `provider_loop::attempt_custom`）。
+/// 上限是防御性的：真被刷满时保留**最早的** 128 条并把 [`AttemptDetail::egress_nodes_truncated`]
+/// 置起来 —— 保开头而不是保结尾，因为「从哪个出口开始、怎么换的」才是排障要看的
+/// 那半段，而末尾那几条在截断位面前没有额外信息量。
+pub const MAX_ATTEMPT_EGRESS_NODES: usize = 128;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AttemptDetail {
@@ -44,6 +52,16 @@ pub struct AttemptDetail {
     pub notice: Option<String>,
     #[serde(rename = "bodyBytes", default)]
     pub body_bytes: Option<i64>,
+    /// 这一轮**实际走出**的出口，按记录顺序（见 [`RequestTelemetry::note_egress_node`]）。
+    ///
+    /// 空表 = **没记录**，不是「直连」：旧行（本字段引入前落盘的）与没走到发送的
+    /// 轮次都是空表，而真正直连的一轮会明确留下一条 `kind: "direct"`。把两者
+    /// 混为一谈会让用户以为某次请求裸奔出去了 —— 那是性质完全不同的两件事。
+    #[serde(rename = "egressNodes", default)]
+    pub egress_nodes: Vec<crate::server::core::egress::EgressNode>,
+    /// 出口记录被上限截断（保头）。缺省不序列化：绝大多数行没有这个状态。
+    #[serde(rename = "egressNodesTruncated", default, skip_serializing_if = "std::ops::Not::not")]
+    pub egress_nodes_truncated: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -113,8 +131,38 @@ impl RequestTelemetry {
             account_id, candidate_id, member_id, model: String::new(), reasoning: String::new(), reason, sticky_hit,
             started_at: Some(crate::server::logging::now_ms()), response_at: None, finished_at: None,
             status: None, error: None, retries: Vec::new(), notice: None, body_bytes: None,
+            egress_nodes: Vec::new(), egress_nodes_truncated: false,
         });
         self.enter_phase(&mut guard, LogPhase::Waiting);
+        self.flush_live(&guard);
+    }
+
+    /// 记一次「这一轮**实际**从哪儿发出去」。
+    ///
+    /// ── 为什么钉在最后一条明细上（不穿一个索引下来）──────────────
+    /// 与 [`Self::note_attempt_notice`] / [`Self::finish_last_attempt`] 同一条
+    /// 不变量：一轮尝试的发送链是严格串行的（`send_with_retry` 的循环 + 401
+    /// 刷新重试都在同一轮里），发送发生的时刻，**最后起头的那条**必然是它 ——
+    /// 中间不会有别的尝试插进来。这条性质由 `provider_loop` 的账号循环保证
+    /// （每轮只调一次起头，换号才进入下一轮）。
+    ///
+    /// ── 为什么相邻重复要去重 ──────────────────────────────────
+    /// 同一轮里网络容错会**改址重发**（`network_fallback` 换备用入口 / 候选 IP），
+    /// 出口没变。每次都追加会让「共 N 条节点」看起来像换了 N 个出口，而用户真正
+    /// 关心的是「换过没有」。非相邻的重复**照留**：A → B → A 是真实发生过的
+    /// 摆动，正是轮询档要暴露的行为。
+    pub fn note_egress_node(&self, node: crate::server::core::egress::EgressNode) {
+        let mut guard = self.lock();
+        let Some(attempt) = guard.current_attempt_mut() else { return };
+        if attempt.egress_nodes_truncated || attempt.egress_nodes.last() == Some(&node) {
+            return;
+        }
+        if attempt.egress_nodes.len() >= MAX_ATTEMPT_EGRESS_NODES {
+            attempt.egress_nodes_truncated = true;
+        } else {
+            attempt.egress_nodes.push(node);
+        }
+        // 在途回写：进行中就看得见「现在从哪儿出去」，不必等收尾
         self.flush_live(&guard);
     }
 }

@@ -27,9 +27,12 @@ export function isSuspendedProvider(id: string): boolean {
   return SUSPENDED_PROVIDER_IDS.has(id)
 }
 
-// LobsterAI 封号严重；只隐藏新增入口，不影响存量账号的显示与调用。
-const HIDDEN_ADD_ACCOUNT_PROVIDER_IDS: ReadonlySet<string> = new Set(['lobsterai'])
-
+// 曾用 `HIDDEN_ADD_ACCOUNT_PROVIDER_IDS` 把 LobsterAI 的新增入口单独摘掉
+// （理由是封号严重）。那不是「没有执行体」，不该与 `SUSPENDED_PROVIDER_IDS`
+// 混为一谈：执行体一直在（「提供商增强」插件实现），只是入口被藏了起来，
+// 于是用户既看不到这家、也无从判断是自己没装插件还是被有意隐藏。
+// 现在统一由插件里的提供商启停（`plugins.json` 的 `providers.lobsterai`）
+// 表达「这家现在开不开」，本文件不再维护第二份隐藏名单。
 export function isAddAccountProviderHidden(id: string): boolean {
-  return isSuspendedProvider(id) || HIDDEN_ADD_ACCOUNT_PROVIDER_IDS.has(id)
+  return isSuspendedProvider(id)
 }

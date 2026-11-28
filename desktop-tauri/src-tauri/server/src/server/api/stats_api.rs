@@ -195,10 +195,132 @@ pub async fn stats_summary(State(state): State<ServerState>, Query(params): Quer
     let stats = state.request_stats();
     let result = tokio::task::spawn_blocking(move || stats.usage_summary(&requested, custom, api_key.as_deref())).await;
     match result {
-        Ok(value) => ok_json(value),
+        Ok(mut value) => {
+            // 「今天」这一档用上游账单覆盖小浣熊的账号 / 提供商读数（见
+            // `overlay_ledger_today`）。其它区间没有可信的账单口径，保持原样。
+            overlay_ledger_today(&mut value, &state);
+            ok_json(value)
+        }
         // 任务被取消（runtime 关闭中）或 panic：给一个可读的 500 而不是让
         // axum 把一个无 body 的错误连接丢给前端
         Err(error) => errors::management_error(500, format!("报表计算任务失败: {error}")),
+    }
+}
+
+/// 用上游账单的「今日消耗」覆盖报表里小浣熊的账号 / 提供商读数。
+///
+/// ── 为什么需要这一层 ────────────────────────────────────────
+/// 小浣熊的对话响应不报积分，扣分发生在上游账单平面上（每一轮结算一笔）。
+/// 请求侧只能按 Token 估一个数，而那套估算与账单**不是同一个计价模型**
+/// （实测同一天估算 145 / 账单 4431，差约 30 倍）。账号行与提供商行恰好
+/// 能用**账号级**的账单汇总对齐，所以「今天」这一档以账单为准。
+///
+/// ── 为什么只覆盖账号 / 提供商，不碰模型 ──────────────────────
+/// 账单条目只有「哪一轮扣了多少分」（`biz_id` 是会话 + 轮次），没有模型名。
+/// 按模型拆不出可信数字，硬拆只会把一个准确的合计摊成一堆编出来的份额 ——
+/// 模型行因此保留原来的 Token 估算（带 `≈`）。
+///
+/// ── 只认「今天且读全」的读数 ─────────────────────────────────
+///   · `raw.ledgerDay.day` 必须等于报表区间的今天（账单按北京时间归日；
+///     报表区间的 `startDate` / `endDate` 都是它才覆盖 —— 服务器时区不是
+///     UTC+8 时宁可不覆盖，也不把两套日界线混在一起）；
+///   · `spentTodayComplete` 必须是 `true`：翻页没读全时那个数是**下限**，
+///     拿来覆盖会低报；
+///   · `spentToday` 缺失 / 非数字 / 负数一律跳过；
+///   · 余额记录必须**新鲜**（10 分钟内成功查过）：账单数字是查询那一刻的
+///     累计值，旧读数会把消耗报少。
+fn overlay_ledger_today(summary: &mut Value, state: &ServerState) {
+    let today = crate::server::core::beijing::today_key();
+    let start = summary.get("startDate").and_then(Value::as_str);
+    let end = summary.get("endDate").and_then(Value::as_str);
+    if start != Some(today.as_str()) || end != Some(today.as_str()) {
+        return;
+    }
+    // 账号 → 提供商：报表只按 id 分组，提供商 id 得从账号存储里取
+    let snapshot = state.store().list_accounts();
+    let mut providers: HashMap<String, String> = HashMap::new();
+    if let Some(accounts) = snapshot.get("accounts").and_then(Value::as_array) {
+        for account in accounts {
+            let id = account.get("id").and_then(Value::as_str);
+            let provider = account.get("provider").and_then(Value::as_str);
+            if let (Some(id), Some(provider)) = (id, provider) {
+                providers.insert(id.to_string(), provider.to_string());
+            }
+        }
+    }
+    // 账号 → 今日账单消耗（只收读全的）
+    //
+    // 还要求这条余额记录是**新鲜的**：账单数字是「查询那一刻」的累计值，
+    // 上午 9 点查的 4431 到了晚上就不对了。自动余额查询默认 60 秒一轮，
+    // 10 分钟内的读数足以代表当前；更旧的记录宁可不覆盖（报表退回带 `≈`
+    // 的 Token 估算，至少它不会假装是实测值）。
+    let now = crate::server::logging::now_ms();
+    const MAX_AGE_MS: i64 = 10 * 60_000;
+    let mut actual: HashMap<String, f64> = HashMap::new();
+    for (account_id, record) in crate::server::core::usage_records::load_all() {
+        if !(0..=MAX_AGE_MS).contains(&now.saturating_sub(record.last_success_at)) {
+            continue;
+        }
+        let Some(usage) = record.usage.as_ref() else { continue };
+        if usage.pointer("/raw/ledgerDay/day").and_then(Value::as_str) != Some(today.as_str()) {
+            continue;
+        }
+        if usage.get("spentTodayComplete").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(spent) = usage.get("spentToday").and_then(Value::as_f64) else { continue };
+        if !spent.is_finite() || spent < 0.0 {
+            continue;
+        }
+        actual.insert(account_id, spent);
+    }
+    apply_ledger_today(summary, &actual, &providers);
+}
+
+/// `overlay_ledger_today` 的纯函数部分（不读库、不读时钟，便于单测）。
+fn apply_ledger_today(
+    summary: &mut Value,
+    actual: &HashMap<String, f64>,
+    providers: &HashMap<String, String>,
+) {
+    if actual.is_empty() {
+        return;
+    }
+    // 账号行：读数换成账单值。覆盖率按「这一行今天的成功请求数」标满 ——
+    // 账单是这一整天该账号的扣分总和，不按请求条数摊。
+    let mut by_provider: HashMap<String, f64> = HashMap::new();
+    if let Some(rows) = summary.get_mut("accounts").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut() {
+            let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
+            let Some(&spent) = actual.get(&id) else { continue };
+            let Some(object) = row.as_object_mut() else { continue };
+            object.insert("credit".to_string(), json!(spent));
+            object.insert("creditEstimated".to_string(), Value::Bool(false));
+            object.insert("creditSource".to_string(), Value::String("ledger".to_string()));
+            let success = object.get("success").and_then(Value::as_i64);
+            if let Some(success) = success.filter(|value| *value > 0) {
+                object.insert("creditRequests".to_string(), json!(success));
+            }
+            if let Some(provider) = providers.get(&id) {
+                *by_provider.entry(provider.clone()).or_insert(0.0) += spent;
+            }
+        }
+    }
+    // 提供商行：只累加**这次报表里出现过账号行**的账号 —— 报表描述的是
+    // 经网关转发的那部分用量，把没有请求的账号的账单也并进来会失真。
+    if let Some(rows) = summary.get_mut("providers").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut() {
+            let Some(provider) = row.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
+            let Some(&spent) = by_provider.get(&provider) else { continue };
+            let Some(object) = row.as_object_mut() else { continue };
+            object.insert("credit".to_string(), json!(spent));
+            object.insert("creditEstimated".to_string(), Value::Bool(false));
+            object.insert("creditSource".to_string(), Value::String("ledger".to_string()));
+            let success = object.get("success").and_then(Value::as_i64);
+            if let Some(success) = success.filter(|value| *value > 0) {
+                object.insert("creditRequests".to_string(), json!(success));
+            }
+        }
     }
 }
 
@@ -569,4 +691,93 @@ fn parse_retention_value(
 ) -> Result<i64, String> {
     config::parse::int_in_range(value, min, max)
         .ok_or_else(|| format!("{key} 必须是 {min}-{max} {unit}范围内的整数（收到: {value}）"))
+}
+
+#[cfg(test)]
+mod ledger_overlay_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn providers_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(id, provider)| (id.to_string(), provider.to_string())).collect()
+    }
+
+    fn summary() -> Value {
+        json!({
+            "startDate": "2026-11-10",
+            "endDate": "2026-11-10",
+            "providers": [
+                { "id": "raccoon", "label": "小浣熊", "requests": 1376, "success": 1376,
+                  "totalTokens": 1000, "credit": 145.08, "creditRequests": 1376,
+                  "creditEstimated": true, "cost": null, "costRequests": 0 },
+                { "id": "workbuddy", "label": "WorkBuddy", "requests": 3, "success": 3,
+                  "totalTokens": 10, "credit": 1.5, "creditRequests": 3,
+                  "creditEstimated": false, "cost": null, "costRequests": 0 }
+            ],
+            "accounts": [
+                { "id": "user-1", "label": "a", "requests": 1000, "success": 1000,
+                  "totalTokens": 900, "credit": 100.0, "creditRequests": 1000,
+                  "creditEstimated": true, "cost": null, "costRequests": 0 },
+                { "id": "user-2", "label": "b", "requests": 376, "success": 376,
+                  "totalTokens": 100, "credit": 45.08, "creditRequests": 376,
+                  "creditEstimated": true, "cost": null, "costRequests": 0 },
+                { "id": "wb-1", "label": "c", "requests": 3, "success": 3,
+                  "totalTokens": 10, "credit": 1.5, "creditRequests": 3,
+                  "creditEstimated": false, "cost": null, "costRequests": 0 }
+            ],
+            "models": [
+                { "model": "sn-glm-5-3", "requests": 1000, "success": 1000,
+                  "totalTokens": 900, "credit": 100.0, "creditRequests": 1000,
+                  "creditEstimated": true, "cost": null, "costRequests": 0 }
+            ]
+        })
+    }
+
+    #[test]
+    fn ledger_values_replace_account_and_provider_credit() {
+        let mut value = summary();
+        let actual = HashMap::from([("user-1".to_string(), 4431.0)]);
+        let providers = providers_map(&[("user-1", "raccoon"), ("user-2", "raccoon"), ("wb-1", "workbuddy")]);
+        apply_ledger_today(&mut value, &actual, &providers);
+
+        let accounts = value["accounts"].as_array().expect("accounts");
+        assert_eq!(accounts[0]["credit"], json!(4431.0));
+        assert_eq!(accounts[0]["creditEstimated"], json!(false));
+        assert_eq!(accounts[0]["creditSource"], json!("ledger"));
+        // 没有账单读数的账号保持原样（仍是估算）
+        assert_eq!(accounts[1]["credit"], json!(45.08));
+        assert_eq!(accounts[1]["creditEstimated"], json!(true));
+        assert!(accounts[1].get("creditSource").is_none());
+        // 其它家不受影响
+        assert_eq!(accounts[2]["credit"], json!(1.5));
+
+        let providers = value["providers"].as_array().expect("providers");
+        // 提供商行只累加有账号行的账单值；user-2 没有读数，不计入
+        assert_eq!(providers[0]["credit"], json!(4431.0));
+        assert_eq!(providers[0]["creditEstimated"], json!(false));
+        assert_eq!(providers[1]["credit"], json!(1.5));
+
+        // 模型维度拆不出账单，保持原估算（带 ≈ 由前端按 creditEstimated 画）
+        assert_eq!(value["models"][0]["credit"], json!(100.0));
+        assert_eq!(value["models"][0]["creditEstimated"], json!(true));
+    }
+
+    #[test]
+    fn zero_spend_is_a_reading_not_a_missing_one() {
+        // 账单读到 0（限免 / 今天没花）：覆盖成 0 且不再是估算
+        let mut value = summary();
+        let actual = HashMap::from([("user-1".to_string(), 0.0)]);
+        apply_ledger_today(&mut value, &actual, &providers_map(&[("user-1", "raccoon")]));
+        assert_eq!(value["accounts"][0]["credit"], json!(0.0));
+        assert_eq!(value["accounts"][0]["creditEstimated"], json!(false));
+        assert_eq!(value["providers"][0]["credit"], json!(0.0));
+    }
+
+    #[test]
+    fn empty_readings_leave_the_report_untouched() {
+        let mut value = summary();
+        let before = value.clone();
+        apply_ledger_today(&mut value, &HashMap::new(), &HashMap::new());
+        assert_eq!(value, before);
+    }
 }

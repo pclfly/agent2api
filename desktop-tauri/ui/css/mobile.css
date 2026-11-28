@@ -399,7 +399,9 @@
     gap: 10px;
   }
   .rank-row {
-    grid-template-columns: minmax(0, 1fr) auto;
+    /* 窄屏多一列给积分消耗：Token / 占比 / 积分三个读数都靠右，
+       名字仍独占第一列（长账号名照旧折行） */
+    grid-template-columns: minmax(0, 1fr) auto auto;
     grid-template-rows: auto auto;
     gap: 4px 8px;
   }
@@ -412,8 +414,11 @@
     text-overflow: clip;
   }
   .rank-row .pct { grid-column: 2; grid-row: 1; }
+  .rank-row .credit { grid-column: 3; grid-row: 1; }
   .rank-row .track { grid-column: 1 / -1; grid-row: 2; }
-  .rank-row .num { grid-column: 2; grid-row: 2; }
+  /* Token 数跨满右侧两列：右对齐后正好落在积分那一列下面，
+     两个读数不会一前一后错开 */
+  .rank-row .num { grid-column: 2 / -1; grid-row: 2; }
 }
 @media (max-width: 767px) {
   .ep-line {

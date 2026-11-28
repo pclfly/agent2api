@@ -42,6 +42,7 @@ mod leased_stream;
 mod lifecycle;
 mod logs;
 mod management;
+mod maintenance;
 mod model_sync;
 pub mod operations;
 mod ownership;
@@ -62,6 +63,7 @@ pub mod update;
 mod tests;
 
 pub use callbacks::GatewayCallbacks;
+pub use maintenance::MaintenanceScope;
 pub use bootstrap::{
     reload as reload_host, set_loopback_port, spawn as spawn_bootstrap, start as bootstrap_host,
     StoreCallbacks,
@@ -264,6 +266,8 @@ pub struct Host {
     /// await。用 tokio 的 Mutex 会让读循环多一次 await 点（而读循环的
     /// 原则是「不 await」）。
     pending: StdMutex<HashMap<i64, PendingCall>>,
+    /// Explicit route owners; ambiguous callbacks pin only to the active call wave.
+    maintenance: maintenance::Operations,
     /// 下一个回调 id。
     next_id: AtomicI64,
     /// 在途的流式调用（`abort` 与额度归还都按它找）。
@@ -302,6 +306,9 @@ struct Inner {
 struct PendingCall {
     tx: oneshot::Sender<Result<serde_json::Value, proto::WireError>>,
     _lease: Option<Arc<activity::UsageLease>>,
+    // Drop only on plugin terminal response / failed write / process exit,
+    // never merely because the gateway receiver timed out or was cancelled.
+    _route: Option<maintenance::OperationGuard>,
 }
 
 /// 一条在途流的状态。
@@ -361,6 +368,7 @@ impl Host {
             generation: AtomicU64::new(0),
             active: StdMutex::new(None),
             pending: StdMutex::new(HashMap::new()),
+            maintenance: maintenance::Operations::default(),
             next_id: AtomicI64::new(1),
             streams: StdMutex::new(HashMap::new()),
             starting: Mutex::new(()),
@@ -539,24 +547,67 @@ impl Host {
                 "插件正在切换或已关闭", "plugin_updating",
             ))?)
         };
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        let run = {
+        let (tx, mut rx) = oneshot::channel();
+        let (run, scope) = {
             let _state = self.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
             let run = self.current_run().filter(|run| self.is_current_run(run)
                 && self.running.load(Ordering::Acquire) && !run.failed.load(Ordering::Acquire)
                 && (!run.is_expected_exit() || method == proto::methods::gateway::SHUTDOWN))
                 .ok_or_else(|| proto::WireError::with_code("插件进程不可用", proto::WireError::INTERNAL))?;
+            let route = lease.as_ref().map(|_| self.maintenance.begin(run.generation));
+            let scope = route.as_ref().map(|guard| guard.maintenance_scope());
             self.pending.lock().map_err(|_| proto::WireError::with_code("回调表被污染", proto::WireError::INTERNAL))?
-                .insert(id, PendingCall { tx, _lease: lease });
-            run
+                .insert(id, PendingCall { tx, _lease: lease, _route: route });
+            (run, scope)
         };
+        let mut unsent = maintenance::UnsentCall::new(self, id);
+        let prepared = async {
+            if self.callbacks.maintenance_routes_enabled() && maintenance::prepares_account(method, &params) {
+                let provider = params.get("provider").and_then(serde_json::Value::as_str).unwrap_or("");
+                let account = params.get("account").and_then(serde_json::Value::as_str).unwrap_or("");
+                self.authorize_callback_provider(provider)?;
+                self.authorize_callback_account(account, Some(provider))?;
+                self.callbacks.prepare_operation(params, scope.unwrap_or_default(), deadline).await
+            } else {
+                Ok(params)
+            }
+        };
+        // Registration precedes preflight so final shutdown/fail_pending cancels
+        // preparation as well as RPC waiting. No route owner survives only in a
+        // detached callback future after its pending call was removed.
+        let params = tokio::select! {
+            biased;
+            ended = &mut rx => return ended.unwrap_or_else(|_| Err(proto::WireError::with_code(
+                "插件没有应答（宿主已退出）", proto::WireError::INTERNAL))),
+            result = tokio::time::timeout_at(deadline, prepared) => match result {
+                Ok(Ok(params)) => params,
+                result => {
+                    if let Ok(mut pending) = self.pending.lock() { pending.remove(&id); }
+                    return Err(match result {
+                        Ok(Err(error)) => error,
+                        Err(_) => maintenance::route_error("等待插件维护出口准备超时（请求未发送）"),
+                        Ok(Ok(_)) => unreachable!(),
+                    });
+                }
+            },
+        };
+        if !self.is_current_run(&run) || run.failed.load(Ordering::Acquire)
+            || (run.is_expected_exit() && method != proto::methods::gateway::SHUTDOWN)
+        {
+            if let Ok(mut pending) = self.pending.lock() { pending.remove(&id); }
+            return Err(proto::WireError::with_code("插件进程不可用", proto::WireError::INTERNAL));
+        }
         let frame = proto::Frame {
             id,
             method: Some(method.to_string()),
             params: Some(params),
             ..Default::default()
         };
+        // From this point a partial/shared-pipe write may reach the plugin;
+        // cancellation must leave its registered owner for terminal cleanup.
+        unsent.sent();
         if let Err(e) = self.write_for_run(frame, run).await {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&id);
@@ -577,7 +628,7 @@ impl Host {
                 code,
             ));
         }
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err(proto::WireError::with_code(

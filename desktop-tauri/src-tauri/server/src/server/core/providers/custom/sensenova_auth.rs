@@ -129,6 +129,16 @@ pub(super) async fn login(
     password: &str,
     proxy: Option<&ResolvedProxy>,
 ) -> Result<LoginResult, String> {
+    let client = egress::client_without_redirects(proxy);
+    login_with_client(username, password, &client).await
+}
+
+/// 余额维护路径提供已准备的严格客户端，整个手动 OAuth 跳转复用同一出口。
+pub(super) async fn login_with_client(
+    username: &str,
+    password: &str,
+    client: &reqwest::Client,
+) -> Result<LoginResult, String> {
     let username = username.trim();
     if username.is_empty() || password.is_empty() {
         return Err("商汤日日新的账号 / 密码未配置".to_string());
@@ -138,12 +148,11 @@ pub(super) async fn login(
     let state = random_hex()?;
     // 不自动跟转的出口：这条链路的每一步都要自己读 Location / Set-Cookie
     // （见 `egress::client_without_redirects`）
-    let client = egress::client_without_redirects(proxy);
     let mut jar = CookieJar::default();
 
     // 1) 发起授权，跟随跳转直到页面停在登录页，取 login_challenge
     let auth_url = authorize_url(&challenge, &state)?;
-    let followed = follow(&client, &auth_url, &mut jar).await?;
+    let followed = follow(client, &auth_url, &mut jar).await?;
     if followed.status >= 400 {
         return Err(format!("商汤授权页返回 HTTP {}", followed.status));
     }
@@ -193,7 +202,7 @@ pub(super) async fn login(
         .and_then(|base| base.join(&redirect).ok())
         .map(|url| url.to_string())
         .unwrap_or(redirect);
-    let followed = follow(&client, &start, &mut jar).await?;
+    let followed = follow(client, &start, &mut jar).await?;
     let code = query_param(&followed.url, "code")
         .ok_or_else(|| "商汤登录没有拿到一次性授权码".to_string())?;
 

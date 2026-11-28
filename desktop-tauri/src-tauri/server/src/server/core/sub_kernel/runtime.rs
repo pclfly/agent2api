@@ -42,10 +42,19 @@ use serde_yaml::Value as Yaml;
 
 use crate::server::core::proxy_pool::SubscriptionNodeTarget as NodeTarget;
 use crate::server::core::sub_kernel::{
-    log_line, record_provider_count, record_provider_sync, record_running, sync_nodes_to_pool,
-    ProviderInput, KERNEL_VERSION,
+    log_line, record_provider_count, record_provider_sync, record_running, record_version,
+    sync_nodes_to_pool, ProviderInput, KERNEL_VERSION,
 };
 use crate::server::logging;
+
+// Keep the old rotation-facing namespace while the sidecar pool lives separately.
+pub(crate) use super::temporary::{
+    temporary_node, temporary_node_for_account, temporary_node_for_route,
+    try_prepare_temporary_node, try_reuse_temporary_node, warm_temporary_node,
+    TemporaryError, TemporaryLease, TemporaryNode,
+};
+#[cfg(test)]
+pub(crate) use super::temporary::{mock_alive_temporary_lease, mock_temporary_lease};
 
 /// 控制端口候选范围（避开 Clash Verge 默认的 7897 与常见 9090）
 const CONTROLLER_PORT_BASE: u16 = 19090;
@@ -69,6 +78,16 @@ const TEST_READY_WAIT_MS: u64 = 45_000;
 /// 状态文件名（内核目录下：{version, controllerPort, testPort, secret, ports, pid}）
 const STATE_FILE: &str = "kernel-state.json";
 
+/// 测试口的串行闸：切策略组 → 发请求必须是一段不可分割的序列。
+///
+/// 测试口只有一个，节点靠控制器切组选择；两条测试并发时会出现「A 切组、B 切组、
+/// A 的请求走成 B 的节点」—— 结果与节点对不上，批量测试里尤其明显。所以从
+/// `select_test_node` 切完组到调用方用完返回的端口为止，全程持锁。
+fn test_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// 拉订阅链接时给机场用的 User-Agent。
 ///
 /// ── 为什么不能省掉这个头 ────────────────────────────────────
@@ -88,6 +107,26 @@ const SUBSCRIPTION_USER_AGENT: &str = "clash-verge/v2.4.2";
 /// 都是「取走句柄 → drop」，不需要额外的杀进程入口；drop 后的收尾由
 /// spawn_task 里的 wait 完成，不留僵尸）。
 static CHILD: std::sync::Mutex<Option<tokio::process::Child>> = std::sync::Mutex::new(None);
+static ACTIVE_LISTENERS: std::sync::Mutex<Option<Map<String, Value>>> = std::sync::Mutex::new(None);
+
+fn active_ports() -> Map<String, Value> {
+    ACTIVE_LISTENERS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+fn publish_ports(targets: &[NodeTarget]) {
+    let mut state = json!({});
+    write_ports(&mut state, targets);
+    *ACTIVE_LISTENERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(state_ports(&state));
+}
+async fn stop_owned_child() -> Result<(), String> {
+    let child = lock_child().take();
+    publish_ports(&[]);
+    let Some(mut child) = child else { return Ok(()) };
+    let _ = child.start_kill();
+    tokio::time::timeout(Duration::from_secs(10), child.wait()).await
+        .map_err(|_| "等待旧内核退出超时，未启动替代进程".to_string())?
+        .map_err(|error| format!("等待旧内核退出失败: {error}"))?;
+    Ok(())
+}
 
 fn lock_child() -> std::sync::MutexGuard<'static, Option<tokio::process::Child>> {
     match CHILD.lock() {
@@ -101,6 +140,7 @@ fn lock_child() -> std::sync::MutexGuard<'static, Option<tokio::process::Child>>
 /// 可能从**同步上下文**调（backend::shutdown 不在 async 里）：
 /// `start_kill()` 是同步的（只发信号），僵尸收尾交给运行时 wait。
 pub fn kill_child() {
+    publish_ports(&[]);
     let Some(mut child) = lock_child().take() else {
         return;
     };
@@ -231,7 +271,7 @@ fn read_provider_nodes(provider_id: &str, exclude: &str) -> Vec<String> {
 ///
 /// 取不到的条目直接跳过（不是错误）：形状认不出来的节点这轮开不了监听器，
 /// 池里照常显示它、端口留空，下一次重启再试。
-fn read_provider_definitions(providers: &[ProviderInput]) -> HashMap<String, Value> {
+pub(super) fn read_provider_definitions(providers: &[ProviderInput]) -> HashMap<String, Value> {
     let dir = crate::server::core::sub_kernel::kernel_dir().join("providers");
     let mut defs: HashMap<String, Value> = HashMap::new();
     for provider in providers {
@@ -265,6 +305,17 @@ fn read_provider_definitions(providers: &[ProviderInput]) -> HashMap<String, Val
         }
     }
     defs
+}
+
+/// Local subscriptions can supply definitions before the resident process has
+/// ever written a provider cache. Filtering is identical to cached definitions.
+pub(super) fn definition_from_content(provider: &ProviderInput, node: &str) -> Option<Value> {
+    let terms = super::exclude_terms(&provider.exclude);
+    if !super::node_allowed(&terms, node) { return None; }
+    let parsed: Yaml = serde_yaml::from_str(&provider.content).ok()?;
+    provider_yaml(&parsed)?.into_iter()
+        .find(|item| item.get("name").and_then(Yaml::as_str) == Some(node))
+        .and_then(|item| serde_json::to_value(item).ok())
 }
 
 // ─── 控制器调用（本地 REST，Bearer secret）─────────────────
@@ -588,7 +639,7 @@ fn build_config(
 }
 
 /// 节点键（端口注册表与代理池条目共用的稳定标识）
-fn node_key(provider_id: &str, node: &str) -> String {
+pub(super) fn node_key(provider_id: &str, node: &str) -> String {
     format!("{provider_id}::{node}")
 }
 
@@ -653,7 +704,7 @@ fn prune_ports(state: &mut Value, providers: &[ProviderInput]) {
 }
 
 /// 短哈希（节点内部名用，只求稳定不求密码学强度）
-fn short_hash(text: &str) -> String {
+pub(super) fn short_hash(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
         hash ^= *byte as u64;
@@ -666,6 +717,7 @@ fn short_hash(text: &str) -> String {
 
 /// 重建配置 + 启动（或重启）内核 + 同步节点（详见模块头「启动流程」）。
 pub async fn run_restart(providers: &[ProviderInput]) -> Result<(), String> {
+    if super::is_manually_halted() { return Err("内核已手动关闭，请先启动内核".into()); }
     if !crate::server::core::sub_kernel::installed() {
         return Err("代理内核未安装（先在「订阅管理」下载内核）".to_string());
     }
@@ -691,7 +743,9 @@ pub async fn run_restart(providers: &[ProviderInput]) -> Result<(), String> {
 
     // ① 遗留进程清理（上次崩溃留下的内核还占着控制端口；pid 复用有
     //    secret 验证挡着，不会误伤）
+    stop_owned_child().await?;
     cleanup_stale_kernel().await;
+    if super::is_manually_halted() { return Err("内核已手动关闭，请先启动内核".into()); }
 
     // ② provider 缓存里的节点名与节点定义（都可能为空 —— 首次拉取在第 ⑤ 步补；
     //    定义是内联进顶层 `proxies` 用的，见 build_config）
@@ -776,7 +830,7 @@ pub async fn run_restart(providers: &[ProviderInput]) -> Result<(), String> {
             }
         }
     }
-    if nodes_changed(&final_targets, &live_nodes) {
+    if nodes_changed(&provider_nodes, &live_nodes) {
         // 定义要**重新读**：首次拉取的缓存是这一轮才落地的（② 读时还没有），
         // 拿旧的那份会让新节点全都「没有定义」而分不到端口
         defs = read_provider_definitions(providers);
@@ -863,7 +917,7 @@ pub async fn run_restart(providers: &[ProviderInput]) -> Result<(), String> {
         .collect();
     if !failed.is_empty() {
         for item in crate::server::core::proxy_pool::subscription_entries_with_ports() {
-            let (provider_id, node, port) = item;
+            let (provider_id, node, _historical_port) = item;
             if !failed.contains(&provider_id) {
                 continue;
             }
@@ -880,8 +934,8 @@ pub async fn run_restart(providers: &[ProviderInput]) -> Result<(), String> {
             targets_with_carry.push(NodeTarget {
                 provider_id: provider_id.clone(),
                 sub_name,
+                port: port_of(&provider_id, &node),
                 node,
-                port,
             });
         }
         log_line(&format!(
@@ -922,8 +976,9 @@ pub async fn run_restart(providers: &[ProviderInput]) -> Result<(), String> {
 ///
 /// 目标集合刻意是**全量**（所有启用订阅）：`sync_subscription_nodes` 会把
 /// 「providerId 不在集合里」的条目当成订阅被删而摘掉，只传一家会误伤其它家。
-fn sync_all_providers_to_pool(providers: &[ProviderInput], state: &Value) {
-    let ports = state_ports(state);
+fn sync_all_providers_to_pool(providers: &[ProviderInput], _state: &Value) {
+    // Persistent assignments are preferences, never evidence of a live listener.
+    let ports = active_ports();
     let targets: Vec<NodeTarget> = providers
         .iter()
         .flat_map(|provider| {
@@ -966,9 +1021,11 @@ fn mirror_targets_to_pool(providers: &[ProviderInput], targets: &[NodeTarget]) {
 /// 真正需要回收的是**订阅都不在了**的键：那部分由 `prune_ports` 在分配前按
 /// 现存订阅裁掉（订阅重建会换 providerId，死键会一直占号）。
 fn write_ports(state: &mut Value, targets: &[NodeTarget]) {
-    let mut port_map = state_ports(state);
+    let mut port_map = Map::new();
     for target in targets {
-        port_map.insert(node_key(&target.provider_id, &target.node), json!(target.port));
+        if let Some(port) = target.port {
+            port_map.insert(node_key(&target.provider_id, &target.node), json!(port));
+        }
     }
     state_insert(state, "ports", Value::Object(port_map));
 }
@@ -988,8 +1045,9 @@ async fn restart_with_config(
     std::fs::write(dir.join("config.yaml"), &config)
         .map_err(|error| format!("写入内核配置失败: {error}"))?;
 
-    // 杀旧进程（重启语义；首次启动时是 no-op）
-    kill_child();
+    // Reusing a port is safe only after our previous child has actually exited.
+    stop_owned_child().await?;
+    if super::is_manually_halted() { return Err("内核已手动关闭，请先启动内核".into()); }
 
     let binary = dir.join(crate::server::core::sub_kernel::kernel_binary_name());
     if !binary.exists() {
@@ -1027,10 +1085,22 @@ async fn restart_with_config(
         .map_err(|error| format!("启动内核进程失败: {error}"))?;
 
     // 等控制器就绪（内核启动 ~100ms，给 10s 的宽限）；起完就崩时把退出
-    // 状态带出来
+    // 状态带出来。
+    //
+    // 顺带把 `/version` 的**响应**留下来：这个轮询本来就在打它，以前只当
+    // 「还活着吗」用、把内容丢了 —— 于是界面上的版本只能取仓库 pin 的常量
+    // （`KERNEL_VERSION`），用户手放一个更新 / 自编的 mihomo 就显示错版本
+    // （「我是 1.19.33，界面写 1.19.32」）。现在拿到的就是这个二进制的真实
+    // 版本，记进快照供 `status_json` 报出去。
     let deadline = tokio::time::Instant::now() + Duration::from_millis(CONTROLLER_WAIT_MS);
     loop {
-        if controller_get(controller_port, secret, "/version").await.is_some() {
+        if super::is_manually_halted() { return Err("内核已手动关闭，请先启动内核".into()); }
+        if let Some(info) = controller_get(controller_port, secret, "/version").await {
+            record_version(
+                info.get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            );
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -1054,7 +1124,8 @@ async fn restart_with_config(
         save_state(&state)?;
     }
 
-    record_running(Some(controller_port), targets.len(), None);
+    publish_ports(targets);
+    record_running(Some(controller_port), active_ports().len(), None);
     log_line(&format!(
         "✅ 代理内核 {KERNEL_VERSION} 已启动（控制端口 {controller_port}，测试口 {test_port}，{} 个节点监听器）",
         targets.len()
@@ -1064,12 +1135,9 @@ async fn restart_with_config(
 
 /// 停掉内核（worker 的 Stop 分支用；等待进程退出再返回）
 pub async fn stop_kernel() {
-    let Some(mut child) = lock_child().take() else {
-        record_running(None, 0, None);
-        return;
-    };
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    let _ = stop_owned_child().await;
+    // Keep identities/assignments, but never publish a stopped local endpoint.
+    let _ = crate::server::core::proxy_pool::unprovision_subscription_nodes();
     record_running(None, 0, None);
     log_line("🛑 已停止代理内核");
 }
@@ -1123,6 +1191,7 @@ pub async fn run_refresh(
 
     // 拉取后的节点清单（给几秒的窗口让 provider 写缓存）
     let live = poll_providers(controller_port, secret, &[sub_id.to_string()], 8_000).await;
+    super::temporary::retire_temporary_provider(sub_id);
     // 控制器给的是全量节点（它不认识我们的过滤词），这里过一遍再往下走
     let terms = crate::server::core::sub_kernel::exclude_terms(&provider.exclude);
     let names: Vec<String> = live
@@ -1338,9 +1407,12 @@ fn allocate_listeners(
     let (listener_base, listener_end) =
         crate::server::core::proxy_settings::listener_port_range();
     let wanted = listener_node_keys();
+    let active = active_ports();
     let mut taken: HashSet<u16> = HashSet::new();
-    for port in ports.values().filter_map(json_u16) {
-        taken.insert(port);
+    for (key, value) in ports {
+        if wanted.contains(key) && defs.contains_key(key) {
+            if let Some(port) = json_u16(value) { taken.insert(port); }
+        }
     }
     taken.insert(controller_port);
     taken.insert(test_port);
@@ -1365,7 +1437,7 @@ fn allocate_listeners(
             }
             let port = match ports.get(&key).and_then(json_u16) {
                 // 注册表里有：沿用前探活，被占（停机期间被别的进程抢走）就当没有
-                Some(port) if port_free(port) => port,
+                Some(port) if port_free(port) || active.get(&key).and_then(json_u16) == Some(port) => port,
                 Some(_) | None => {
                     let port = alloc_port(&taken, listener_base, listener_end)
                         .ok_or_else(|| {
@@ -1391,37 +1463,15 @@ fn allocate_listeners(
 /// 比较的是**全量节点清单**而不是已分配端口的子集：机场加了新节点时，哪怕
 /// 没人引用它，也要让代理池的镜像跟上（sync 在重启后做，但重建配置的触发
 /// 在这里）。
-fn nodes_changed(targets: &[NodeTarget], live_nodes: &[(String, Vec<String>)]) -> bool {
-    for (provider_id, names) in live_nodes {
-        // 配置里的节点（targets 只含被引用的）必须在最新清单里
-        for target in targets.iter().filter(|target| &target.provider_id == provider_id) {
-            if !names.contains(&target.node) {
-                return true; // 引用中的节点在最新清单里消失了
-            }
-        }
-        // 清单里出现了配置里没有的节点（新节点 → 池镜像要更新）
-        let known: HashSet<&str> = targets
-            .iter()
-            .filter(|target| &target.provider_id == provider_id)
-            .map(|target| target.node.as_str())
-            .collect();
-        for name in names {
-            if !known.contains(name.as_str()) {
-                return true;
-            }
-        }
-    }
-    // 上次有监听器、这次订阅整个消失（live_nodes 没有这家）—— 也要重建
-    for target in targets {
-        if !live_nodes.iter().any(|(provider_id, _)| &target.provider_id == provider_id) {
-            return true;
-        }
-    }
-    false
+fn nodes_changed(previous: &[(String, Vec<String>)], live: &[(String, Vec<String>)]) -> bool {
+    let keys = |nodes: &[(String, Vec<String>)]| -> HashSet<String> {
+        nodes.iter().flat_map(|(provider, names)| names.iter().map(move |name| node_key(provider, name))).collect()
+    };
+    keys(previous) != keys(live)
 }
 
 /// 控制器密钥（随机 32 字节 → hex；getrandom 与 Qoder PKCE 同一依赖）
-fn random_secret() -> String {
+pub(super) fn random_secret() -> String {
     let mut bytes = [0u8; 32];
     let _ = getrandom::getrandom(&mut bytes);
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -1432,6 +1482,22 @@ fn random_secret() -> String {
 /// 状态文件里登记的统一测试口（None = 内核从没跑过 / 旧版状态文件）
 pub fn test_port() -> Option<u16> {
     read_state().get("testPort").and_then(json_u16)
+}
+
+/// 一次测试口占用的租约：端口 + 串行闸。
+///
+/// 不能只返回端口：测试口是**共享的**，策略组的选择就是它的状态。没有这把锁，
+/// 两条测试会互相把组切到对方的目标，测出来的 IP 与节点名字对不上。租约覆盖
+/// 「切组 → 发请求 → 读出口 IP」整段，`drop` 即放行下一条。
+pub struct TestNodeLease {
+    port: u16,
+    _gate: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl TestNodeLease {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
 }
 
 /// 把统一测试口的策略组切到目标节点，返回测试口端口号。
@@ -1458,7 +1524,11 @@ pub fn test_port() -> Option<u16> {
 ///
 /// 节点根本不在订阅缓存里（已被机场移除）时**不等**，当场给出与池解析
 /// （`proxy_pool::resolve_item`）同一口径的话。
-pub async fn select_test_node(provider_id: &str, node: &str) -> Result<u16, String> {
+///
+/// 返回值持有测试口串行闸（[`test_gate`]）：调用方必须**用完这次测试**再 drop，
+/// 否则下面那条测试可能在切组后抢走测试口。
+pub async fn select_test_node(provider_id: &str, node: &str) -> Result<TestNodeLease, String> {
+    let gate = test_gate().lock().await;
     if !crate::server::core::sub_kernel::installed() {
         return Err("代理内核未安装（先在「订阅管理」下载内核）".to_string());
     }
@@ -1516,7 +1586,7 @@ pub async fn select_test_node(provider_id: &str, node: &str) -> Result<u16, Stri
                         &json!({ "name": alias }),
                     )
                     .await?;
-                    return Ok(test_port);
+                    return Ok(TestNodeLease { port: test_port, _gate: gate });
                 }
             }
         }
@@ -1534,6 +1604,38 @@ pub async fn select_test_node(provider_id: &str, node: &str) -> Result<u16, Stri
             log_line("🔄 测试口未就绪，已请求内核重建");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod listener_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn port_registry_releases_unreferenced_history_instead_of_hard_reserving_it() {
+        let mut state = json!({"ports":{"old::unused":19101,"sub::selected":19102}});
+        write_ports(&mut state, &[NodeTarget {
+            provider_id:"sub".into(), sub_name:"test".into(), node:"selected".into(), port:Some(19102),
+        }]);
+        assert_eq!(state["ports"], json!({"sub::selected":19102}));
+        write_ports(&mut state, &[]);
+        assert_eq!(state["ports"], json!({}));
+    }
+    #[test]
+    fn full_node_set_comparison_does_not_restart_for_lazy_listener_subset() {
+        let cached = vec![("sub".into(), vec!["fixed".into(), "cold".into()])];
+        let reordered = vec![("sub".into(), vec!["cold".into(), "fixed".into()])];
+        assert!(!nodes_changed(&cached, &reordered));
+        assert!(nodes_changed(&cached, &[("sub".into(), vec!["fixed".into()])]));
+        assert!(nodes_changed(&cached, &[("sub".into(), vec!["fixed".into(), "new".into()])]));
+    }
+    #[test]
+    fn local_temporary_definition_obeys_current_filter_without_resident_cache() {
+        let provider = ProviderInput { id:"local".into(), name:"local".into(), url:String::new(),
+            content:"proxies:\n  - {name: JP, type: socks5, server: 127.0.0.1, port: 9}\n  - {name: Expire, type: socks5, server: 127.0.0.1, port: 9}\n".into(), exclude:"expire".into() };
+        assert!(definition_from_content(&provider, "JP").is_some());
+        assert!(definition_from_content(&provider, "Expire").is_none());
+        assert!(definition_from_content(&provider, "missing").is_none());
     }
 }
 

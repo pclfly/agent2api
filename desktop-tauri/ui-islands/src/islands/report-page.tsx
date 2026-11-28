@@ -233,6 +233,10 @@ function RankPanel({ panelId, listId, labelId, title, tip, rows, totalText, with
               <Meter value={Number.parseFloat(row.barWidth) || 0} className='track' trackClassName='h-2.5' aria-label={row.full} />
               <span className='num' title={`${row.tokensText} tokens`}>{row.tokensText}</span>
               <span className='pct'>{row.percentText}</span>
+              {/* 积分消耗：读数列排在最后（与 `.rank-shares` 的第五列同序）。
+                  `—` = 这一组一条读数都没有，**不是** 0 —— 把「没采集」渲染成
+                  「不花钱」是这整列最容易犯、也最容易骗人的错 */}
+              <span className='credit' title={row.creditTitle}>{row.creditText}</span>
             </div>
           )) : placeholder(emptyText)}
         </div>

@@ -161,15 +161,15 @@ pub(super) fn normalize_imported(
     }
 
     // ── 出网代理：出现才覆盖；非法输入该条失败，不静默清成直连 ──
-    if item.contains_key("proxy") {
-        let normalized = crate::server::core::proxies::normalize_account_proxy(
-            item.get("proxy").unwrap_or(&Value::Null),
-        )
-        .map_err(|error| error.message)?
-        .unwrap_or(Value::Null);
-        record.insert("proxy".to_string(), normalized);
-    } else if before.is_none() {
-        record.insert("proxy".to_string(), Value::Null);
+    for key in ["proxy", "frontProxy"] {
+        if let Some(value) = item.get(key) {
+            let normalized = crate::server::core::proxies::normalize_account_proxy(value)
+                .map_err(|error| format!("{key}: {}", error.message))?
+                .unwrap_or(Value::Null);
+            record.insert(key.to_string(), normalized);
+        } else if before.is_none() {
+            record.insert(key.to_string(), Value::Null);
+        }
     }
 
     // 判据是「workbuddy 系」而不是单个 id：国内版与国际版共用同一套账号 schema
@@ -195,6 +195,24 @@ pub(super) fn normalize_imported(
 
     // provider 已在上面落位：这里不再重复写入
     Ok(record)
+}
+
+#[cfg(test)]
+mod proxy_import_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn imported_front_proxy_missing_keeps_null_clears_and_invalid_rejects() {
+        let before = StoredAccount::from_value(json!({"id":"a","provider":"workbuddy","proxy":{"source":"pool","proxyId":"back"},"frontProxy":{"source":"pool","proxyId":"front"}})).unwrap();
+        let unchanged = normalize_imported(json!({}).as_object().unwrap(), "workbuddy", Some(&before)).unwrap();
+        assert_eq!(unchanged.get("frontProxy"), before.get("frontProxy"));
+        let clear = normalize_imported(json!({"frontProxy":null}).as_object().unwrap(), "workbuddy", Some(&before)).unwrap();
+        assert_eq!(clear.get("frontProxy"), Some(&Value::Null));
+        assert_eq!(clear.get("proxy"), before.get("proxy"));
+        assert!(normalize_imported(json!({"name":"new","frontProxy":{"source":"invalid"}}).as_object().unwrap(), "workbuddy", Some(&before)).is_err());
+        assert_eq!(before.get("frontProxy").unwrap()["proxyId"], "front");
+    }
 }
 
 /// 把**别家的端点残留**从记录里剔掉（新增与更新两条路径都调用）。

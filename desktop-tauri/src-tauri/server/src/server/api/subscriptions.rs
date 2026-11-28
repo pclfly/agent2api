@@ -457,7 +457,7 @@ fn kernel_restart() -> Response {
     if enabled.is_empty() {
         return management_error(400, "还没有启用的订阅（先添加一条订阅再启动内核）");
     }
-    sub_kernel::request_restart(enabled);
+    sub_kernel::request_start(enabled);
     ok_json(sub_kernel::status_json())
 }
 
@@ -472,9 +472,7 @@ fn kernel_restart() -> Response {
 /// 收敛（与删除 / 重启同一套）。
 fn kernel_stop() -> Response {
     let status = sub_kernel::status_json();
-    if status.get("running") != Some(&Value::Bool(true)) {
-        return ok_json(status);
-    }
+    // 主内核已停时也要置手动闩，阻止正在准备的轮询临时节点重新启动。
     sub_kernel::request_halt();
     logging::log("[Subscription]", "🛑 关闭代理内核（手动；订阅与端口注册表保留）");
     ok_json(status)

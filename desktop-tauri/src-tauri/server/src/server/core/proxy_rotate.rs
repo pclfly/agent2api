@@ -9,9 +9,6 @@
 //! 失败不算「上游业务错误」：模型不存在、参数不对与出口无关，记进去只会让
 //! 好出口被误跳过。判据在 [`is_egress_failure`]。
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use serde_json::Value;
 
 use crate::server::core::proxies::ResolvedProxy;
@@ -23,8 +20,12 @@ use crate::server::core::proxy_pool::is_enabled;
 pub mod admission;
 pub mod health;
 pub mod probe;
+mod selection;
+mod warm;
 
-pub use admission::{admit, try_admit, AdmissionError, Outcome as AdmissionOutcome, Permit};
+pub use selection::{PreparedRoute, PrepareError, EgressNode, prepare_for_request, prepare_test_route, rebind_route, retire_failed_route, note_success, note_failure, peek, peek_standby};
+pub use warm::{start_warmer, account_changed, notify_accounts_changed, notify, capacity_changed, halt, resume, shutdown, kernel_halted, kernel_started, reclaim_idle_capacity};
+pub use admission::{admit, try_admit, admit_route, try_admit_route, AdmissionError, Outcome as AdmissionOutcome, Permit};
 pub use health::{clear_cooldowns, summary as cooldown_summary, ClearCooldowns};
 
 /// 被冷却唤醒的一方（预热 worker / 排队中的请求）。
@@ -37,6 +38,7 @@ static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 /// 通知「冷却表变了，可以重试了」。
 pub(crate) fn wake() {
     WAKE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    selection::signal();
 }
 
 /// 当前唤醒代次（调用方比对前后值判断「期间有没有人改过冷却」）。
@@ -123,37 +125,6 @@ pub fn retry_after_delay(headers: Option<&reqwest::header::HeaderMap>, message: 
 /// （两处都写 64 会被改歪一处，所以只在这里定义，归一那边引用它）。
 pub const MAX_IDS: usize = 64;
 
-/// 轮询游标表的大小上限（超出时整表清空）。
-///
-/// 键是账号 id，正常规模在几十个以内 —— 这个上限只防「账号被反复重建」这类
-/// 病态增长（每条记录一个新 id）。清空是安全的：游标只是一段进度，丢了从头转。
-const MAX_CURSORS: usize = 512;
-
-/// 账号 id → 下一次从第几个候选开始（进程级，见模块头）
-static CURSORS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
-
-fn lock_cursors() -> std::sync::MutexGuard<'static, Option<HashMap<String, u64>>> {
-    match CURSORS.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-/// 取号：返回本次从候选列表的第几位开始，并把游标推到下一位。
-///
-/// `len` 必须非 0（调用方已挡）；条目数变化时取模自然收敛到新列表长度。
-fn take_cursor(key: &str, len: usize) -> usize {
-    let mut guard = lock_cursors();
-    let cursors = guard.get_or_insert_with(HashMap::new);
-    if cursors.len() >= MAX_CURSORS && !cursors.contains_key(key) {
-        cursors.clear();
-    }
-    let entry = cursors.entry(key.to_string()).or_insert(0);
-    let start = (*entry as usize) % len;
-    *entry = entry.wrapping_add(1);
-    start
-}
-
 // ─── 配置读取 ───────────────────────────────────────────────
 
 /// `all` 的读法：缺键 / null 当**真**。
@@ -216,6 +187,11 @@ pub fn candidate_ids(config: &Value) -> Vec<String> {
 /// 条目的**廉价**可用性（不发网络）：用于展示摘要里的
 /// 「可用 N 条」。真正的取用判定在解析那一步（`proxy_pool::resolve_reference`）。
 fn entry_ready(item: &Value) -> Result<(), String> {
+    // A valid cold subscription node is eligible for on-demand preparation.
+    // Describing it must neither demand a permanent listener nor start one.
+    if crate::server::core::proxy_pool::subscription_target(item).is_some() {
+        return Ok(());
+    }
     if item.get("source").and_then(Value::as_str) == Some("clash") {
         return match crate::server::core::proxy_pool::resolve_item(item) {
             Some(crate::server::core::proxies::ProxyResolution::Resolved(_)) => Ok(()),
@@ -333,18 +309,8 @@ pub fn next_for(
     key: &str,
     origin: Option<&str>,
 ) -> Result<ResolvedProxy, String> {
-    let ids = candidate_ids(config);
-    // 空候选时不必取号（`take_cursor` 要求 len 非 0）——直接由 pick_at 报空
-    let start = if ids.is_empty() || key.is_empty() {
-        0
-    } else {
-        take_cursor(key, ids.len())
-    };
-    let cooldown = match (key.is_empty(), origin) {
-        (false, Some(origin)) => Some((key, origin)),
-        _ => None,
-    };
-    pick_at(&ids, start, is_all(config), cooldown)
+    let _ = origin;
+    selection::peek_proxy(config, key)
 }
 
 /// 不前进游标的静态解析：给**展示**与**非转发**链路用（描述账号代理、
@@ -355,8 +321,7 @@ pub fn next_for(
 /// 而冷却「此刻先别用」。把冷却混进展示会让账号页在正常情况下也显示
 /// 「不可用」。
 pub fn first_usable(config: &Value) -> Result<ResolvedProxy, String> {
-    let ids = candidate_ids(config);
-    pick_at(&ids, 0, is_all(config), None)
+    selection::peek_proxy(config, "")
 }
 
 // ─── 展示摘要（账号列表 / 日志文案用，不动游标）───────────────
@@ -371,6 +336,15 @@ pub struct Summary {
     pub usable: usize,
     /// 一条候选都不可用时的原因（可用时为 None）
     pub error: Option<String>,
+    pub current: Option<EgressNode>,
+    pub standby: Option<EgressNode>,
+}
+
+pub fn account_summary(config: &Value, key: &str) -> Summary {
+    let mut result = summary(config);
+    result.current = peek(config, key);
+    result.standby = peek_standby(config, key);
+    result
 }
 
 /// 算一份摘要（读一次池，不做网络请求）。
@@ -410,7 +384,7 @@ pub fn summary(config: &Value) -> Summary {
     } else {
         None
     };
-    Summary { all, total, usable, error }
+    Summary { all, total, usable, error, current: None, standby: None }
 }
 
 #[cfg(test)]

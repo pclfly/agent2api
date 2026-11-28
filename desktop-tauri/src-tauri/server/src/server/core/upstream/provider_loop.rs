@@ -72,13 +72,15 @@
 //! 模型目录刷新、定时任务、账号被标记限额）。判断一条日志该去哪边，就看
 //! **它的条数会不会跟着用户发请求一起涨**。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::server::config;
 use crate::server::core::custom_providers;
+use crate::server::core::proxy_rotate::{self, PreparedRoute};
+use crate::server::core::proxies::ResolvedProxy;
 use crate::server::core::protocol::strip_internal_fields;
 use crate::server::core::providers::adapter::{
     ProviderAdapter, RetryAdvice, RetryDecision, UpstreamErrorClass,
@@ -108,6 +110,9 @@ use super::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "provider_loop/opencode_free_tests.rs"]
+mod opencode_free_tests;
 
 /// 上游一次请求的失败（已分类 + 已构好给客户端的错误）。
 struct OutboundFailure {
@@ -285,9 +290,136 @@ const DETERMINISTIC_NOT_FOUND_STATUSES: &[u16] = &[404];
 ///
 /// 为什么是 3：OpenCode Zen 免费档的 429 按 IP 判（这个出口的额度用完），换出口
 /// 就有机会过；但一次请求也不该无限换下去 —— 池里几十个出口全试一遍意味着
-/// 几十次往返，客户端白等。换满 3 个仍 429，按「这台账号此刻确实被上游拒了」
-/// 收尾（走既有的按模型冷却 + 顺延下一个账号），与没有轮询时的行为一致。
+/// 几十次往返，客户端白等。首次 + 最多 3 次换出口共用这一份预算；明确的匿名
+/// 免费出口429耗尽后仍返回429，不罚整个账号，也不换号重开预算。
 const MAX_ROTATE_EXIT_RETRIES: usize = 3;
+
+/// 账号公开快照保留原始配置；显式请求出口覆盖不继承任何账号轮询/前置跳。
+fn account_rotate_config(account: Option<&Value>, overridden: bool) -> Option<Value> {
+    if overridden { return None; }
+    let proxy = account?.get("proxy")?;
+    let config = proxy.get("config").filter(|value| value.is_object()).unwrap_or(proxy);
+    crate::server::core::proxies::is_rotate_config(config).then(|| config.clone())
+}
+
+fn route_origin_hint(account: Option<&Value>, session: Option<&Value>, fallback: Option<&Value>) -> String {
+    account.and_then(|value| value.get("baseUrl")).and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| session.and_then(|value| value.pointer("/auth/apiUrl")).and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty()))
+        .or_else(|| fallback.and_then(|value| value.get("baseUrl")).and_then(Value::as_str))
+        .and_then(proxy_rotate::health::canonical_origin).unwrap_or_default()
+}
+
+fn reject_unavailable_proxy(target: &RouteTarget, overridden: bool) -> Result<(), GatewayError> {
+    if !overridden && account_rotate_config(target.account.as_ref(), false).is_none() {
+        if let Some(reason) = target.proxy_blocked.as_deref() {
+            return Err(GatewayError::with_status(502, format!(
+                "账号配置的代理不可用，已停止请求（不回退直连）：{reason}",
+            )).with_code("proxy_route_unavailable"));
+        }
+    }
+    Ok(())
+}
+
+/// 一个账号的一条出口尝试链。所有通道复用prepare/note；真实发送次数有独立上界。
+struct RequestRoutes {
+    account_id: String,
+    config: Value,
+    front: Option<ResolvedProxy>,
+    origin: String,
+    excluded: HashSet<String>,
+    retries_left: usize,
+    deadline: tokio::time::Instant,
+}
+
+impl RequestRoutes {
+    fn new(target: &RouteTarget, overridden: bool, origin: String) -> Result<Option<Self>, GatewayError> {
+        let Some(config) = account_rotate_config(target.account.as_ref(), overridden) else { return Ok(None) };
+        let front = resolve_front_proxy(target.account.as_ref())
+            .map_err(|reason| GatewayError::with_status(502, reason).with_code("proxy_route_unavailable"))?;
+        Ok(Some(Self {
+            account_id: target.account_id.clone().unwrap_or_default(), config, front, origin,
+            excluded: HashSet::new(), retries_left: MAX_ROTATE_EXIT_RETRIES,
+            deadline: tokio::time::Instant::now() + Duration::from_millis(config::timeout_settings().headers_ms()),
+        }))
+    }
+
+    async fn prepare(&self, telemetry: &crate::server::core::upstream::usage::RequestTelemetry)
+        -> Result<PreparedRoute, GatewayError> {
+        self.prepare_after_quota(telemetry, None).await
+    }
+
+    async fn prepare_after_quota(&self, telemetry: &crate::server::core::upstream::usage::RequestTelemetry,
+        previous: Option<&GatewayError>) -> Result<PreparedRoute, GatewayError> {
+        let prepare = proxy_rotate::prepare_for_request(&self.account_id, &self.config,
+            self.front.as_ref(), &self.origin, &self.excluded, self.deadline);
+        let result = if let Some(token) = telemetry.cancel_token() {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(cancellation::cancelled_error()),
+                result = prepare => result,
+            }
+        } else { prepare.await };
+        result.map_err(|error| {
+            if previous.is_some_and(|previous| previous.egress_quota)
+                && !matches!(error, proxy_rotate::PrepareError::Changed | proxy_rotate::PrepareError::Halted) {
+                telemetry.note_attempt_notice(&format!("节点轮询停止：{error}；保留上游 429"));
+            }
+            Self::preparation_error(error, previous)
+        })
+    }
+
+    fn preparation_error(error: proxy_rotate::PrepareError, previous: Option<&GatewayError>) -> GatewayError {
+        // 下一出口没就绪不能覆盖已收到的真实429；暂停/变更仍是控制面终止。
+        if !matches!(error, proxy_rotate::PrepareError::Changed | proxy_rotate::PrepareError::Halted) {
+            if let Some(previous) = previous.filter(|error| error.egress_quota) { return previous.clone(); }
+        }
+        GatewayError::with_status(503, error.to_string()).with_code("proxy_route_unavailable")
+    }
+
+    fn failure(&mut self, route: &PreparedRoute, status: Option<u16>, message: &str,
+        retry_after: Duration, allow_retry: bool, egress_quota: bool) -> bool {
+        if !(egress_quota && status == Some(429))
+            && !proxy_rotate::should_rotate_on(&self.config, status, message) { return false; }
+        if status.is_none() {
+            if let Some(lease) = route.lease.as_ref() { lease.retire(); }
+        }
+        proxy_rotate::note_failure(route, retry_after);
+        if !allow_retry || self.retries_left == 0 { return false; }
+        self.retries_left -= 1;
+        self.excluded.insert(route.candidate_id.clone());
+        self.excluded.insert(route.identity.clone());
+        true
+    }
+}
+
+fn finish_route_error(telemetry: &crate::server::core::upstream::usage::RequestTelemetry, error: GatewayError) -> GatewayError {
+    telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+    error
+}
+
+fn is_unreplayable_error(error: &GatewayError) -> bool {
+    matches!(error.code.as_deref(), Some("proxy_capacity_exhausted" | "proxy_route_unavailable" | "upstream_body_error"))
+}
+
+fn local_route_failure(error: GatewayError) -> OutboundFailure {
+    OutboundFailure {
+        class: UpstreamErrorClass::Fatal { status: error.status_code as u16,
+            message: error.message.clone(), upstream_code: error.upstream_code },
+        error, stop: true, policy: Default::default(),
+    }
+}
+
+fn apply_session_route(session: &mut Value, proxy: Option<&ResolvedProxy>) {
+    session["proxy"] = proxy.map(|proxy| json!({
+        "source": proxy.source, "protocol": proxy.protocol, "host": proxy.host,
+        "port": proxy.port, "username": proxy.username, "password": proxy.password, "label": proxy.label,
+    })).unwrap_or_else(|| json!({ "source": "direct" }));
+    session["frontProxy"] = Value::Null;
+    session["proxyError"] = Value::Null;
+    session["proxy_override"] = Value::Bool(true);
+}
 
 /// 这次的失败状态码是否命中「指定错误码直接换号」名单（设置页「通用 → 请求重试」）。
 ///
@@ -691,8 +823,10 @@ async fn attempt_queue(
         if let Some(override_proxy) = ctx.proxy_override {
             target.proxy = override_proxy.clone();
             target.proxy_notice = None;
+            target.proxy_blocked = None;
         } else if crate::server::core::providers::is_scoped_runtime_provider(&target.provider)
             && target.proxy_notice.is_some()
+            && account_rotate_config(target.account.as_ref(), false).is_none()
         {
             return Err(GatewayError::with_status(400,
                 "指定账号的代理不可用；未回退直连、系统代理或其他账号")
@@ -743,6 +877,9 @@ async fn attempt_queue(
                         );
                         return Err(cancellation::cancelled_error());
                     }
+                    // 出口限额不等于账号限额：保持对外429，但在mark/sink/backoff/
+                    // breaker及换账号之前终止，不能用新账号再开启一份出口预算。
+                    if error.egress_quota || is_unreplayable_error(&error) { return Err(error); }
                     // 「指定错误码直接换号」名单在这里没有专属分支：命中时
                     // `attempt_custom` 内部的原地重发已被第二道闸挡住（见
                     // `direct_switch_status`），落到下面就是与其它错误同一条
@@ -889,6 +1026,7 @@ async fn attempt_queue(
                         );
                         return Err(cancellation::cancelled_error());
                     }
+                    if is_unreplayable_error(&error) { return Err(error); }
                     if stateful_account_id.is_some() {
                         if !tried_ids.contains(&attempt_key) {
                             tried_ids.push(attempt_key.clone());
@@ -1090,6 +1228,9 @@ async fn attempt_queue(
         // 各自有一个一次性开关（`degraded` / `refreshed`），所以迭代次数有上界
         // ——不存在「一直重发」的路径。
         let started_at = logging::now_ms();
+        let mut request_routes = RequestRoutes::new(&target, ctx.proxy_override.is_some(),
+            route_origin_hint(target.account.as_ref(), Some(&session), None))
+            .map_err(|error| finish_route_error(ctx.telemetry, error))?;
         let mut refreshed = false;
         // 第三个元素是上游响应的协议（适配器在构造请求时给出）：chat 之外
         // 还要在下面套一层响应翻译，见 `UpstreamResponse` 的说明。第四个元素是
@@ -1142,14 +1283,23 @@ async fn attempt_queue(
             // 在此也成立（那是本字段的全部前提，见模块头）。
             // 走异步伴生方法：内置家直接转调同步实现（零成本），插件家走 RPC。
             // 见 `ProviderAdapter::build_chat_request_async` 的说明。
-            if ctx.images.is_none() {
-                if let Some(override_proxy) = ctx.proxy_override {
-                    session["proxy"] = override_proxy.as_ref().map(|proxy| json!({
-                        "protocol": proxy.protocol, "host": proxy.host, "port": proxy.port,
-                        "username": proxy.username, "password": proxy.password,
-                    })).unwrap_or_else(|| json!({ "source": "direct" }));
-                    session["proxyError"] = Value::Null;
+            reject_unavailable_proxy(&target, ctx.proxy_override.is_some())
+                .map_err(|error| finish_route_error(ctx.telemetry, error))?;
+            let prepared_route = if let Some(routes) = request_routes.as_ref() {
+                match routes.prepare(ctx.telemetry).await {
+                    Ok(route) => Some(route),
+                    Err(error) => {
+                        ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                        return Err(error);
+                    }
                 }
+            } else { None };
+            if let Some(route) = prepared_route.as_ref() {
+                let effective = crate::server::core::provider_route::chain(Some(route.proxy.clone()), route.front.clone())
+                    .map_err(|error| finish_route_error(ctx.telemetry, error))?;
+                apply_session_route(&mut session, effective.as_ref());
+            } else if let Some(override_proxy) = ctx.proxy_override {
+                apply_session_route(&mut session, override_proxy.as_ref());
             }
             let planned = if let Some(operation) = ctx.images {
                 adapter.build_image_request_async(&session, body, ctx.client_headers, operation).await
@@ -1271,7 +1421,7 @@ async fn attempt_queue(
             //
             // 与 `proxy_notice` 的分工：那条是「没配代理 / 显式直连」的提示，
             // 允许直连；这条是「配了却不可用」，必须停。
-            if let Some(reason) = target.proxy_blocked.as_ref() {
+            if let Some(reason) = target.proxy_blocked.as_ref().filter(|_| prepared_route.is_none() && ctx.proxy_override.is_none()) {
                 return Err(GatewayError::with_status(
                     502,
                     format!(
@@ -1288,7 +1438,14 @@ async fn attempt_queue(
             // 前置跳（`frontProxy`）只在本轮真的要用账号出口时解析：显式指定了
             // 直连 / 节点的请求不继承它（`proxy_override` 是完整出口覆盖）。
             // 解析失败是**硬错误**：静默降级会让请求从错误的地区出去。
-            let front_proxy = if ctx.proxy_override.is_some() {
+            let prepared_route = prepared_route.map(|route| {
+                let origin = proxy_rotate::health::canonical_origin(&plan.url).unwrap_or_default();
+                if let Some(routes) = request_routes.as_mut() { routes.origin = origin.clone(); }
+                proxy_rotate::rebind_route(&route, &origin)
+            });
+            let front_proxy = if let Some(route) = prepared_route.as_ref() {
+                route.front.clone()
+            } else if ctx.proxy_override.is_some() {
                 None
             } else {
                 resolve_front_proxy(target.account.as_ref())
@@ -1298,11 +1455,13 @@ async fn attempt_queue(
                 url: plan.url,
                 headers: plan.headers,
                 payload,
-                proxy: target.proxy.clone(),
+                proxy: prepared_route.as_ref().map(|route| route.proxy.clone()).or_else(|| target.proxy.clone()),
                 // 能力位由适配器给；账号已配代理或本次显式指定了直连/节点时它不参与
                 system_proxy_when_unset: ctx.proxy_override.is_none()
                     && adapter.system_proxy_when_unset(),
                 front_proxy,
+                prepared_route,
+                accept_invalid_certs: false,
             };
             // ── 调试模式：抓一份即将发出去的原始报文 ──────────────────
             // 位置在 `build_chat_request` 之后（URL / 头 / body 都已定稿）。
@@ -1325,6 +1484,7 @@ async fn attempt_queue(
                     _ => None,
                 },
                 plan.policy.network.as_ref(),
+                request_routes.as_mut(),
             )
             .await
             {
@@ -2307,13 +2467,11 @@ fn mark_conversation_limited(
 /// 结果，两次调用不会分叉（见那个函数的说明）。
 ///
 /// ── 轮询出网档（`core::proxy_rotate`）的 429 补救 ─────────────
-/// 这条路径是**唯一**会把「429」再拆一层的地方：轮询档（目前只有 OpenCode Zen
-/// 免费档）下的 429 说的是「这个出口 IP 的免费额度用完了」，不是「这台账号不行」
-/// —— 换一个出口重发往往就过。所以本函数在轮询档上最多原地换
-/// [`MAX_ROTATE_EXIT_RETRIES`] 个出口，换出口的次数与原因记进本轮的尝试明细
-/// （`note_attempt_retry`，与「动作 0 换提示词」同一记账形态：同一个账号、同一条
-/// 明细，不另起一轮）；换满仍 429 才把错误交给调用方，走既有的「按模型冷却 +
-/// 顺延下一个账号」。别的档、别的错误码一律不换出口（理由见函数内注释）。
+/// 只有最终官方 /inference/v1、noAuth无私人Key、合并后仍为public匿名头且
+/// 本次真正使用轮询的真实429，才由发送层带回出口限额凭证；smart也可换出口。
+/// 最多原地换 [`MAX_ROTATE_EXIT_RETRIES`] 次，记在同一账号尝试里；耗尽后
+/// 外层直接返回原429，不标账号冷却、沉底、退避、熔断，也不换号放大预算。
+/// 私人Key、Go和自建中转不套该特例，其他错误仍遵循failureMode。
 ///
 /// 明细记账的定稿粒度与无状态路径对齐：成功时记**上游真实状态码**（流式在
 /// `ForwardOutcome::Stream.status`、聚合完成恒为 200 —— 非 2xx 在 forward
@@ -2353,30 +2511,16 @@ async fn attempt_custom(
     // 覆盖一次（note_upstream_model 是覆盖式，最后一次为准；空串被内部过滤）。
     let wire_model = if ctx.routing.group.is_some() { send.wire_model.clone() } else { custom_forward::cooldown_model(&provider_id, &model_of(ctx.body)) };
     ctx.telemetry.note_upstream_model(&wire_model);
-    logging::verbose(
-        "[Upstream]",
-        &format!(
-            "自定义转发 model={} stream={} account={} priority={} 出口={} provider={provider_id}",
-            limit_model_label(&model_of(ctx.body), &custom_forward::cooldown_model(&provider_id, &model_of(ctx.body))),
-            ctx.stream,
-            target.account_id.as_deref().unwrap_or("-"),
-            target
-                .priority
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "-".to_string()),
-            describe_proxy(target.proxy.as_ref()),
-        ),
-    );
+    // 轮询档的实际出口要到异步准备之后才知道（`target.proxy` 这时还是 None），
+    // 所以出口日志移到准备之后 —— 提前打会一律写成「直连」，与随后
+    // `[CustomProvider]` 那行的真实出口自相矛盾（实测踩过）。
     // ── 轮询档的换出口补救：失败时换下一个出口原地重发 ──────────────
-    // OpenCode Zen 免费档的 429 是**按 IP** 判的（这个出口的免费额度用完，
-    // 见 `core::proxy_rotate` 的模块头）——换一个出口往往就过了，而按「账号
-    // 被限额」处理会白白把这台账号冷却掉。所以这里在轮询档上最多原地换
-    // [`MAX_ROTATE_EXIT_RETRIES`] 个出口；都失败才把错误交给调用方，走既有的
-    // 「按模型冷却 + 顺延下一个账号」。
+    // 明确的匿名官方免费429只冷却出口；最多首次+3次，耗尽后不处罚或顺延账号。
+    // 普通429仍按账号额度处理，不能仅看rotate/伪装开关把带Key等边界纳入。
     //
     // ── 什么时候换：由账号的 `failureMode` 决定（#31）───────────────
-    // `smart`（默认）：只换**与出口有关**的失败 —— 传输层、429/403 且文案指向
-    //   IP/地区限制（判据 `proxy_rotate::is_egress_failure`）。上游业务错误
+    // `smart`（默认）：明确的匿名官方免费429凭证，或传输层、429/403文案指向
+    //   IP/地区限制（通用判据 `proxy_rotate::is_egress_failure`）。上游业务错误
     //   （模型不存在、参数不对）换出口照样失败，换它只是白花往返。
     // `all_errors`：任何失败都换（自建前置 / 企业网关这类「上游回什么都可能
     //   是这条出口的锅」的场景）。
@@ -2385,136 +2529,55 @@ async fn attempt_custom(
     // 失败的那条出口按 `(账号, 出口, origin)` 记一次冷却，于是下一次选路
     // **主动跳过它**而不是等游标转一圈又撞回来。冷却只落哈希（见
     // `proxy_rotate::health` 的模块头）。
-    let rotate_config = target
-        .account
-        .as_ref()
-        .and_then(|account| account.pointer("/proxy/config"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let is_rotating = custom_forward::is_rotate_account(target.account.as_ref());
-    // 目标 origin：冷却的作用域（同一出口对 A 家被限流不代表对 B 家不通）。
-    // `forward` 不返回 URL，所以按自定义提供商的 `baseUrl` 取 —— 那就是这条
-    // 链路真正要打的上游。取不到（配置缺失 / 非法）时 `None`，冷却退化成
-    // 「按出口记账、不分上游」，比不记账好。
-    let origin = crate::server::core::custom_providers::get(&provider_id)
-        .and_then(|provider| {
-            provider
-                .get("baseUrl")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .and_then(|base| crate::server::core::proxy_rotate::health::canonical_origin(&base));
-    let rotate_epoch = crate::server::core::proxy_rotate::health::epoch();
-    // 轮询档的出口并发预算（#34）：按 (origin, 出口) 计。非轮询档不参与 ——
-    // 单条出口的账号没有「换一条」的语义，限并发只会凭空多一个失败点。
-    let balance_settings = if is_rotating {
-        Some(crate::server::core::proxy_settings::rotate_balance())
-    } else {
-        None
-    };
-    let mut proxy = target.proxy.clone();
-    let mut rotate_left = if is_rotating {
-        MAX_ROTATE_EXIT_RETRIES
-    } else {
-        0
-    };
+    reject_unavailable_proxy(&target, ctx.proxy_override.is_some())
+        .map_err(|error| finish_route_error(ctx.telemetry, error))?;
+    let provider = custom_providers::get(&provider_id);
+    let origin = route_origin_hint(target.account.as_ref(), None, provider.as_ref());
+    let mut routes = RequestRoutes::new(&target, ctx.proxy_override.is_some(), origin)
+        .map_err(|error| finish_route_error(ctx.telemetry, error))?;
+    let mut last_egress_quota: Option<GatewayError> = None;
     loop {
-        let starting_proxy = proxy.clone();
-        // ── 冷却刚到期：先探一下再用（#33）──────────────────────────
-        // 冷却到期只说明「退避时间到了」，不说明出口已恢复。直接发请求大概率
-        // 再失败一次、退避翻倍；一次 5 秒的 HEAD 探测能提前判定。探测失败就
-        // 重新打开冷却并换下一条出口（**不浪费一次真实请求的额度**）。
-        if let (Some(account_id), Some(origin), Some(proxy_ref)) = (
-            target.account_id.as_deref(),
-            origin.as_deref(),
-            starting_proxy.as_ref(),
-        ) {
-            if crate::server::core::proxy_rotate::health::needs_probe(
-                account_id, proxy_ref, origin,
-            )
-            .is_some()
-            {
-                let route = crate::server::core::proxy_rotate::health::proxy_identity(proxy_ref);
-                let probe = crate::server::core::proxy_rotate::probe::check(
-                    route,
-                    origin,
-                    proxy_ref,
-                    false,
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-                )
-                .await;
-                if let Err(error) = probe {
-                    crate::server::core::proxy_rotate::health::note_probe_failure(
-                        account_id,
-                        proxy_ref,
-                        origin,
-                        std::time::Duration::ZERO,
-                    );
-                    let reason = format!(
-                        "出口 {} 恢复探测未通过（{}）：改用下一条出口",
-                        describe_proxy(Some(proxy_ref)),
-                        error.message,
-                    );
-                    logging::verbose("[Upstream]", &format!("🔎 {reason}"));
-                    ctx.telemetry.note_attempt_retry(&reason, None, 0);
-                    // 换下一条；没有就走「都不可用」那条收尾
-                    if rotate_left > 0 {
-                        if let Some(account_id) = target.account_id.as_deref() {
-                            let store = service.store.clone();
-                            let account = account_id.to_string();
-                            let origin = origin.to_string();
-                            let next = crate::server::core::blocking::run(move || {
-                                store.next_rotate_proxy(&account, Some(origin.as_str()))
-                            })
-                            .await?;
-                            if let Ok(Some(next)) = next {
-                                rotate_left -= 1;
-                                proxy = Some(next);
-                                continue;
-                            }
-                        }
-                    }
-                    ctx.telemetry.finish_last_attempt(
-                        Some(503),
-                        Some("轮询出口恢复探测未通过"),
-                    );
-                    return Err(GatewayError::with_status(
-                        503,
-                        "轮询出口恢复探测未通过，且没有其它可用出口",
-                    ));
+        if ctx.telemetry.is_cancelled() { return Err(cancellation::cancelled_error()); }
+        let prepared_route = if let Some(routes) = routes.as_ref() {
+            match routes.prepare_after_quota(ctx.telemetry, last_egress_quota.as_ref()).await {
+                Ok(route) => Some(route),
+                Err(error) => {
+                    ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                    return Err(error);
                 }
             }
-        }
-        // 准入：拿到 permit 才能发（drop 即释放，见 `admission::Permit` 的说明）
-        let _admission = match (balance_settings, starting_proxy.as_ref()) {
-            (Some(settings), Some(proxy_ref)) => {
-                match crate::server::core::proxy_rotate::admit(
-                    origin.as_deref(),
-                    proxy_ref,
-                    settings,
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(600),
-                )
-                .await
-                {
-                    Ok(permit) => Some(permit),
-                    Err(error) => {
-                        // 准入失败**不是**上游的问题：给一个明确的 503，且不记
-                        // 任何冷却 / 账号限额（那是本机排队排满了）
-                        ctx.telemetry
-                            .finish_last_attempt(Some(503), Some(&error.message()));
-                        return Err(GatewayError::with_status(503, error.message()));
-                    }
-                }
-            }
-            _ => None,
+        } else { None };
+        let proxy = prepared_route.as_ref().map(|route| route.proxy.clone()).or_else(|| target.proxy.clone());
+        let front_proxy = if let Some(route) = prepared_route.as_ref() {
+            route.front.clone()
+        } else if ctx.proxy_override.is_some() { None } else {
+            resolve_front_proxy(target.account.as_ref()).map_err(|reason|
+                finish_route_error(ctx.telemetry, GatewayError::with_status(502, reason).with_code("proxy_route_unavailable")))?
         };
+        // 出口在这里才定稿：轮询档的 proxy 由上面异步准备给出。
+        logging::verbose(
+            "[Upstream]",
+            &format!(
+                "自定义转发 model={} stream={} account={} priority={} 出口={} provider={provider_id}",
+                limit_model_label(&model_of(ctx.body), &custom_forward::cooldown_model(&provider_id, &model_of(ctx.body))),
+                ctx.stream,
+                target.account_id.as_deref().unwrap_or("-"),
+                target
+                    .priority
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                describe_proxy(proxy.as_ref()),
+            ),
+        );
         match custom_forward::forward(
             &service.store,
             &provider_id,
             target.account_id.as_deref().unwrap_or(""),
             &send.body,
             ctx.routing.group.as_ref().map(|group| group.model.as_str()),
-            proxy.clone(),
+            proxy,
+            front_proxy,
+            prepared_route.clone(),
             ctx.stream,
             ctx.telemetry,
             slot,
@@ -2523,6 +2586,7 @@ async fn attempt_custom(
         .await
         {
             Ok(outcome) => {
+                if let Some(route) = prepared_route.as_ref() { proxy_rotate::note_success(route); }
                 // 成功：明细记**上游真实状态码**（流式在 outcome 里、聚合恒 200）。
                 // 限额标记的清理对自定义家是空操作 —— 它们的冷却由调用方的 429
                 // 分支写入，成功清理走 `cap_cleared` 的同一条路径（这里与有状态
@@ -2550,86 +2614,30 @@ async fn attempt_custom(
                 return Ok(outcome);
             }
             Err(error) => {
-                // ── 先给冷却表记账（#32）─────────────────────────────
-                // 只在与出口有关时记（判据同 `failureMode: smart`）—— 把业务
-                // 错误也记进去会让好出口被无故冻住几分钟。`all_errors` 档下
-                // 调用方已经把「任何失败都可能是出口的锅」这个判断交给我们了，
-                // 所以那一档照记。
-                if is_rotating {
-                    if let (Some(account_id), Some(origin)) =
-                        (target.account_id.as_deref(), origin.as_deref())
-                    {
-                        let status = u16::try_from(error.status_code).ok();
-                        let relevant = crate::server::core::proxy_rotate::should_rotate_on(
-                            &rotate_config,
-                            status,
-                            &error.message,
-                        );
-                        if relevant {
-                            if let Some(failed) = starting_proxy.as_ref() {
-                                let retry_after = crate::server::core::proxy_rotate::retry_after_delay(
-                                    None,
-                                    &error.message,
-                                );
-                                crate::server::core::proxy_rotate::health::note_failure_unreserved(
-                                    account_id,
-                                    failed,
-                                    origin,
-                                    retry_after,
-                                    rotate_epoch,
-                                );
-                            }
+                let local = is_unreplayable_error(&error);
+                if !local {
+                    if let (Some(routes), Some(route)) = (routes.as_mut(), prepared_route.as_ref()) {
+                        let status = if error.code.as_deref() == Some("upstream_transport_error") { None } else { u16::try_from(error.status_code).ok() };
+                        if routes.failure(route, status, &error.message,
+                            proxy_rotate::retry_after_delay(None, &error.message), true, error.egress_quota) {
+                            if error.egress_quota { last_egress_quota = Some(error.clone()); }
+                            ctx.telemetry.note_attempt_retry("轮询换出口重试：本次失败与当前出口有关",
+                                Some(i64::from(error.status_code)), 0);
+                            continue;
+                        }
+                        if error.egress_quota && routes.retries_left == 0 {
+                            ctx.telemetry.note_attempt_notice("节点轮询停止：首次加3次换出口预算已用尽；保留上游 429，不处罚或切换账号");
                         }
                     }
                 }
-                // 换出口重发（同一账号、同一条尝试明细：明细里追加一条内部重试，
-                // 与「动作 0 换提示词重试」同一记账形态，见 `note_attempt_retry`）。
-                if rotate_left > 0 {
-                    let status = u16::try_from(error.status_code).ok();
-                    let should_rotate = crate::server::core::proxy_rotate::should_rotate_on(
-                        &rotate_config,
-                        status,
-                        &error.message,
-                    );
-                    if should_rotate {
-                        if let Some(account_id) = target.account_id.as_deref() {
-                            let store = service.store.clone();
-                            let account_id = account_id.to_string();
-                            let origin = origin.clone();
-                            let next = crate::server::core::blocking::run(move || {
-                                store.next_rotate_proxy(&account_id, origin.as_deref())
-                            })
-                            .await?;
-                            match next {
-                                Ok(Some(next)) => {
-                                    rotate_left -= 1;
-                                    let reason = format!(
-                                        "轮询换出口重试（下一个 {label}）：上游 {status} 与该出口有关",
-                                        label = describe_proxy(Some(&next)),
-                                        status = error.status_code,
-                                    );
-                                    logging::verbose("[Upstream]", &format!("🔁 {reason}"));
-                                    ctx.telemetry.note_attempt_retry(
-                                        &reason,
-                                        Some(i64::from(error.status_code)),
-                                        0,
-                                    );
-                                    proxy = Some(next);
-                                    continue;
-                                }
-                                // 不是轮询档（理论上不会走到：上面已按它开门）——
-                                // 按原错误收尾，不制造第二条消息
-                                Ok(None) => {}
-                                // 是轮询档但一条候选都取不出来（池空了 / 全被禁用）：
-                                // 原错误更有信息量（上游为什么拒），换出口那件事
-                                // 如实记一句到明细里，便于排障时区分两种成因
-                                Err(reason) => {
-                                    ctx.telemetry.note_attempt_retry(&reason, None, 0);
-                                }
-                            }
-                        }
-                    }
-                }
+                // 已有真实出口429后，下一个节点的传输/容量不可用不应将其覆盖为
+                // generic错误再处罚账号。取消及prepare的Changed/Halted不走此分支。
+                let error = if matches!(error.code.as_deref(), Some("upstream_transport_error" | "proxy_capacity_exhausted")) {
+                    if let Some(previous) = last_egress_quota.clone() {
+                        ctx.telemetry.note_attempt_notice(&format!("节点轮询停止：{}；保留上游 429", error.message));
+                        previous
+                    } else { error }
+                } else { error };
                 // 只在终端：这条错误会作为 GatewayError 抛回入口（或由调用方的
                 // Err 分支顺延），由 `api::chat` / `api::protocol` 记进请求日志。
                 logging::console_line(
@@ -2685,6 +2693,21 @@ async fn attempt_stateful(
     degraded: bool,
 ) -> Result<ForwardOutcome, GatewayError> {
     let model = model_of(ctx.body);
+    reject_unavailable_proxy(&target, ctx.proxy_override.is_some())?;
+    let routes = RequestRoutes::new(&target, ctx.proxy_override.is_some(),
+        route_origin_hint(target.account.as_ref(), None, None))?;
+    let prepared_route = if let Some(routes) = routes.as_ref() {
+        Some(routes.prepare(ctx.telemetry).await?)
+    } else { None };
+    let (back, front) = if let Some(route) = prepared_route.as_ref() {
+        (Some(route.proxy.clone()), route.front.clone())
+    } else if ctx.proxy_override.is_some() {
+        (target.proxy.clone(), None)
+    } else {
+        (target.proxy.clone(), resolve_front_proxy(target.account.as_ref())
+            .map_err(|reason| GatewayError::with_status(502, reason))?)
+    };
+    let effective_proxy = crate::server::core::provider_route::chain(back, front)?;
     // 没有账号记录（走默认登录态）时，只有声明了环境变量旁路的 provider 能继续
     // —— 与无状态路径同一判据与文案（`allows_anonymous_default_session`）
     if target.account_id.is_none() && !adapter.allows_anonymous_default_session() {
@@ -2767,19 +2790,28 @@ async fn attempt_stateful(
             describe_proxy(target.proxy.as_ref()),
         ),
     );
+    let permit = if let Some(route) = prepared_route.as_ref() {
+        Some(proxy_rotate::admit_route(routes.as_ref().map(|routes| routes.origin.as_str()).filter(|origin| !origin.is_empty()),
+            route, crate::server::core::proxy_settings::rotate_balance(),
+            routes.as_ref().map(|routes| routes.deadline).unwrap_or_else(tokio::time::Instant::now))
+            .await.map_err(|error| finish_route_error(ctx.telemetry,
+                GatewayError::with_status(503, error.message()).with_code("proxy_capacity_exhausted")))?)
+    } else { None };
     match adapter
         .forward_conversation(
             &service.store,
             target.account_id.as_deref().unwrap_or(""),
             body,
             ctx.client_headers,
-            target.proxy.clone(),
+            effective_proxy,
             ctx.stream,
             ctx.telemetry,
         )
         .await
     {
         Ok(outcome) => {
+            if let Some(route) = prepared_route.as_ref() { proxy_rotate::note_success(route); }
+            let outcome = hold_outcome_route(outcome, prepared_route, permit);
             // 成功：清除本次模型已有的限额标记，与外层会话式限额记账配对。
             cap_cleared(
                 service,
@@ -2823,6 +2855,19 @@ async fn attempt_stateful(
         }
         // 内部原样返回错误；分类、限额冷却与换账号由外层 attempt_queue 处理。
         Err(error) => {
+            if let (Some(routes), Some(route)) = (routes.as_ref(), prepared_route.as_ref()) {
+                if error.code.as_deref() == Some("upstream_body_error") {
+                    // 聚合在 RPC 内完成，这个错误拿不到本地 route stream：只补一次健康，
+                    // token 幂等，request/custom 的 body guard 不重复计。
+                    proxy_rotate::retire_failed_route(route);
+                    proxy_rotate::note_failure(route, Duration::ZERO);
+                } else {
+                    let status = if error.code.as_deref() == Some("upstream_transport_error") { None } else { u16::try_from(error.status_code).ok() };
+                    if !is_unreplayable_error(&error) && proxy_rotate::should_rotate_on(&routes.config, status, &error.message) {
+                        proxy_rotate::note_failure(route, proxy_rotate::retry_after_delay(None, &error.message));
+                    }
+                }
+            }
             // 只在终端：这条错误会作为 GatewayError 抛回入口，由 `api::chat` /
             // `api::protocol` 记进请求日志（明细的 error 也是同一条文案）。
             logging::console_line("[Upstream]", &format!("❌ {}", error.message));
@@ -2833,6 +2878,40 @@ async fn attempt_stateful(
                 .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
             Err(error)
         }
+    }
+}
+
+fn hold_outcome_route(outcome: ForwardOutcome, route: Option<PreparedRoute>, permit: Option<proxy_rotate::Permit>) -> ForwardOutcome {
+    match outcome {
+        ForwardOutcome::Stream { status, stream } => ForwardOutcome::Stream {
+            status, stream: Box::new(RouteHoldingStream { inner: stream, route, permit, finished: false }),
+        },
+        other => other,
+    }
+}
+
+struct RouteHoldingStream {
+    inner: Box<dyn futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + Unpin>,
+    route: Option<PreparedRoute>,
+    permit: Option<proxy_rotate::Permit>,
+    finished: bool,
+}
+impl futures::Stream for RouteHoldingStream {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+    fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.finished { return std::task::Poll::Ready(None); }
+        let next = std::pin::Pin::new(&mut this.inner).poll_next(cx);
+        if matches!(&next, std::task::Poll::Ready(Some(Err(_)))) {
+            if let Some(route) = this.route.as_ref() {
+                if let Some(lease) = route.lease.as_ref() { lease.retire(); }
+                proxy_rotate::note_failure(route, Duration::ZERO);
+            }
+        }
+        if matches!(&next, std::task::Poll::Ready(None | Some(Err(_)))) {
+            this.finished = true; this.permit.take(); this.route.take();
+        }
+        next
     }
 }
 
@@ -3005,17 +3084,22 @@ async fn send_or_cancel(
     network: &mut super::network_fallback::Fallback,
     telemetry: &crate::server::core::upstream::usage::RequestTelemetry,
 ) -> Result<reqwest::Response, super::request::UpstreamRequestError> {
+    // 观测上下文一路显式传到 execute 边界；这里不能提前记账，客户端构造、
+    // 请求 build、准入或取消都可能让本次调用根本没有发送。
     let Some(token) = telemetry.cancel_token() else {
-        return network.send().await;
+        return network.send(telemetry).await;
     };
     tokio::select! {
-        result = network.send() => result,
+        biased;
         _ = token.cancelled() => Err(super::request::UpstreamRequestError {
+            local: true,
+            capacity: false,
             message: cancellation::MANUAL_TERMINATED.to_string(),
             reason: cancellation::MANUAL_TERMINATED.to_string(),
             safe_to_retry: false,
             network_failure: false,
         }),
+        result = network.send(telemetry) => result,
     }
 }
 
@@ -3072,9 +3156,11 @@ async fn send_with_retry(
     telemetry: &std::sync::Arc<crate::server::core::upstream::usage::RequestTelemetry>,
     degraded: bool,
     images: Option<crate::server::core::providers::images::ImageResponseKind>,
-    network: Option<&crate::server::core::providers::policy::NetworkPolicy>,
+    network_policy: Option<&crate::server::core::providers::policy::NetworkPolicy>,
+    mut routes: Option<&mut RequestRoutes>,
 ) -> Result<super::images::ImageResponse, OutboundFailure> {
-    let mut network = super::network_fallback::Fallback::new(transport, if images.is_some() { None } else { network });
+    let network_policy = if images.is_some() { None } else { network_policy };
+    let mut network = super::network_fallback::Fallback::new(transport, network_policy);
     loop {
         // 手动终止：发送前先看令牌（退避睡眠 / 上一轮失败之后回到这里）。
         // 出口是 `cancelled_failure`，但调用方（attempt_queue）在分类动作之前
@@ -3104,6 +3190,21 @@ async fn send_with_retry(
                 if telemetry.is_cancelled() {
                     return Err(cancelled_failure());
                 }
+                if error.local { return Err(local_route_failure(error.to_gateway_error())); }
+                let route_relevant = routes.as_deref().is_some_and(|routes|
+                    proxy_rotate::should_rotate_on(&routes.config, None, &error.message));
+                if let (Some(routes), Some(route)) = (routes.as_deref_mut(), network.transport().prepared_route.as_ref()) {
+                    if routes.failure(route, None, &error.message, Duration::ZERO, images.is_none() || error.safe_to_retry, false) {
+                        let route = routes.prepare(telemetry).await.map_err(local_route_failure)?;
+                        let mut next = network.transport().clone();
+                        next.proxy = Some(route.proxy.clone());
+                        next.front_proxy = route.front.clone();
+                        next.prepared_route = Some(route);
+                        network = super::network_fallback::Fallback::new(&next, network_policy);
+                        telemetry.note_attempt_retry("轮询换出口重试：上游连接失败", None, 0);
+                        continue;
+                    }
+                }
                 if images.is_some() && !error.safe_to_retry {
                     telemetry.note_attempt_notice("生图请求可能已发送，未自动重发，以免重复消耗额度");
                     let gateway = super::images::output_error(format!(
@@ -3120,6 +3221,13 @@ async fn send_with_retry(
                 }
                 // 传输层失败（DNS/代理/连接）：按设置退避重发，吸收链路抖动；
                 // 次数用完才收敛成 502，与改造前的兜底一致
+                if route_relevant {
+                    let gateway = error.to_gateway_error();
+                    return Err(OutboundFailure {
+                        class: UpstreamErrorClass::Fatal { status: 502, message: gateway.message.clone(), upstream_code: None },
+                        error: gateway, stop: false, policy: Default::default(),
+                    });
+                }
                 if let Some(reason) = network.after_transport(&error).await {
                     telemetry.note_attempt_retry(&reason, None, 0);
                     continue;
@@ -3149,6 +3257,7 @@ async fn send_with_retry(
             }
         };
         if let Some(kind) = images.filter(|_| response.status().is_success()) {
+            if let Some(route) = network.transport().prepared_route.as_ref() { proxy_rotate::note_success(route); }
             match super::images::collect(response, kind, transport, telemetry).await {
                 Ok(body) => return Ok(super::images::ImageResponse::Complete(body)),
                 Err(failure) => {
@@ -3196,10 +3305,12 @@ async fn send_with_retry(
             policy: Default::default(),
         })?;
         if !is_error {
+            if let Some(route) = network.transport().prepared_route.as_ref() { proxy_rotate::note_success(route); }
             network.success();
             return Ok(super::images::ImageResponse::Live(response));
         }
         let status = response.status().as_u16();
+        let retry_headers = response.headers().clone();
         // 错误响应体的读取同样受「非流式响应超时」管（对应 OmniProxy
         // readBodyWithStallGuard 的用法之一）：上游接了错误响应却迟迟不吐完
         // 出错体时，不能让「读错误」把请求挂住 —— 读不出来就当上游没给细节，
@@ -3225,8 +3336,25 @@ async fn send_with_retry(
             && matches!(class, UpstreamErrorClass::Fatal { .. })
             && (status >= 500 || matches!(status, 408 | 409 | 425));
         let stop = policy.stop || uncertain_image || matches!(&decision, RetryDecision::Stop { .. });
+        let route_relevant = routes.as_deref().is_some_and(|routes|
+            proxy_rotate::should_rotate_on(&routes.config, Some(status), &detail.message));
+        if let (Some(routes), Some(route)) = (routes.as_deref_mut(), network.transport().prepared_route.as_ref()) {
+            if routes.failure(route, Some(status), &detail.message,
+                proxy_rotate::retry_after_delay(Some(&retry_headers), &detail.message),
+                !stop && !policy.suspend_account && policy.account_cooldown_until.is_none()
+                    && !direct_switch_status(i64::from(status)), false) {
+                let route = routes.prepare(telemetry).await.map_err(local_route_failure)?;
+                let mut next = network.transport().clone();
+                next.proxy = Some(route.proxy.clone());
+                next.front_proxy = route.front.clone();
+                next.prepared_route = Some(route);
+                network = super::network_fallback::Fallback::new(&next, network_policy);
+                telemetry.note_attempt_retry("轮询换出口重试：上游拒绝与当前出口有关", Some(i64::from(status)), 0);
+                continue;
+            }
+        }
         if let Some(reason) = network.after_status(status, &body,
-            !stop && !policy.suspend_account && policy.account_cooldown_until.is_none()
+            !route_relevant && !stop && !policy.suspend_account && policy.account_cooldown_until.is_none()
                 && matches!(class, UpstreamErrorClass::Fatal { .. })).await {
             telemetry.note_attempt_retry(&reason, Some(i64::from(status)), 0);
             continue;
@@ -3254,7 +3382,7 @@ async fn send_with_retry(
         // 上，直接换下一个账号继续试（见 `direct_switch_status` 与动作 3），
         // 换满仍失败才把错误给客户端。两处合起来才是「这个码直接换号」的
         // 完整语义。
-        let advice = if stop || policy.suspend_account || policy.account_cooldown_until.is_some()
+        let advice = if route_relevant || stop || policy.suspend_account || policy.account_cooldown_until.is_some()
             || (!degraded && matches!(class, UpstreamErrorClass::ContentBlocked { .. }))
             || direct_switch_status(i64::from(status))
         {
