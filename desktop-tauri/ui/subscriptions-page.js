@@ -9,7 +9,7 @@
   'use strict';
 
   const PAGE = 'subscriptions';
-  const state = { base: '', token: '', subs: [], busy: false, connected: false };
+  const state = { base: '', token: '', subs: [], busy: false, connected: false, stale: false };
   let section = null;
   let grid = null;
   let status = null;
@@ -131,6 +131,12 @@
     state.base = String(info.base || '').replace(/\/$/, '');
     state.token = info.token || '';
     state.connected = true;
+    try {
+      const health = await api('/api/health');
+      state.stale = !Array.isArray(health.features);
+    } catch {
+      state.stale = false;
+    }
   }
 
   async function load() {
@@ -439,7 +445,8 @@
       try {
         await connect();
         await load();
-        setStatus(`已自动连接本机订阅服务（${state.base}）`);
+        if (state.stale) setStatus('后台订阅服务版本过旧：当前只能查看/编辑基础订阅，请重启 Server 后使用同步全部、本地文件和节点明细', true);
+        else setStatus(`已自动连接本机订阅服务（${state.base}）`);
       } catch (error) {
         setStatus(`订阅服务不可用：${error.message}。确认启动的是 server 二进制，或设置 AGENT2API_SUBSCRIPTIONS_MANAGER 指向 extensions/subscriptions/web/server.mjs。`, true);
       }

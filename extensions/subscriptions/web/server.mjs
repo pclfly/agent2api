@@ -311,6 +311,8 @@ export function createServer(manager) {
       const { subscriptions } = manager.list();
       return send(200, {
         ok: true,
+        version: 2,
+        features: ['file', 'nodes', 'syncAll', 'lastError'],
         subscriptions: subscriptions.length,
         enabled: subscriptions.filter((sub) => sub.enabled).length,
         synced: subscriptions.filter((sub) => sub.lastSyncAt).length,
