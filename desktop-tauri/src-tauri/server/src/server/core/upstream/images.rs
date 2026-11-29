@@ -164,12 +164,7 @@ async fn collect_body(
                 // 有的家把本次消耗的积分 / 点数**直接放在响应顶层**（不在 usage 里）：
                 // Loomy 生图的 `points_consumed` 就是实测形态。按 credit 单键补报一次，
                 // 让它进报表的积分列而不是被当成 token。
-                if let Some(credit) = payload
-                    .as_object()
-                    .and_then(|object| super::usage::credit_from_object(object))
-                {
-                    telemetry.report_usage(&json!({ "credit": credit }));
-                }
+                telemetry.report_top_level_credit(&payload);
                 return Ok(payload);
             }
             return Err(failure_from(&payload, status));
@@ -709,8 +704,10 @@ fn workbuddy_body(
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty())
         .ok_or_else(|| failure_from(payload, http_status))?;
-    if let Some(credit) = envelope.and_then(|data| data.pointer("/usage/credit")) {
-        telemetry.report_usage(&json!({ "credit": credit.clone() }));
+    if let Some(usage) = envelope.and_then(|data| data.get("usage")).and_then(Value::as_object)
+        .filter(|object| object.contains_key("credit")) {
+        // Read only the original credit key as before, but don't discard contradictory unit evidence.
+        telemetry.report_usage_with_credit(&json!({}), super::usage::credit_field(usage, "credit", None));
     }
     Ok(json!({
         "created": crate::server::logging::now_ms() / 1000,
@@ -750,4 +747,22 @@ fn failure_from(payload: &Value, http_status: u16) -> ImageFailure {
 
 pub(super) fn output_error(message: impl Into<String>) -> GatewayError {
     GatewayError::with_status(502, message).with_code("image_generation_error")
+}
+
+#[cfg(test)]
+mod host_credit_image_tests {
+    use super::*;
+
+    #[test]
+    fn host_credit_image_envelope_does_not_discard_unit_evidence() {
+        let telemetry = Arc::new(RequestTelemetry::new());
+        for (value, source) in [(json!({"credit": 0.25, "cost": 9}), "reported"),
+            (json!({"credit": 0.25, "unit": "other", "input_tokens": 7}), "")] {
+            let payload = json!({"data": {"data": [{"fixture": true}], "usage": value}});
+            assert!(workbuddy_body(&payload, 200, &telemetry).is_ok());
+            let s = telemetry.snapshot();
+            let r = s.credit.unwrap();
+            assert_eq!((r.amount, r.source.as_str(), s.total_tokens), (0.25, source, 0));
+        }
+    }
 }

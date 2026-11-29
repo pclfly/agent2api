@@ -1,0 +1,69 @@
+{
+  "day": "2026-11-29",
+  "now": 1795900000000,
+  "maxBillAgeMs": 3600000,
+  "accounts": [
+    {
+      "accountId": "acct-a",
+      "provider": "workbuddy",
+      "usage": {
+        "requests": 10,
+        "successful": 9,
+        "tokens": 1000,
+        "costUsd": 0.5,
+        "unpricedRequests": 1,
+        "observedAt": 1795899940000
+      }
+    },
+    {
+      "accountId": "acct-b",
+      "provider": "minimax",
+      "usage": {
+        "requests": 4,
+        "successful": 4,
+        "tokens": 320,
+        "costUsd": null,
+        "unpricedRequests": 4,
+        "observedAt": 1795899940000
+      }
+    },
+    {
+      "accountId": "acct-c",
+      "provider": "opencode",
+      "usage": {
+        "requests": 2,
+        "successful": 2,
+        "tokens": 90,
+        "costUsd": 0.25,
+        "unpricedRequests": 0,
+        "observedAt": 1795640800000
+      }
+    }
+  ],
+  "bills": [
+    {
+      "accountId": "acct-a",
+      "provider": "workbuddy",
+      "day": "2026-11-29",
+      "currency": "USD",
+      "amount": 2.0,
+      "requests": 10,
+      "tokens": null,
+      "observedAt": 1795899940000,
+      "complete": true,
+      "scope": "account"
+    },
+    {
+      "accountId": "acct-b",
+      "provider": "minimax",
+      "day": "2026-11-29",
+      "currency": "CNY",
+      "amount": 14.0,
+      "requests": null,
+      "tokens": null,
+      "observedAt": 1795899940000,
+      "complete": true,
+      "scope": "account"
+    }
+  ]
+}

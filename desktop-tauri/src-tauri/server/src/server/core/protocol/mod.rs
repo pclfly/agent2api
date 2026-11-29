@@ -27,6 +27,11 @@
 //! 不做网络、不碰文件、不认识 axum（纯函数 + 状态机，便于单独推演）。
 
 pub mod anthropic;
+// B 档协议 converter：实体在仓库 custom/protocol/，官方只留路径声明。
+#[path = "../../../../custom/protocol/bedrock_outbound.rs"]
+pub mod bedrock_outbound;
+#[path = "../../../../custom/protocol/vertex_outbound.rs"]
+pub mod vertex_outbound;
 pub mod anthropic_outbound;
 pub mod anthropic_thinking;
 pub mod antigravity_signature_cache;

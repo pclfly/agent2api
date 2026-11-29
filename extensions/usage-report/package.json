@@ -1,0 +1,8 @@
+{
+  "name": "agent2api-usage-report",
+  "private": true,
+  "type": "commonjs",
+  "description": "Agent2API 请求用量脱敏汇总（本机 GET 或离线 stdin）",
+  "scripts": { "test": "node --test test/report.test.js" },
+  "engines": { "node": ">=18.2" }
+}

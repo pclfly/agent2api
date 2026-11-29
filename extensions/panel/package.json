@@ -1,0 +1,8 @@
+{
+  "name": "agent2api-panel",
+  "private": true,
+  "type": "module",
+  "description": "Agent2API 独立只读请求面板（零宿主改动）",
+  "scripts": { "test": "node --test test/panel.test.mjs" },
+  "engines": { "node": ">=18.2" }
+}

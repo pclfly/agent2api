@@ -152,6 +152,9 @@ mod shutdown;
 pub use shutdown::ServerHandle;
 mod panel_captcha;
 pub mod request_stats;
+// 路由接缝：新增实现全部在仓库 `custom/route_seam/`，这里只有一行路径引用。
+#[path = "../../custom/route_seam/mod.rs"]
+pub(crate) mod route_seam;
 mod static_files;
 pub use static_files::EmbeddedUiAssets;
 

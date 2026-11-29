@@ -277,7 +277,7 @@ fn stream_error(error: io::Error) -> GatewayError {
 #[derive(Default)]
 struct Observer {
     tokens: TokenUsage,
-    credit: Option<Value>,
+    credit: Option<super::usage::CreditReading>,
 }
 
 impl Observer {
@@ -298,8 +298,10 @@ impl Observer {
                     next.total = None;
                 }
                 self.tokens.absorb(next);
-                if let Some(credit) = usage.as_object().and_then(super::usage::credit_from_object) {
-                    self.credit = Some(Value::from(credit));
+                if let Some(credit) = usage.as_object().and_then(|object| {
+                    super::usage::credit_from_object(object, telemetry.usage_provider().as_deref())
+                }) {
+                    self.credit = Some(credit);
                 }
                 let mut tokens = self.tokens;
                 if protocol == WireProtocol::Anthropic {
@@ -313,10 +315,7 @@ impl Observer {
                 }
                 let mut reported = json!({});
                 tokens.write_chat(&mut reported);
-                if let Some(credit) = &self.credit {
-                    reported["credit"] = credit.clone();
-                }
-                telemetry.report_usage(&reported);
+                telemetry.report_usage_with_credit(&reported, self.credit);
             }
         }
         let error = event

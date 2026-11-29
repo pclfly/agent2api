@@ -1,0 +1,8 @@
+{
+  "name": "agent2api-route-sidecar",
+  "private": true,
+  "type": "module",
+  "description": "Agent2API 路由候选 sidecar 参考实现（优先级错开、主备去重、临时槽位）",
+  "scripts": { "test": "node --test" },
+  "engines": { "node": ">=18.2" }
+}

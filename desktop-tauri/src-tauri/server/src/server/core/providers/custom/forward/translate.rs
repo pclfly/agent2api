@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::server::core::protocol::{anthropic_outbound, responses_outbound};
+use crate::server::core::protocol::{anthropic_outbound, bedrock_outbound, responses_outbound, vertex_outbound};
 use crate::server::core::upstream::usage::RequestTelemetry;
 
 use super::OutboundKind;
@@ -16,6 +16,8 @@ pub(super) struct ProtocolTranslateStream {
 enum TranslateMachine {
     Responses(responses_outbound::ChatFromResponsesStream),
     Anthropic(anthropic_outbound::ChatFromAnthropicStream),
+    Bedrock(bedrock_outbound::ChatFromBedrockStream),
+    Vertex(vertex_outbound::ChatFromVertexStream),
 }
 
 impl TranslateMachine {
@@ -23,6 +25,8 @@ impl TranslateMachine {
         match self {
             Self::Responses(machine) => machine.push(chunk),
             Self::Anthropic(machine) => machine.push(chunk),
+            Self::Bedrock(machine) => machine.push(chunk),
+            Self::Vertex(machine) => machine.push(chunk),
         }
     }
 
@@ -30,6 +34,8 @@ impl TranslateMachine {
         match self {
             Self::Responses(machine) => machine.finish(),
             Self::Anthropic(machine) => machine.finish(),
+            Self::Bedrock(machine) => machine.finish(),
+            Self::Vertex(machine) => machine.finish(),
         }
     }
 }
@@ -65,6 +71,12 @@ impl ProtocolTranslateStream {
                 ),
                 OutboundKind::Anthropic => TranslateMachine::Anthropic(
                     anthropic_outbound::ChatFromAnthropicStream::new(model),
+                ),
+                OutboundKind::Bedrock => TranslateMachine::Bedrock(
+                    bedrock_outbound::ChatFromBedrockStream::new(model),
+                ),
+                OutboundKind::Vertex => TranslateMachine::Vertex(
+                    vertex_outbound::ChatFromVertexStream::new(model),
                 ),
             },
             pending: std::collections::VecDeque::new(),

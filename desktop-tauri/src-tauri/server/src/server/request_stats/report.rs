@@ -734,6 +734,7 @@ pub(super) fn list_entry_json(
     object.insert("cacheCreationTokens".into(), json!(row.cache_creation_tokens));
     object.insert("cacheCreation1hTokens".into(), json!(row.cache_creation_1h_tokens));
     object.insert("credit".into(), json!(row.credit));
+    object.insert("creditSource".into(), json!(row.credit_source));
     object.insert("costUsd".into(), json!(cost_usd));
     object.insert("costPriced".into(), Value::Bool(priced));
     object.insert("priceSource".into(), json!(price_source));

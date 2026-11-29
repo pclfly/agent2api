@@ -37,6 +37,7 @@ pub(super) fn finish_stale(conn: &Connection, cutoff: i64, now: i64) -> rusqlite
         entry.cache_creation_tokens = 0;
         entry.cache_creation_1h_tokens = 0;
         entry.credit = None;
+        entry.credit_source.clear();
         entry.cost_usd = None;
         add_to_daily(conn, entry)?;
     }
@@ -70,6 +71,7 @@ impl RequestStats {
                 entry.cache_creation_tokens = 0;
                 entry.cache_creation_1h_tokens = 0;
                 entry.credit = None;
+                entry.credit_source.clear();
                 entry.cost_usd = None;
                 add_to_daily(&tx, entry)?;
             }

@@ -52,6 +52,8 @@ pub(super) fn stored_privacy_hits(list: &[usage::PrivacyHit]) -> Vec<PrivacyHit>
 }
 
 pub fn record_entry(context: &RecordContext, fallback_error: Option<String>) {
+    // 路由接缝的租约在请求终态释放；未启用时是空操作。
+    crate::server::route_seam::finish(&context.telemetry.id());
     crate::server::core::blocking::in_place(|| persist(context, fallback_error));
 }
 
@@ -100,7 +102,7 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
     entry.cache_read_tokens = snapshot.cache_read_tokens;
     entry.cache_creation_tokens = snapshot.cache_creation_tokens;
     entry.cache_creation_1h_tokens = snapshot.cache_creation_1h_tokens;
-    entry.credit = snapshot.credit;
+    entry.set_reported_credit(snapshot.credit);
 
     // 限额沿用上游实际消耗，不能改用失败清零后的报表读数。
     let account = entry.account_id.clone();

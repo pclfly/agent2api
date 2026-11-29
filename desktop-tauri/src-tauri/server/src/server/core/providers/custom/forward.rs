@@ -70,6 +70,8 @@ pub(crate) async fn forward(
         custom_providers::PROTOCOL_CHAT_COMPLETIONS => None,
         custom_providers::PROTOCOL_RESPONSES => Some(OutboundKind::Responses),
         custom_providers::PROTOCOL_ANTHROPIC => Some(OutboundKind::Anthropic),
+        custom_providers::PROTOCOL_BEDROCK => Some(OutboundKind::Bedrock),
+        custom_providers::PROTOCOL_VERTEX => Some(OutboundKind::Vertex),
         other => {
             return Err(GatewayError::with_status(
                 400,
@@ -288,6 +290,10 @@ enum OutboundKind {
     Responses,
     /// Anthropic Messages（`POST {base}/v1/messages`）
     Anthropic,
+    /// AWS Bedrock Converse（SigV4，EventStream 二进制帧）
+    Bedrock,
+    /// Vertex Gemini（`POST {base}/{model}:streamGenerateContent?alt=sse`）
+    Vertex,
 }
 
 impl OutboundKind {
@@ -296,6 +302,8 @@ impl OutboundKind {
         match self {
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
+            Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
         }
     }
 }
@@ -551,10 +559,96 @@ async fn forward_translated(
                 crate::server::core::user_agent::override_value(provider_id, user_agent));
             (url, headers, payload)
         }
+        OutboundKind::Bedrock => {
+            // ① 模型名进 URL 路径；② SigV4 覆盖 method/path/头/body 哈希，
+            // 必须在 payload 定稿后签名；③ region 取凭证第三段。
+            let (access_key, secret_key, region) =
+                crate::server::core::protocol::bedrock_outbound::split_credentials(api_key)
+                    .map_err(|message| GatewayError::with_status(400, message))?;
+            let base = base_url.trim_end_matches('/');
+            let endpoint = if base.is_empty() {
+                format!("https://bedrock-runtime.{region}.amazonaws.com")
+            } else {
+                base.to_string()
+            };
+            let payload = crate::server::core::protocol::bedrock_outbound::bedrock_request_from_chat(
+                &outbound_chat,
+                &wire_model,
+            )
+            .map_err(|message| GatewayError::with_status(400, message))?;
+            let payload_text = serde_json::to_string(&payload).map_err(|error| {
+                GatewayError::with_status(500, format!("请求体序列化失败: {error}"))
+            })?;
+            let (request_segment, canonical_segment) =
+                crate::server::core::protocol::bedrock_outbound::model_path_segments(&wire_model);
+            let host = endpoint
+                .split("://")
+                .nth(1)
+                .unwrap_or(&endpoint)
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let (amz_date, date_stamp) =
+                crate::server::core::protocol::bedrock_outbound::amz_timestamps();
+            let signed = crate::server::core::protocol::bedrock_outbound::sign_request(
+                "POST",
+                &host,
+                &format!("/model/{canonical_segment}/converse-stream"),
+                "",
+                &payload_text,
+                Some("application/json"),
+                &access_key,
+                &secret_key,
+                &region,
+                &amz_date,
+                &date_stamp,
+            );
+            let url = format!("{endpoint}/model/{request_segment}/converse-stream");
+            let headers = vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("X-Amz-Date".to_string(), signed.amz_date),
+                ("Authorization".to_string(), signed.authorization),
+            ];
+            (url, headers, payload)
+        }
+        OutboundKind::Vertex => {
+            // 模型名进 URL 路径；Key 可空表示交由出网代理注入，此时不发凭证头。
+            let upstream_key = {
+                let trimmed = api_key.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_string()
+                } else {
+                    quirks
+                        .headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("x-goog-api-key"))
+                        .map(|(_, value)| value.trim().to_string())
+                        .unwrap_or_default()
+                }
+            };
+            let (url, _action) = crate::server::core::protocol::vertex_outbound::vertex_endpoint(
+                base_url,
+                &wire_model,
+                true,
+            );
+            let headers = crate::server::core::protocol::vertex_outbound::vertex_headers(
+                &upstream_key,
+                &quirks.headers,
+            );
+            let payload =
+                crate::server::core::protocol::vertex_outbound::vertex_request_from_chat(
+                    &outbound_chat,
+                    &wire_model,
+                )
+                .map_err(|message| GatewayError::with_status(400, message))?;
+            (url, headers, payload)
+        }
     };
     let level = match kind {
         OutboundKind::Anthropic => crate::server::core::protocol::anthropic_thinking::effort(&payload),
         OutboundKind::Responses => payload.pointer("/reasoning/effort").and_then(Value::as_str).map(str::to_string),
+        OutboundKind::Bedrock | OutboundKind::Vertex => None,
     };
     telemetry.note_upstream_reasoning(level);
     if let Some(capture) = telemetry.capture() {

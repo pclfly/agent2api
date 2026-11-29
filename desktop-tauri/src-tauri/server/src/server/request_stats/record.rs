@@ -26,6 +26,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::server::core::upstream::usage::{CreditReading, CreditSource};
 use super::source::{ApiKeyAccum, ClientAccum, RequestSource, SOURCE_STATS_VERSION};
 
 /// `request_raw` 的留存条数上限；正文完整保存，仅淘汰最旧的记录。
@@ -86,7 +87,7 @@ pub struct RequestEntry {
     pub total_tokens: i64,
     #[serde(rename = "cacheReadTokens", default)]
     pub cache_read_tokens: i64,
-    /// 上游按请求上报的**积分消耗**（例如 WorkBuddy 的 `usage.credit`）。
+    /// 上游按请求上报的原始计费数值，单位见 `credit_source`；独立于价表 `cost_usd`。
     ///
     /// 与 token 四列的差别：这是**计费读数**而不是整数计数，可以为小数
     /// （实测 WorkBuddy 在 0.03～0.31 之间），所以存储成可空的 REAL。
@@ -94,6 +95,9 @@ pub struct RequestEntry {
     /// 与「上报了 0」是两件事 —— 前端对前者显示「—」，对后者显示「0」。
     #[serde(rename = "credit", default)]
     pub credit: Option<f64>,
+    /// `reported` = 原生积分，`cost` = 上游实报 USD，空串 = 未知；原样保留旧标记。
+    #[serde(rename = "creditSource", default)]
+    pub credit_source: String,
     /// 实际承载本次请求的 provider id（架构文档 §3.6）。
     ///
     /// ── 为什么是 `String` + 空串而不是 `Option<String>` ─────────
@@ -434,6 +438,7 @@ impl RequestEntry {
         copy.cache_creation_tokens = 0;
         copy.cache_creation_1h_tokens = 0;
         copy.credit = None;
+        copy.credit_source.clear();
         copy.cost_usd = None;
         copy
     }
@@ -475,6 +480,7 @@ pub struct NewRequestEntry {
     /// 上游按请求上报的积分消耗（可空：`None` = 没上报，不是 0；见
     /// `RequestEntry::credit`）
     pub credit: Option<f64>,
+    credit_source: CreditSource,
     /// 实际承载本次请求的 provider id（Agent2API 改造 W2b-T3 新增填入，
     /// W4 接上持久化：见 `normalize` 末尾的透传）。
     ///
@@ -533,6 +539,7 @@ impl NewRequestEntry {
             cache_creation_tokens: 0,
             cache_creation_1h_tokens: 0,
             credit: None,
+            credit_source: CreditSource::Unknown,
             provider: None,
             client_model: String::new(),
             upstream_model: String::new(),
@@ -557,6 +564,11 @@ impl NewRequestEntry {
             client_protocol: String::new(),
             upstream_protocol: String::new(),
         }
+    }
+
+    pub(crate) fn set_reported_credit(&mut self, reading: Option<CreditReading>) {
+        self.credit = reading.map(|r| r.amount);
+        self.credit_source = reading.map(|r| r.source).unwrap_or_default();
     }
 
     /// 归一化成可入库的条目。
@@ -636,6 +648,7 @@ impl NewRequestEntry {
             total_tokens: token(self.total_tokens),
             cache_read_tokens: token(self.cache_read_tokens),
             credit,
+            credit_source: credit.map_or("", |_| self.credit_source.as_str()).to_string(),
             provider,
             // 双名透传（trim 的理由与 provider 相同：空白不该造出一个
             // 「看起来不同的名字」）；空串语义 = 没有点名 / 没有发出去
@@ -1019,6 +1032,7 @@ pub(super) struct RequestListRow {
     pub api_key_name: String,
     pub api_key_source: String,
     pub credit: Option<f64>,
+    pub credit_source: String,
     pub has_route: bool,
     pub vision_mode: String,
     pub has_sensitive_hits: bool,

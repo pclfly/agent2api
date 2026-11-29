@@ -348,6 +348,16 @@ fn verdict_of(
     }
 }
 
+// Bind the provider to each round, not the last provider seen by the request.
+// Native credits from different providers need not denote the same unit.
+type RoundUsage = (usage::UsageTokens, Option<String>);
+
+fn round_usage(telemetry: &usage::RequestTelemetry, value: Option<&Value>) -> RoundUsage {
+    let provider = telemetry.usage_provider();
+    let tokens = value.and_then(|v| usage::extract_usage_for_provider(v, provider.as_deref())).unwrap_or_default();
+    (tokens, provider)
+}
+
 /// 多轮 usage 的合并（口径见模块头「代价」条）。
 ///
 /// token 四项与积分消耗**全部求和**：续写的每一轮都是一次真实的上游往返，
@@ -365,18 +375,27 @@ fn verdict_of(
 /// 求和走 [`usage::UsageTokens`]（而不是把两份 usage JSON 相加）是有意的：别名表
 /// 与「第一个正数」的口径只有一份（`usage::extract_usage`），这里再造一份就等于
 /// 允许两边的字段认知分叉。
-pub fn sum_tokens(rounds: &[usage::UsageTokens]) -> usage::UsageTokens {
-    rounds.iter().fold(usage::UsageTokens::default(), |mut acc, round| {
+fn sum_tokens(rounds: &[RoundUsage]) -> usage::UsageTokens {
+    use usage::{CreditReading, CreditSource};
+    let mut acc = usage::UsageTokens::default();
+    let first_provider = rounds.first().and_then(|(_, p)| p.as_deref());
+    let mut source = rounds.first().and_then(|(r, _)| r.credit).map(|r| r.source).unwrap_or_default();
+    for (round, provider) in rounds {
         acc.prompt += round.prompt;
         acc.completion += round.completion;
         acc.total += round.total;
         acc.cache_read += round.cache_read;
-        acc.credit = match (acc.credit, round.credit) {
-            (None, None) => None,
-            (left, right) => Some(left.unwrap_or(0.0) + right.unwrap_or(0.0)),
-        };
-        acc
-    })
+        // Keep the legacy sum. A partial or mixed sum has no verified request unit.
+        if round.credit.map(|r| r.source) != Some(source) || (source == CreditSource::Native
+            && (first_provider.is_none() || provider.as_deref() != first_provider)) {
+            source = CreditSource::Unknown;
+        }
+        if let Some(reading) = round.credit {
+            acc.credit.get_or_insert(CreditReading { amount: 0.0, source }).amount += reading.amount;
+        }
+    }
+    if let Some(r) = &mut acc.credit { r.source = source; }
+    acc
 }
 
 /// 合并后的 token 数 → 一份规范 OpenAI 形状的 usage 对象。
@@ -395,16 +414,9 @@ pub fn usage_json(tokens: &usage::UsageTokens) -> Value {
     // 积分只在真有读数时写：拼出 `"credit": null` 会让下游误以为这一家
     // 「报了一个没有值」，而缺键与 null 在 `extract_usage` 里本来就等价。
     if let (Some(credit), Some(object)) = (tokens.credit, value.as_object_mut()) {
-        object.insert("credit".to_string(), json!(credit));
+        object.insert("credit".to_string(), json!(credit.amount));
     }
     value
-}
-
-/// 从一份 chat 完成体里取 token 数（缺失 / 非对象都按全 0，与单轮口径一致）。
-pub fn tokens_of_completion(body: &Value) -> usage::UsageTokens {
-    body.get("usage")
-        .and_then(usage::extract_usage)
-        .unwrap_or_default()
 }
 
 /// ``` 围栏数量为奇数（参考实现 `_unclosed_code_fence`）。
@@ -610,14 +622,6 @@ impl TurnAccumulator {
     pub fn saw_error(&self) -> bool {
         self.saw_error
     }
-
-    /// 本轮的 token 数（没有 usage 帧时全 0 —— 与单轮口径一致：宁可不记也不猜）。
-    pub fn tokens(&self) -> usage::UsageTokens {
-        self.usage
-            .as_ref()
-            .and_then(usage::extract_usage)
-            .unwrap_or_default()
-    }
 }
 
 /// 这一帧是不是 `[DONE]` 哨兵。
@@ -720,7 +724,7 @@ impl Continuation {
         let mut body = first;
         let mut texts: Vec<String> = Vec::new();
         let mut reasonings: Vec<String> = Vec::new();
-        let mut tokens: Vec<usage::UsageTokens> = Vec::new();
+        let mut tokens: Vec<RoundUsage> = Vec::new();
         let mut cache_creation: Option<i64> = None;
         // 逐轮累加的工作体（第 3 轮的 messages 里要带第 1、2 轮各自的半截答案，
         // 而不是只带最后那一轮 —— 否则模型会把它自己写过的第一段忘掉）
@@ -749,7 +753,7 @@ impl Continuation {
             // 复读闸的作用是「不再打第四轮」，不是「把第三轮抹掉」。
             texts.push(parts.text.clone());
             reasonings.push(parts.reasoning.clone());
-            tokens.push(tokens_of_completion(&body));
+            tokens.push(round_usage(&self.telemetry, body.get("usage")));
             if let Some(count) = body.get("usage")
                 .and_then(crate::server::core::protocol::usage::TokenUsage::from_chat)
                 .and_then(|tokens| tokens.cache_creation)
@@ -788,7 +792,7 @@ impl Continuation {
         if let Some(count) = cache_creation {
             merged_usage["cache_creation_input_tokens"] = json!(count);
         }
-        self.telemetry.report_usage(&merged_usage);
+        self.telemetry.report_usage_with_credit(&merged_usage, merged.credit);
         if let Some(usage_object) = body.as_object_mut() {
             usage_object.insert("usage".to_string(), merged_usage);
         }
@@ -834,7 +838,7 @@ impl Continuation {
         crate::spawn_task(async move {
             let mut current = first;
             let mut texts: Vec<String> = Vec::new();
-            let mut tokens: Vec<usage::UsageTokens> = Vec::new();
+            let mut tokens: Vec<RoundUsage> = Vec::new();
             // 客户端已经看到的整体（判据读它，理由见 [`verdict_of`]）
             let mut joined = String::new();
             let mut thinking = String::new();
@@ -891,7 +895,7 @@ impl Continuation {
                     return;
                 }
                 let parts = accumulator.parts().clone();
-                tokens.push(accumulator.tokens());
+                tokens.push(round_usage(&telemetry, accumulator.usage.as_ref()));
                 let repeat = texts
                     .last()
                     .is_some_and(|previous| is_repeat(previous, &parts.text));
@@ -979,7 +983,8 @@ impl Continuation {
                 break;
             }
             if texts.len() > 1 {
-                telemetry.report_usage(&usage_json(&sum_tokens(&tokens)));
+                let merged = sum_tokens(&tokens);
+                telemetry.report_usage_with_credit(&usage_json(&merged), merged.credit);
             }
         });
         Box::new(ReceiverStream::new(receiver))
@@ -1351,19 +1356,21 @@ mod truncation_criteria {
         let mut acc = TurnAccumulator::default();
         acc.push_frame(&frame(json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})));
         acc.push_frame(&frame(json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 9, "total_tokens": 19}})));
-        let round = acc.tokens();
+        let (round, _) = round_usage(&usage::RequestTelemetry::new(), acc.usage.as_ref());
         assert_eq!(9, round.completion, "同一轮里后到的 usage 是最终值");
 
+        let telemetry = usage::RequestTelemetry::new();
+        telemetry.note_attempt(None, "", "fixture");
         let rounds = [
-            usage::UsageTokens { prompt: 10, completion: 9, total: 19, cache_read: 4, cache_creation: 0, cache_creation_1h: 0, credit: Some(0.25) },
-            usage::UsageTokens { prompt: 20, completion: 5, total: 25, cache_read: 0, cache_creation: 0, cache_creation_1h: 0, credit: Some(0.5) },
+            round_usage(&telemetry, Some(&json!({"prompt_tokens": 10, "completion_tokens": 9, "cache_read_tokens": 4, "credit": 0.25}))),
+            round_usage(&telemetry, Some(&json!({"prompt_tokens": 20, "completion_tokens": 5, "credit": 0.5}))),
         ];
         let merged = sum_tokens(&rounds);
         assert_eq!(30, merged.prompt, "每轮的 prompt 都含全部历史，真实成本按轮求和");
         assert_eq!(14, merged.completion);
         assert_eq!(44, merged.total);
         assert_eq!(4, merged.cache_read);
-        assert_eq!(Some(0.75), merged.credit, "积分也是逐轮扣的，跨轮按和计");
+        assert_eq!(Some(0.75), merged.credit.map(|r| r.amount), "积分也是逐轮扣的，跨轮按和计");
         let json = usage_json(&merged);
         assert_eq!(merged, usage::extract_usage(&json).unwrap(), "合并值必须能被提取侧读回来");
     }
@@ -1374,5 +1381,36 @@ mod truncation_criteria {
         assert_eq!("abc", join_text(&["ab".to_string(), "c".to_string()]));
         assert_eq!("x", join_text(&["x".to_string()]));
         assert_eq!("", join_text(&[]));
+    }
+}
+
+#[cfg(test)]
+mod host_credit_round_tests {
+    use super::*;
+
+    #[test]
+    fn host_credit_round_sum_keeps_wire_numbers_but_labels_only_complete_compatible_units() {
+        let t = usage::RequestTelemetry::new();
+        for (left_provider, left, right_provider, right, expected, source) in [
+            ("a", json!({"credit":1}), "a", json!({"points_used":2}), Some(3.0), "reported"),
+            ("a", json!({"credit":1}), "b", json!({"credit":2}), Some(3.0), ""),
+            ("cline", json!({"cost":1}), "b", json!({"cost":2,"currency":"USD"}), Some(3.0), "cost"),
+            ("a", json!({"credit":1}), "cline", json!({"cost":2}), Some(3.0), ""),
+            ("a", json!({}), "a", json!({"credit":1}), Some(1.0), ""),
+            ("a", json!({"credit":1}), "a", json!({}), Some(1.0), ""),
+            ("a", json!({}), "a", json!({}), None, ""),
+        ] {
+            t.note_attempt(None, "", left_provider);
+            let first = round_usage(&t, Some(&left));
+            t.note_attempt(None, "", right_provider);
+            let merged = sum_tokens(&[first, round_usage(&t, Some(&right))]);
+            let wire = usage_json(&merged);
+            assert_eq!(wire.get("credit").and_then(Value::as_f64), expected);
+            assert!(wire.get("creditSource").is_none());
+            t.report_usage_with_credit(&wire, merged.credit);
+            let r = t.snapshot().credit;
+            assert_eq!(r.map(|r| r.amount), expected);
+            assert_eq!(r.map_or("", |r| r.source.as_str()), source);
+        }
     }
 }

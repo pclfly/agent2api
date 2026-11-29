@@ -25,7 +25,7 @@ pub(super) fn persist(context: &RecordContext) {
         entry.completion_tokens = snapshot.completion_tokens;
         entry.total_tokens = snapshot.total_tokens;
         entry.cache_read_tokens = snapshot.cache_read_tokens;
-        entry.credit = snapshot.credit;
+        entry.set_reported_credit(snapshot.credit);
         entry.attempt_details = stored_attempt_details(&snapshot.attempts_detail);
         entry.sensitive_hits = stored_sensitive_hits(&snapshot.sensitive_hits);
         entry.privacy_hits = stored_privacy_hits(&snapshot.privacy_hits);

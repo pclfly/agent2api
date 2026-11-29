@@ -1,0 +1,10 @@
+{
+  "success": true,
+  "data": {
+    "entries": [
+      { "rowId": 2, "id": "example-2", "ts": 112, "provider": "workbuddy", "status": 200, "error": null, "isTest": false, "credit": 1.5, "costUsd": 0.0002, "costPriced": true, "totalTokens": 240 },
+      { "rowId": 1, "id": "example-1", "ts": 105, "provider": "workbuddy", "status": 200, "error": null, "isTest": false, "credit": 0, "costUsd": null, "costPriced": false, "totalTokens": 0 }
+    ],
+    "total": 2, "matched": 2, "running": 0, "currency": "USD", "exchangeRate": 1
+  }
+}

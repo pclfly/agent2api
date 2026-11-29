@@ -1,0 +1,8 @@
+{
+  "name": "agent2api-usage-overlay",
+  "private": true,
+  "type": "commonjs",
+  "description": "Agent2API 今日用量账单叠加（只读受保护 API，零官方源码改动）",
+  "scripts": { "test": "node --test test/overlay.test.js" },
+  "engines": { "node": ">=18.2" }
+}

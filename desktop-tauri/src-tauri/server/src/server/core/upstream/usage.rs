@@ -42,9 +42,13 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 mod attempt;
+// 本地新增代码住在仓库的 `custom/`（官方路径之外），这里只留一行路径引用。
+// 上游改动 `usage.rs` 时不会与这份文件冲突；文件移动只需改这一行。
+#[path = "../../../../custom/upstream/usage/credit.rs"]
+mod credit;
 mod vision;
 mod model_key;
 mod prompt;
@@ -54,15 +58,14 @@ pub use attempt::{
     MAX_ATTEMPT_ACCOUNT_CHARS, MAX_ATTEMPT_RETRY_REASON_CHARS, MAX_ATTEMPT_NOTICE_CHARS,
 };
 
+pub(super) use credit::{credit_field, credit_from_object};
+pub use credit::{CreditReading, CreditSource};
+
 use crate::server::logging;
 
 /// 一次上报的用量（四种 token 计数 + 可选的积分消耗，字段名对应存储契约）。
 ///
-/// 四类 token 是整数计数；`credit` 是**计费读数**（上游按请求计价的家才给，
-/// 例如 WorkBuddy 的 `usage.credit`），可以为小数，因此单独用 `Option<f64>`
-/// 表达 —— `None` = 这一家没上报，与「上报了 0」是两件事。
-///
-/// 只有这几槽是因为存储契约只有这几列（见模块头部「为什么不设 cache_write」那条）。
+/// Token 为整数；请求计费读数必须保留原始数值及其来源（没有读数不等于零）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UsageTokens {
     pub prompt: i64,
@@ -71,35 +74,8 @@ pub struct UsageTokens {
     pub cache_read: i64,
     pub cache_creation: i64,
     pub cache_creation_1h: i64,
-    pub credit: Option<f64>,
+    pub credit: Option<CreditReading>,
 }
-
-/// 「积分消耗」的别名表（顺序即优先序）。
-///
-/// WorkBuddy 的 `usage.credit` 是已实测的一手形态；其余是兼容实现常见的
-/// 下划线 / 驼峰写法。`points_*` 一组来自 Loomy 生图的 `points_consumed`
-/// （同样是实测形态），也一并认，好让「上游把积分叫 points」的家不需要再改表。
-/// 末尾的 `cost` 来自 Cline 的 `usage.cost`：它是**美元成本**而不是积分，
-/// 按「积分列就是计费读数」的产品口径与积分共用一列（排在最后，同时存在时
-/// 仍优先取 credit）。与 token 的别名表同一条规矩：取**第一个正数**，避免
-/// 某个恒 0 的别名把真值挡在后面；一个别名都没有时才返回 None。
-const CREDIT_KEYS: &[&str] = &[
-    "credit",
-    "credits",
-    "credit_used",
-    "creditUsed",
-    "credits_used",
-    "creditsUsed",
-    "credit_cost",
-    "creditCost",
-    "credit_consumed",
-    "creditConsumed",
-    "points_consumed",
-    "pointsConsumed",
-    "points_used",
-    "pointsUsed",
-    "cost",
-];
 
 /// 从 usage 对象里提取 token 数（字段名兼容与「第一个正数」口径见模块头部）。
 ///
@@ -107,6 +83,17 @@ const CREDIT_KEYS: &[&str] = &[
 /// 对象内单个字段缺失**或为非正数**按「这项没说话」处理，交给别名表的下一项；
 /// 全部落空才按 0 算。`total` 的兜底是 prompt + completion。
 pub fn extract_usage(usage: &Value) -> Option<UsageTokens> {
+    extract_usage_for_provider(usage, None)
+}
+
+pub(super) fn extract_usage_for_provider(usage: &Value, provider: Option<&str>) -> Option<UsageTokens> {
+    let credit = usage.as_object().and_then(|object| credit_from_object(object, provider));
+    usage_with_credit(usage, credit)
+}
+
+// Normalized token envelopes can rename cost to credit for wire compatibility.
+// Carry the original reading separately; never reclassify that synthetic key.
+fn usage_with_credit(usage: &Value, credit: Option<CreditReading>) -> Option<UsageTokens> {
     let tokens = crate::server::core::protocol::usage::TokenUsage::from_chat(usage)?;
     Some(UsageTokens {
         prompt: tokens.prompt.unwrap_or(0).saturating_add(tokens.deferred_prompt.unwrap_or(0)),
@@ -115,48 +102,8 @@ pub fn extract_usage(usage: &Value) -> Option<UsageTokens> {
         cache_read: tokens.cache_read.unwrap_or(0).saturating_add(tokens.deferred_cache_read.unwrap_or(0)),
         cache_creation: tokens.cache_creation.unwrap_or(0).saturating_add(tokens.deferred_cache_write.unwrap_or(0)),
         cache_creation_1h: tokens.cache_creation_1h.unwrap_or(0),
-        credit: usage.as_object().and_then(|object| first_amount(object, CREDIT_KEYS)),
+        credit,
     })
-}
-
-/// 从一个 JSON 对象里按积分别名取读数。
-///
-/// 给「本次消耗直接挂在响应顶层、不在 `usage` 里」的家用：Loomy 生图的
-/// `points_consumed` 就是这种形态（`{created, data:[…], points_consumed}`）。
-/// 与 [`extract_usage`] 共用同一张 [`CREDIT_KEYS`] 别名表，所以别名一改两边同时生效。
-pub fn credit_from_object(object: &Map<String, Value>) -> Option<f64> {
-    first_amount(object, CREDIT_KEYS)
-}
-
-/// 按别名表取**第一个正数**；全是 0 时返回显式的 0（「上报了 0」）。
-///
-/// 积分读数与 token 计数不同：
-///   - **不截断小数**（`0.06` 必须原样保留，不能变成 0）；
-///   - 0 不再是废值：所有别名都显式给 0 时，这条请求确实「零积分」，
-///     与「一个别名都没有」（None = 这一家不提供该读数）必须分开。
-///
-/// 负数仍然当废值丢掉（手改的库 / 上游溢出）：它既不能当「有值」，
-/// 也不能当「零消耗」。
-fn first_amount(object: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
-    let mut zero = None;
-    for key in keys {
-        let Some(value) = amount_field(object.get(*key)) else { continue };
-        if value > 0.0 {
-            return Some(value);
-        }
-        zero = zero.or(Some(0.0));
-    }
-    zero
-}
-
-/// 取非负有限浮点数：认数字与「数字字符串」，不截断小数。
-fn amount_field(value: Option<&Value>) -> Option<f64> {
-    let raw = match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    };
-    raw.filter(|number| number.is_finite() && *number >= 0.0)
 }
 
 /// 在途请求当前所处的**转发阶段**（请求日志状态列的第一个读数）。
@@ -251,6 +198,8 @@ pub struct TelemetrySnapshot {
     /// 最终出现在报表与前端 —— 契约里它就是 id 字符串（architecture §3.6）。
     /// 存字符串省掉一次「kind → id」的转换与两处枚举依赖。
     pub provider: Option<String>,
+    // 匿名尝试会保留上次的展示名。只有本次明确的身份能用作币种依据。
+    usage_provider_known: bool,
     /// 实际发给上游的模型名（映射 + 备援按家改写后的**最终值**；空串 =
     /// 一次都没发出去，例如转发前就失败）。
     ///
@@ -275,12 +224,11 @@ pub struct TelemetrySnapshot {
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
     pub cache_creation_1h_tokens: i64,
-    /// 上游按请求上报的**积分消耗**（WorkBuddy 的 `usage.credit`；`None` = 这一家
-    /// 不提供该读数，落库为 NULL，前端显示「—」而不是 0）。
+    /// 上游本次计费读数（`None` = 缺测，来源未知时保留原数）。
     ///
     /// 与 token 四件套同一「最后一次上报覆盖」口径：一次请求可能有多轮尝试，
     /// 终态记账只保留最后那次上游 `usage` 里的值（与 prompt / completion 同源）。
-    pub credit: Option<f64>,
+    pub credit: Option<CreditReading>,
     pub quota_channel: String,
     /// 上游首帧到达的**绝对时刻**（毫秒 Unix 时间戳；None = 全程没有帧到达，
     /// 例如转发前就失败 / 请求尚未开始下发）。
@@ -783,6 +731,11 @@ impl RequestTelemetry {
         guard.account_id = account_id.unwrap_or("").to_string();
         guard.account_name = account_name.to_string();
         guard.upstream_protocol.clear();
+        guard.usage_provider_known = !provider.is_empty();
+        if let Some(previous) = &mut guard.credit {
+            // 候选版在下一条 usage 前保留原数值。切换尝试时先撤销旧读数的归因。
+            previous.source = CreditSource::Unknown;
+        }
         if !provider.is_empty() {
             guard.provider = Some(provider.to_string());
         }
@@ -1004,17 +957,28 @@ impl RequestTelemetry {
     /// **不做在途回写**：进行中行在前端不显示用量（`usageCell` 对进行中的行给空），
     /// 而 usage 通常只在上游最后一个 chunk 才出现 —— 收尾记账紧接着就会写它。
     pub fn report_usage(&self, usage: &Value) {
-        let Some(tokens) = extract_usage(usage) else {
-            return;
-        };
         let mut guard = self.lock();
-        guard.prompt_tokens = tokens.prompt;
-        guard.completion_tokens = tokens.completion;
-        guard.total_tokens = tokens.total;
-        guard.cache_read_tokens = tokens.cache_read;
-        guard.cache_creation_tokens = tokens.cache_creation;
-        guard.cache_creation_1h_tokens = tokens.cache_creation_1h;
-        guard.credit = tokens.credit;
+        if let Some(tokens) = extract_usage_for_provider(usage, guard.usage_provider()) {
+            guard.set_usage(tokens);
+        }
+    }
+
+    pub(super) fn usage_provider(&self) -> Option<String> {
+        self.lock().usage_provider().map(str::to_owned)
+    }
+
+    pub(super) fn report_usage_with_credit(&self, usage: &Value, credit: Option<CreditReading>) {
+        if let Some(tokens) = usage_with_credit(usage, credit) {
+            self.lock().set_usage(tokens);
+        }
+    }
+
+    pub(super) fn report_top_level_credit(&self, payload: &Value) {
+        // The documented provider exception concerns usage.cost, not image.cost.
+        if let Some(reading) = payload.as_object().and_then(|obj| credit_from_object(obj, None)) {
+            // Same credit-only report (including token reset) as before.
+            self.lock().set_usage(UsageTokens { credit: Some(reading), ..Default::default() });
+        }
     }
 
     /// 记一次「上游首帧已到达」。
@@ -1171,6 +1135,23 @@ impl RequestTelemetry {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+}
+
+impl TelemetrySnapshot {
+    fn usage_provider(&self) -> Option<&str> {
+        self.provider.as_deref().filter(|_| self.usage_provider_known)
+    }
+
+    fn set_usage(&mut self, tokens: UsageTokens) {
+        self.prompt_tokens = tokens.prompt;
+        self.completion_tokens = tokens.completion;
+        self.total_tokens = tokens.total;
+        self.cache_read_tokens = tokens.cache_read;
+        self.cache_creation_tokens = tokens.cache_creation;
+        self.cache_creation_1h_tokens = tokens.cache_creation_1h;
+        // A multi-round f64 sum can overflow; the old JSON reparse discarded it.
+        self.credit = tokens.credit.filter(|r| r.amount.is_finite());
     }
 }
 
@@ -1339,5 +1320,36 @@ mod body_bytes_observation {
         // 负数只可能来自手改的库：夹成 0，展示层不为一位数写分支
         telemetry.note_attempt_body_bytes(-5);
         assert_eq!(Some(0), telemetry.snapshot().attempts_detail[1].body_bytes);
+    }
+}
+
+#[cfg(test)]
+mod host_credit_snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn host_credit_top_level_and_retry_do_not_relabel_ambiguous_cost() {
+        let t = RequestTelemetry::new();
+        let reading = || t.snapshot().credit.map(|r| (r.amount, r.source.as_str()));
+        t.note_attempt(None, "", "cline");
+        t.report_usage(&json!({"cost": 2, "input_tokens": 11}));
+        assert_eq!(reading(), Some((2.0, "cost")));
+        t.report_top_level_credit(&json!({"data": [{}]}));
+        assert_eq!(t.snapshot().total_tokens, 11);
+        t.report_top_level_credit(&json!({"cost": 2}));
+        assert_eq!(reading(), Some((2.0, "")));
+        assert_eq!(t.snapshot().total_tokens, 0); // preserve the old credit-only token overwrite
+        t.report_top_level_credit(&json!({"points_consumed": 0}));
+        assert_eq!(reading(), Some((0.0, "reported")));
+        t.note_attempt(None, "", "");
+        assert_eq!(reading(), Some((0.0, "")));
+        t.report_usage(&json!({"cost": 2}));
+        assert_eq!(reading(), Some((2.0, "")));
+        t.report_usage(&json!({"input_tokens": 4}));
+        assert_eq!(reading(), None);
+        t.report_usage(&json!({"credit": 1}));
+        t.prepare_vision_retry();
+        assert_eq!(reading(), None);
     }
 }

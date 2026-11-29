@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Agent2API 只读请求面板</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 system-ui, "Segoe UI", sans-serif; margin: 24px; max-width: 1200px; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin-bottom: 16px; }
+  label { display: grid; gap: 4px; font-size: 12px; opacity: .8; }
+  input, button { font: inherit; padding: 6px 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,.3); }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  #meta { opacity: .8; margin: 8px 0; }
+  #error { color: #b00020; white-space: pre-wrap; }
+</style>
+<h1>只读请求面板</h1>
+<p>独立页面，不修改 Server；凭证只存在本标签页的 sessionStorage，并只随 Authorization 头发送。</p>
+<form id="filters">
+  <label>接口地址<input name="base" placeholder="https://127.0.0.1:3065" size="30" required></label>
+  <label>访问令牌<input name="token" type="password" size="24" autocomplete="off"></label>
+  <label>状态码<input name="status" inputmode="numeric" size="6"></label>
+  <label>每页<input name="limit" type="number" min="1" max="200" value="50" size="5"></label>
+  <button type="submit">加载</button>
+</form>
+<div id="meta"></div>
+<div id="error" role="alert"></div>
+<table>
+  <thead><tr>
+    <th>时间</th><th>提供商</th><th>模型</th><th>状态</th>
+    <th class="num">耗时</th><th class="num">Token</th><th class="num">积分</th><th class="num">价表 USD</th>
+  </tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<p><button id="prev" type="button">上一页</button> <button id="next" type="button">下一页</button></p>
+<script type="module">
+import { DEFAULT_LIMIT, buildQuery, fetchPage, pageWindow } from './panel.mjs';
+
+const form = document.querySelector('#filters');
+const rows = document.querySelector('#rows');
+const meta = document.querySelector('#meta');
+const error = document.querySelector('#error');
+const prev = document.querySelector('#prev');
+const next = document.querySelector('#next');
+let offset = 0;
+let last = null;
+
+const cell = (text, className) => {
+  const td = document.createElement('td');
+  if (className) td.className = className;
+  td.textContent = text === null || text === undefined ? '—' : String(text);
+  return td;
+};
+const show = (value) => (value === null || value === undefined ? '—' : String(value));
+
+function render() {
+  const state = last;
+  if (!state) return;
+  meta.textContent = `共 ${show(state.total)} 条，筛选命中 ${show(state.matched)}；第 ${state.window.page}/${state.window.pages} 页`;
+  prev.disabled = !state.window.hasPrev;
+  next.disabled = !state.window.hasNext;
+  rows.replaceChildren(...state.entries.map((row) => {
+    const tr = document.createElement('tr');
+    tr.append(
+      cell(row.ts ? new Date(row.ts).toLocaleString() : null),
+      cell(row.provider), cell(row.model), cell(row.status),
+      cell(row.durationMs, 'num'), cell(row.totalTokens, 'num'),
+      cell(row.credit === null ? null : `${row.credit}${row.creditSource ? ` (${row.creditSource})` : ''}`, 'num'),
+      cell(row.costUsd, 'num'));
+    return tr;
+  }));
+}
+
+async function load() {
+  error.textContent = '';
+  const data = new FormData(form);
+  const base = String(data.get('base') || '').trim();
+  const token = String(data.get('token') || '');
+  if (token) sessionStorage.setItem('agent2api-panel-token', token);
+  const status = String(data.get('status') || '').trim();
+  const limit = Number(data.get('limit') || DEFAULT_LIMIT);
+  const query = buildQuery({
+    limit, offset, view: 'list', completedOnly: 1,
+    ...(status ? { status: Number(status) } : {}),
+  });
+  try {
+    const page = await fetchPage({ baseUrl: base, token: sessionStorage.getItem('agent2api-panel-token') || '', query });
+    last = { ...page, window: pageWindow(Number.isInteger(page.matched) ? page.matched : page.entries.length, limit, offset) };
+    render();
+  } catch (problem) {
+    error.textContent = `加载失败：${problem.message}`;
+    last = null;
+    meta.textContent = '';
+    rows.replaceChildren();
+  }
+}
+
+form.addEventListener('submit', (event) => { event.preventDefault(); offset = 0; load(); });
+prev.addEventListener('click', () => { if (last?.window.hasPrev) { offset = Math.max(0, offset - last.window.limit); load(); } });
+next.addEventListener('click', () => { if (last?.window.hasNext) { offset += last.window.limit; load(); } });
+
+const saved = sessionStorage.getItem('agent2api-panel-token');
+if (saved) form.elements.token.value = saved;
+if (!form.elements.base.value) form.elements.base.value = location.origin === 'null' ? '' : location.origin;
+</script>
+</html>

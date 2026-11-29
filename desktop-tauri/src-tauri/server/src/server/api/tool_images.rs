@@ -248,7 +248,7 @@ async fn run_job(state: ServerState, db: Db, id: String, mut payload: Value, inp
                 metadata["actual_account_id"] = json!(snapshot.account_id);
                 metadata["actual_account_name"] = json!(snapshot.account_name);
                 metadata["actual_model"] = json!(snapshot.upstream_model);
-                metadata["credit"] = json!(snapshot.credit);
+                metadata["credit"] = json!(snapshot.credit.map(|r| r.amount));
                 image_jobs::finish(&db_copy, &id_copy, metadata, files)
             }).await {
                 Ok(result) => result.map_err(|error| (true, format!("图片已生成，但结果保存失败：{}；请勿重新提交", error.message))),

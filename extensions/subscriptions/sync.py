@@ -1,0 +1,386 @@
+"""订阅控制面：拉取订阅正文、产出脱敏节点清单、校验内核工件（不注入转发）。
+
+刻意只做控制面：写入的清单是给宿主接缝或人工核对用的数据，本工具不修改
+Server 配置、不启动内核、不把节点塞进 `/v1` 转发路径。原始 URI（含密码/UUID）
+默认不落盘，只有显式 `--store-raw` 才写 0600 文件；标准输出永远不含凭据。
+
+协议解析采取失败即拒绝：只认能确定结构并取出 host/port/凭据的 ss、vmess、
+trojan、vless 写法，其余整行跳过并计数，不猜测、不兼容模糊格式。
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MAX_BODY = 4 * 1024 * 1024
+MAX_NODES = 1000
+MAX_NAME = 120
+MAX_ARTIFACT = 256 * 1024 * 1024
+TIMEOUT = 15
+REDIRECTS = 3
+SCHEMES = ('ss', 'vmess', 'trojan', 'vless')
+LOOPBACK = ('127.0.0.1', '::1', 'localhost')
+HEX64 = re.compile(r'^[0-9a-f]{64}$')
+BAD_HOST = set('<>"\\/|?#@ \t\r\n')
+
+
+class Invalid(ValueError):
+    """输入无效；错误消息只含固定字段名或序号。"""
+
+
+class Unsupported(ValueError):
+    """超出范围或不允许的操作，整份拒绝而不是降级。"""
+
+
+def decode64(text):
+    compact = text.strip().replace('-', '+').replace('_', '/')
+    compact += '=' * (-len(compact) % 4)
+    try:
+        return base64.b64decode(compact, validate=True)
+    except (ValueError, base64.binascii.Error):
+        raise Invalid('订阅正文不是有效 base64。')
+
+
+def split_name(rest):
+    if '#' in rest:
+        rest, name = rest.split('#', 1)
+        name = urllib.parse.unquote(name)
+    else:
+        name = ''
+    return rest, ''.join(ch for ch in name if ord(ch) >= 32 and ord(ch) != 127)[:MAX_NAME]
+
+
+def split_query(rest):
+    return rest.split('?', 1)[0] if '?' in rest else rest
+
+
+def check_host(host, where):
+    if not host or len(host) > 255 or BAD_HOST & set(host) or any(ord(ch) < 32 for ch in host):
+        raise Invalid(f'{where} 的主机名无效。')
+    return host
+
+
+def check_port(value, where):
+    text = str(value)
+    if not text.isdigit() or not 1 <= int(text) <= 65535:
+        raise Invalid(f'{where} 的端口无效。')
+    return int(text)
+
+
+def split_hostport(value, where):
+    value = value.strip().strip('/')
+    if value.startswith('['):
+        end = value.find(']')
+        if end < 0 or not value[end + 1:].startswith(':'):
+            raise Invalid(f'{where} 的 IPv6 端点无效。')
+        return check_host(value[:end + 1], where), check_port(value[end + 2:], where)
+    host, _, port = value.rpartition(':')
+    if not host:
+        raise Invalid(f'{where} 缺少主机名。')
+    return check_host(host, where), check_port(port, where)
+
+
+def parse_ss(rest, where):
+    rest, name = split_name(rest)
+    rest = split_query(rest)
+    if '@' in rest:
+        userinfo, hostport = rest.rsplit('@', 1)
+        credential = decode64(userinfo).decode('utf-8', 'strict')
+    else:
+        plain = decode64(rest).decode('utf-8', 'strict')
+        if '@' not in plain:
+            raise Invalid(f'{where} 的 ss 链接缺少凭据。')
+        credential, hostport = plain.rsplit('@', 1)
+    if ':' not in credential:
+        raise Invalid(f'{where} 的 ss 凭据不是 method:password。')
+    host, port = split_hostport(hostport, where)
+    return host, port, credential, name
+
+
+def parse_vmess(rest, where):
+    rest, name = split_name(rest)
+    try:
+        data = json.loads(decode64(split_query(rest)).decode('utf-8', 'strict'))
+    except (ValueError, UnicodeDecodeError):
+        raise Invalid(f'{where} 的 vmess 载荷不是有效 JSON。')
+    if type(data) is not dict:
+        raise Invalid(f'{where} 的 vmess 载荷不是对象。')
+    host = check_host(str(data.get('add', '')), where)
+    port = check_port(data.get('port'), where)
+    credential = data.get('id')
+    if not isinstance(credential, str) or not credential:
+        raise Invalid(f'{where} 的 vmess 缺少 id。')
+    label = data.get('ps')
+    name = (label if isinstance(label, str) else '') or name
+    name = ''.join(ch for ch in name if ord(ch) >= 32 and ord(ch) != 127)[:MAX_NAME]
+    return host, port, credential, name
+
+
+def parse_url_like(scheme, rest, where):
+    rest, name = split_name(rest)
+    parts = urllib.parse.urlsplit(f'{scheme}://{rest}')
+    try:
+        port = parts.port
+    except ValueError:
+        raise Invalid(f'{where} 的 {scheme} 端口无效。')
+    if not parts.hostname or not port:
+        raise Invalid(f'{where} 的 {scheme} 端点缺少主机或端口。')
+    credential = urllib.parse.unquote(parts.username or '')
+    if not credential:
+        raise Invalid(f'{where} 的 {scheme} 链接缺少凭据。')
+    return check_host(parts.hostname, where), check_port(port, where), credential, name
+
+
+def parse_line(line, where):
+    scheme, sep, rest = line.partition('://')
+    if not sep or scheme not in SCHEMES:
+        raise Invalid(f'{where} 不是受支持的节点链接。')
+    if scheme == 'ss':
+        host, port, credential, name = parse_ss(rest, where)
+    elif scheme == 'vmess':
+        host, port, credential, name = parse_vmess(rest, where)
+    else:
+        host, port, credential, name = parse_url_like(scheme, rest, where)
+    digest = hashlib.sha256(f'{scheme}\0{credential}'.encode('utf-8')).hexdigest()
+    node_id = hashlib.sha256(f'{scheme}\0{host}\0{port}\0{digest}'.encode('utf-8')).hexdigest()[:16]
+    return {'id': node_id, 'scheme': scheme, 'host': host, 'port': port,
+            'name': name or f'{scheme}-{host}:{port}', 'credentialSha256': digest}
+
+
+def body_lines(body):
+    """订阅正文可能是明文行，也可能是整段 base64；两种都先解成 UTF-8 文本行。"""
+    try:
+        text = body.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        raise Unsupported('订阅正文不是 UTF-8；不猜测编码。')
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line and not line.startswith('#')]
+    if not lines:
+        raise Unsupported('订阅正文没有节点行；不拿空结果覆盖现有清单。')
+    if all('://' in line for line in lines):
+        return lines
+    try:
+        inner = decode64(''.join(text.split())).decode('utf-8', 'strict')
+    except (Invalid, UnicodeDecodeError):
+        raise Unsupported('订阅正文既不是明文节点列表，也不是可解的 base64 列表。')
+    lines = [line.strip() for line in inner.splitlines()]
+    lines = [line for line in lines if line and not line.startswith('#')]
+    if not lines:
+        raise Unsupported('订阅正文没有节点行；不拿空结果覆盖现有清单。')
+    return lines
+
+
+def analyze(body):
+    lines = body_lines(body)
+    if len(lines) > MAX_NODES:
+        raise Unsupported('节点数超过上限；不截断。')
+    nodes, skipped, seen = [], [], set()
+    for index, line in enumerate(lines, 1):
+        try:
+            node = parse_line(line, f'第 {index} 行')
+        except Invalid:
+            skipped.append(index)
+            continue
+        if node['id'] in seen:
+            continue
+        seen.add(node['id'])
+        nodes.append(node)
+    nodes.sort(key=lambda node: (node['scheme'], node['host'], node['port'], node['id']))
+    result = {'nodes': nodes,
+              'counts': {'parsed': len(nodes), 'skipped': len(skipped),
+                         'duplicates': len(lines) - len(skipped) - len(nodes)},
+              'skippedLines': skipped}
+    return result, lines
+
+
+def parse_subscription(body):
+    return analyze(body)[0]
+
+
+def origin(url):
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80)
+
+
+class Redirects(urllib.request.HTTPRedirectHandler):
+    max_redirections = REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if origin(req.full_url) != origin(urllib.parse.urljoin(req.full_url, newurl)):
+            raise Unsupported('订阅地址发生跨源重定向；拒绝跟随。')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def check_url(url, allow_hosts, allow_local_http):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise Invalid('订阅地址不是合法 URL。')
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise Invalid('订阅地址不得内嵌凭据、查询串或片段。')
+    host = (parts.hostname or '').lower()
+    if parts.scheme == 'https':
+        pass
+    elif parts.scheme == 'http' and allow_local_http and host in LOOPBACK:
+        pass
+    else:
+        raise Unsupported('订阅地址必须是 https；仅本机回环可用 http 且需显式开关。')
+    if host not in {name.lower() for name in allow_hosts}:
+        raise Unsupported('订阅主机不在显式允许列表内。')
+    if port is not None and not 1 <= port <= 65535:
+        raise Invalid('订阅地址端口无效。')
+    return url
+
+
+def fetch(url, allow_hosts, allow_local_http, max_bytes=MAX_BODY):
+    checked = check_url(url, allow_hosts, allow_local_http)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Redirects())
+    request = urllib.request.Request(checked, headers={'User-Agent': 'agent2api-subscriptions/1'})
+    try:
+        with opener.open(request, timeout=TIMEOUT) as response:
+            if response.status != 200:
+                raise Unsupported('订阅接口没有返回 200。')
+            if origin(response.geturl()) != origin(checked):
+                raise Unsupported('订阅响应最终地址与请求不同源。')
+            body = response.read(max_bytes + 1)
+    except Unsupported:
+        raise
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise Unsupported('订阅接口返回错误状态；不读取错误正文。')
+    except (urllib.error.URLError, OSError):
+        raise Unsupported('订阅接口不可达或超时。')
+    if len(body) > max_bytes:
+        raise Unsupported('订阅正文超过大小上限；不截断。')
+    return body
+
+
+def write_atomic(directory, name, data, mode=0o644):
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.tmp-')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+        if os.name == 'posix':
+            os.chmod(tmp, mode)
+        target = os.path.join(directory, name)
+        os.replace(tmp, target)
+        return target
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def emit(result, directory, raw_lines, store_raw):
+    payload = json.dumps(result, ensure_ascii=False, indent=2).encode('utf-8') + b'\n'
+    if store_raw:
+        secret = '\n'.join(raw_lines) + '\n'
+        write_atomic(directory, 'nodes.secret.txt', secret.encode('utf-8'), 0o600)
+    write_atomic(directory, 'nodes.json', payload)
+    return payload
+
+
+def verify_artifact(path, expected):
+    if not HEX64.match(expected):
+        raise Invalid('sha256 必须是 64 位小写十六进制。')
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        raise Invalid('工件不存在或不可读。')
+    if size > MAX_ARTIFACT:
+        raise Unsupported('工件超过大小上限。')
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise Unsupported('工件哈希与期望值不一致；拒绝使用。')
+    return {'ok': True, 'bytes': size, 'sha256': expected}
+
+
+def read_state(path):
+    try:
+        with open(path, 'rb') as handle:
+            raw = handle.read(MAX_BODY + 1)
+    except OSError:
+        raise Invalid('状态文件不可读。')
+    if len(raw) > MAX_BODY:
+        raise Unsupported('状态文件超过大小上限。')
+    try:
+        state = json.loads(raw.decode('utf-8-sig'))
+    except (ValueError, UnicodeDecodeError):
+        raise Invalid('状态文件不是有效 UTF-8 JSON。')
+    if type(state) is not dict or set(state) != {'url', 'allowHosts'}:
+        raise Invalid('状态文件需要且仅需要 url 与 allowHosts。')
+    hosts = state['allowHosts']
+    if type(hosts) is not list or not hosts or any(
+            not isinstance(host, str) or not host or len(host) > 253 for host in hosts):
+        raise Invalid('allowHosts 必须是非空主机名数组。')
+    if not isinstance(state['url'], str):
+        raise Invalid('url 必须是字符串。')
+    return state
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(add_help=True, description='订阅控制面（不注入转发）')
+    sub = parser.add_subparsers(dest='command', required=True)
+    parse_cmd = sub.add_parser('parse', help='解析本地订阅正文')
+    parse_cmd.add_argument('--in', dest='source', required=True)
+    parse_cmd.add_argument('--out', required=True)
+    parse_cmd.add_argument('--store-raw', action='store_true')
+    fetch_cmd = sub.add_parser('fetch', help='拉取订阅并解析')
+    fetch_cmd.add_argument('--state', required=True)
+    fetch_cmd.add_argument('--out', required=True)
+    fetch_cmd.add_argument('--store-raw', action='store_true')
+    fetch_cmd.add_argument('--allow-local-http', action='store_true')
+    verify_cmd = sub.add_parser('verify', help='校验内核工件哈希')
+    verify_cmd.add_argument('--file', required=True)
+    verify_cmd.add_argument('--sha256', required=True)
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == 'verify':
+            payload = json.dumps(verify_artifact(args.file, args.sha256),
+                                 ensure_ascii=False).encode('utf-8') + b'\n'
+            sys.stdout.buffer.write(payload)
+            return 0
+        if args.command == 'parse':
+            try:
+                with open(args.source, 'rb') as handle:
+                    body = handle.read(MAX_BODY + 1)
+            except OSError:
+                raise Invalid('订阅正文不可读。')
+            if len(body) > MAX_BODY:
+                raise Unsupported('订阅正文超过大小上限；不截断。')
+        else:
+            state = read_state(args.state)
+            body = fetch(state['url'], state['allowHosts'], args.allow_local_http)
+        result, lines = analyze(body)
+        raw = [line for line in lines if '://' in line]
+        payload = emit(result, args.out, raw, args.store_raw)
+    except Unsupported as exc:
+        sys.stderr.buffer.write(f'拒绝处理：{exc}\n'.encode('utf-8'))
+        return 3
+    except Invalid as exc:
+        sys.stderr.buffer.write(f'输入错误：{exc}\n'.encode('utf-8'))
+        return 2
+    except (ValueError, OSError, RecursionError):
+        sys.stderr.buffer.write('输入错误：不回显输入内容。\n'.encode('utf-8'))
+        return 2
+    sys.stdout.buffer.write(payload)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1346,11 +1346,29 @@ async fn attempt_queue(
                         .unwrap_or_else(|| "?".to_string()),
                 ),
             );
+            // 路由接缝：启用时由 sidecar 给候选，宿主校验并钉住地址；拒绝时
+            // 直接失败，不回退直连（设计见 docs/route-seam-design.md）。
+            let seam_proxy = match crate::server::route_seam::select(
+                &ctx.telemetry.id(),
+                provider_id,
+                &wire_model,
+                target.account_id.as_deref(),
+            ).await {
+                crate::server::route_seam::Selection::Disabled => target.proxy.clone(),
+                crate::server::route_seam::Selection::Route(proxy) => Some(proxy),
+                crate::server::route_seam::Selection::Deny(reason) => {
+                    let error = GatewayError::with_status(503, format!(
+                        "路由接缝未提供可用出口（{reason}）"
+                    ));
+                    ctx.telemetry.finish_last_attempt(Some(503), Some(&error.message));
+                    return Err(error);
+                }
+            };
             let transport = TransportRequest {
                 url: plan.url,
                 headers: plan.headers,
                 payload,
-                proxy: target.proxy.clone(),
+                proxy: seam_proxy,
                 // 能力位由适配器给；账号已配代理或本次显式指定了直连/节点时它不参与
                 system_proxy_when_unset: ctx.proxy_override.is_none()
                     && adapter.system_proxy_when_unset(),

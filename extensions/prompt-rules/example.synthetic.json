@@ -1,0 +1,28 @@
+{
+  "success": true,
+  "data": {
+    "promptMode": "append",
+    "promptFile": "",
+    "promptText": "合成全局：回答分成两段。",
+    "promptSource": "inline",
+    "promptFileError": null,
+    "promptLines": 1,
+    "degradeActive": false,
+    "degradeUntil": 0,
+    "degradeUntilText": "",
+    "promptProviders": {
+      "101": {
+        "promptMode": "custom",
+        "promptFile": "",
+        "promptText": "合成专用：只给小标题。",
+        "promptSource": "inline",
+        "promptFileError": null,
+        "promptLines": 1,
+        "promptModels": null
+      }
+    },
+    "promptGateway": {},
+    "promptGatewayText": {},
+    "promptProviderOptions": []
+  }
+}

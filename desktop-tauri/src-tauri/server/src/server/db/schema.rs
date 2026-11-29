@@ -18,7 +18,7 @@
 //! ── 版本推进方式 ────────────────────────────────────────────
 //! 读 `user_version`（默认 0 = 全新库），对它到 [`SCHEMA_VERSION`] 之间的
 //! 每个版本按序调用 [`apply_version`]，最后把 `user_version` 写成
-//! [`SCHEMA_VERSION`]。**每推一个版本都是一个独立事务**（DDL 与版本号一起
+//! [`SCHEMA_VERSION`]。**DDL 与对应版本在同一事务中**（通常逐版，35→36 成组一起
 //! 提交）：中途失败时已完成的那几个版本保留、最后一个整体回滚，下次启动从
 //! 落库的版本号继续 —— 不会出现「表建了一半但版本号已经写新」的错位。
 //!
@@ -925,23 +925,160 @@ const V23_SCHEMA: &str = "
 ALTER TABLE requests ADD COLUMN credit REAL;
 ";
 
-/// 把库升到 [`SCHEMA_VERSION`]（幂等：已是最新版时什么都不做）。
+const V25_TOOL_IMAGES: &str = include_str!("schema_tool_images.sql");
+
+fn bridge_error(detail: &str) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(
+        format!("分支 schema 不兼容：{detail}；请核对升级前备份，未重建或覆盖现有表").into(),
+    )
+}
+
+/// 两个冲突列都必须是普通可写的 TEXT NOT NULL，且缺省值不同；不能把同名就当成兼容。
+fn bridge_column(conn: &Connection, name: &str, default_sql: &str) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let compatible: Option<bool> = conn.query_row(
+        "SELECT upper(type) = 'TEXT' AND [notnull] = 1 AND pk = 0 AND hidden = 0 \
+         AND dflt_value IS ?2 FROM pragma_table_xinfo('requests','main') WHERE name = ?1 COLLATE NOCASE",
+        [name, default_sql], |r| r.get(0),
+    ).optional()?;
+    match compatible {
+        Some(false) => Err(bridge_error(&format!(
+            "requests.{name} 类型、约束或默认值不符"
+        ))),
+        other => Ok(other.is_some()),
+    }
+}
+
+/// 用同一份官方 DDL 建一个只含两个空表的内存参照，不复制或打开用户库。比较它生成的
+/// sqlite_schema（含 UNIQUE/FK、列默认值、索引目标及排序）。仅接受整组缺失或整组匹配；
+/// 即使手改的 SQL 等价但不可证实，也停止而不是让 IF NOT EXISTS 掩盖部分缺失/同名冲突。
+fn image_schema_present(conn: &Connection) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(V25_TOOL_IMAGES)?;
+    let mut expected =
+        reference.prepare("SELECT name, sql FROM main.sqlite_schema WHERE sql IS NOT NULL")?;
+    let mut rows = expected.query([])?;
+    let mut found =
+        conn.prepare("SELECT sql FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE")?;
+    let (mut present, mut missing) = (false, false);
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let sql: String = row.get(1)?;
+        match found
+            .query_row([name.as_str()], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            None => missing = true,
+            Some(actual) if actual.lines().eq(sql.lines()) => present = true,
+            Some(_) => return Err(bridge_error(&format!("图像任务对象 {name} 定义不符"))),
+        }
+    }
+    if present && missing {
+        return Err(bridge_error("图像任务表或索引不完整"));
+    }
+    Ok(present)
+}
+
+/// 必须在调用者事务中运行。24: 本地只有积分来源，官方只有客户端证据；25: 本地
+/// 有两列却没有官方图片表。官方 26..38 也可能没有自定义来源列。只补可证明缺失的
+/// 对象；不扫描/修改历史值，不把缺表的官方库认作本地空表。
+fn align_fork_schema(conn: &Connection, from: i64) -> rusqlite::Result<()> {
+    // 两条谱系的 v23 均已具备这些表与列。只查元数据/编译查询，更不按明细重算日报。
+    let base_ok: bool = conn.query_row(
+        "SELECT (SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='table' \
+                 AND name IN ('kv','accounts','requests','request_daily')) = 4 AND EXISTS(SELECT 1 FROM \
+                 pragma_table_xinfo('requests','main') WHERE name='credit' AND upper(type)='REAL' \
+                 AND [notnull]=0 AND dflt_value IS NULL AND hidden=0 AND pk=0)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !base_ok {
+        return Err(bridge_error(
+            "基础表缺失，或 requests.credit 不是无默认值的可空 REAL 列",
+        ));
+    }
+    conn.prepare(
+        "SELECT r.credit, d.date, d.requests, d.successful, d.tokens, d.cache_hit_tokens, \
+                  d.cache_input_tokens, d.model_tokens, d.provider_stats, d.account_stats, \
+                  d.client_stats, d.api_key_stats, d.source_stats_version, \
+                  a.id, a.provider, a.data, k.key, k.value \
+                  FROM main.requests r, main.request_daily d, main.accounts a, main.kv k LIMIT 0",
+    )?;
+    // 版本号本身不能证明中间 DDL 已执行。探针只编译，不读业务行；v36 没有结构动作。
+    for &(v, sql) in &[
+        (26, "SELECT r.heartbeat_at,i.position FROM maintenance_runs r,maintenance_items i LIMIT 0"),
+        (27, "SELECT s.content_hash,t.sandbox FROM coding_submissions s,coding_thread_settings t LIMIT 0"),
+        (28, "SELECT m.last_used_at,b.before_row_id FROM model_usage_recency m,model_usage_recency_backfill b LIMIT 0"),
+        (29, "SELECT query_config,query_request_id FROM account_usage_records LIMIT 0"),
+        (30, "SELECT diagnostics FROM account_usage_records LIMIT 0"),
+        (31, "SELECT row_id FROM checkin_records INDEXED BY idx_checkin_records_ts_rowid LIMIT 0"),
+        (32, "SELECT r.cache_creation_tokens,r.cache_creation_1h_tokens,r.cost_usd,d.cost_usd,d.unpriced_requests FROM requests r,request_daily d LIMIT 0"),
+        (33, "SELECT p.script_body,j.plugin_id,r.job_id FROM task_plugins p,task_jobs j,task_job_runs r LIMIT 0"),
+        (34, "SELECT privacy_hits FROM requests LIMIT 0"),
+        (35, "SELECT r.origin,l.root_kind,f.last_step_idx FROM requests r,local_direct_refs l,local_direct_files f LIMIT 0"),
+        (37, "SELECT client_protocol,upstream_protocol FROM requests LIMIT 0"),
+        (38, "SELECT key_id,ts,tokens,requests FROM api_key_usage_events INDEXED BY idx_api_key_usage_events_key_ts LIMIT 0"),
+    ] {
+        if from >= v {
+            conn.prepare(sql).map_err(|e| {
+                bridge_error(&format!("版本号 {from} 缺少 v{v} 结构：{e}"))
+            })?;
+        }
+    }
+    let credit = bridge_column(conn, "credit_source", "''")?;
+    let evidence = bridge_column(conn, "client_evidence", "'{}'")?;
+    let images = image_schema_present(conn)?;
+    let supported = match from {
+        24 => (credit || evidence) && !images,
+        25 => evidence && (images || credit),
+        _ => evidence && images,
+    };
+    if !supported {
+        return Err(bridge_error(&format!(
+            "user_version={from} 与积分来源、客户端证据、图片表的组合不符"
+        )));
+    }
+    if !credit {
+        conn.execute_batch(
+            "ALTER TABLE main.requests ADD COLUMN credit_source TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !evidence {
+        conn.execute_batch(include_str!("schema_client_identification.sql"))?;
+    }
+    if !images {
+        conn.execute_batch(V25_TOOL_IMAGES)?;
+    }
+    Ok(())
+}
+
+/// 锁定事务读快照后再核对起点，避免将另一进程已推进的版本号写回旧值。
+fn check_upgrade_start(conn: &Connection, expected: i64) -> rusqlite::Result<()> {
+    let actual: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if actual != expected {
+        return Err(bridge_error(&format!(
+            "并发迁移改变了 user_version（预期 {expected}，实际 {actual}），请重新打开"
+        )));
+    }
+    Ok(())
+}
+
+/// 把库升到 [`SCHEMA_VERSION`]；同版本的纯官方库也可安全补齐自定义列。
 ///
 /// **库版本高于本程序时返回 `Err` 拒绝打开**（v14 起有意反转的一条既有决定，
 /// 完整论证见函数体里那个分支的注释）：加密后的 `accounts.data` 被旧程序当坏
 /// 数据跳过、再被它的差异写当成「内存里没有」删掉，静默放行等于「回退一次 =
-/// 账号被删」。库版本**低于**本程序则照常逐版本升级；**等于**则空操作。
+/// 账号被删」。低版本照常升级；同版本只对齐经过核验的分支差异。
 ///
-/// 返回 `rusqlite::Result` 而不是本模块自造的字符串错误：调用方 `Db::open`
-/// 是唯一消费点，它把错误包成一句人能读的话（`format!`）就够了；而这里需要
+/// 返回 `rusqlite::Result` 让 `Db::open` 和备份恢复都能带出失败原因；这里需要
 /// 区分「读版本号失败 / 跑 DDL 失败 / 写版本号失败」三种，保留 rusqlite 的
 /// 错误类型（含 SQLite 的错误码与消息）才说得清是哪一步坏的。那句「库比程序新」
 /// 的拒绝理由用 `ToSqlConversionFailure` 承载（它的 `Display` 就是原话）。
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if current == SCHEMA_VERSION {
-        // 已是最新版：什么都不做（全新库跑完建表之后、已升级的库每次启动都走这里）。
-        return Ok(());
+    if current < 0 {
+        return Err(bridge_error("负数 user_version 不是已知升级起点"));
     }
     if current > SCHEMA_VERSION {
         // ── 库比程序新：**拒绝打开**（本切片有意反转的一条既有决定）─────────
@@ -977,11 +1114,21 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             .into(),
         ));
     }
+    // 这几版在两条历史间可以共用版本号。就算 current == 38 也按实际结构核验；
+    // 已对齐库只读。失败不留半个桥接，不重写/回退 user_version。
+    if current == SCHEMA_VERSION {
+        let tx = conn.unchecked_transaction()?;
+        check_upgrade_start(&tx, current)?;
+        align_fork_schema(&tx, current)?;
+        return tx.commit();
+    }
     // v13 清掉的历史正文行数（0 = 这一轮什么都没删）：循环后据此决定是否
     // VACUUM（见本函数尾部那段）。放循环外是因为 VACUUM 不能在事务里跑。
     let mut cleaned_raw_rows = 0usize;
-    for version in (current + 1)..=SCHEMA_VERSION {
-        // 每个版本一个独立事务：DDL 与版本号必须一起生效或一起不生效，
+    let mut version = current;
+    while version < SCHEMA_VERSION {
+        version += 1;
+        // 默认每个版本一个事务，35→36 见下文；DDL 与版本号必须一起生效或一起不生效，
         // 否则中断后会出现「表已建、版本号还是旧的」（下次启动重跑 DDL，
         // 靠 IF NOT EXISTS 能过）与「版本号已新、表没建全」（**跑不过去**）
         // 两种错位，后者更糟，所以宁可牺牲「一次提交全部版本」的原子性。
@@ -996,7 +1143,31 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         // 写事务的独占性由 SQLite 自己保证（同一连接上不允许第二条语句并发），
         // 不是靠 Rust 的独占借用。
         let tx = conn.unchecked_transaction()?;
+        check_upgrade_start(&tx, version - 1)?;
+        if version == current + 1 && current >= 25 {
+            align_fork_schema(&tx, current)?;
+        }
+        if version == 35 {
+            let premature: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema \
+                WHERE name COLLATE NOCASE IN ('local_direct_refs','local_direct_files','idx_requests_origin_ts', \
+                'idx_local_direct_refs_agent_ts','idx_local_direct_refs_conv','idx_local_direct_files_agent'))", [], |r| r.get(0))?;
+            if premature {
+                return Err(bridge_error(
+                    "v35 前已存在本机采集表/索引，不能判断日报来源",
+                ));
+            }
+        }
         apply_version(&tx, version, &mut cleaned_raw_rows)?;
+        if version == 35 {
+            // 刚加的 origin 默认为 gateway，采集表刚建且为空；v36 没有需要修的明细。
+            // 不让它合并更早同名的日报项，也不提交一个会被重试误判为运行过的 v35。
+            // 真正从 v35 启动会直接走官方 v36（含明细和日报），不经此分支。
+            version = 36;
+        }
+        if version == SCHEMA_VERSION {
+            // IF NOT EXISTS 可能掩盖同名旧对象：不可先提交 v38、等下次开库才报错。
+            align_fork_schema(&tx, version)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
@@ -1101,7 +1272,7 @@ fn apply_version(
         // v23：requests 补「积分消耗」一列（请求日志的积分列，见 V23_SCHEMA）
         23 => conn.execute_batch(V23_SCHEMA),
         24 => conn.execute_batch(include_str!("schema_client_identification.sql")),
-        25 => conn.execute_batch(include_str!("schema_tool_images.sql")),
+        25 => align_fork_schema(conn, 24),
         26 => conn.execute_batch(include_str!("schema_maintenance.sql")),
         27 => conn.execute_batch(include_str!("schema_coding.sql")),
         28 => conn.execute_batch(include_str!("schema_model_recency.sql")),
