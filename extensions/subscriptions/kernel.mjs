@@ -1,11 +1,13 @@
 // 代理内核监管：把订阅里的节点转成本机 mixed 监听端口，供 route-sidecar 使用。
 // 只依赖 Node 内置模块；内核二进制由用户下载或指定路径。
 import { spawn, spawnSync } from 'node:child_process';
-import { createWriteStream, openSync, closeSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
+import { createWriteStream, openSync, closeSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync, renameSync, copyFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 const DEFAULT_BASE = 19100;
 const DEFAULT_END = 19200;
@@ -71,6 +73,67 @@ function probe(port, timeout = 300) {
     socket.once('timeout', () => done(false));
     socket.once('error', () => done(false));
   });
+}
+
+const DEFAULT_RELEASE = 'v1.19.33';
+const ASSETS = {
+  'win32-x64': ['mihomo-windows-amd64-v1.19.33.zip', '6ab2180875f9f6fff8b19386d760daec257f66b45f72b3afc650634272fa837a'],
+  'win32-arm64': ['mihomo-windows-arm64-v1.19.33.zip', 'a2a26869a14634c49f3fbcecc593b498ed8591fbdd7616b24475b3d60b148da3'],
+  'darwin-x64': ['mihomo-darwin-amd64-v1.19.33.gz', '551ae54ef8d77a5e21f7a8185a59b441fb13a0fb0514fcdef5ca2816f6f50015'],
+  'darwin-arm64': ['mihomo-darwin-arm64-v1.19.33.gz', '060b64b0f2c9a310831db0fe4adb2878de67bfa606c311813c1f13966aa504b6'],
+  'linux-x64': ['mihomo-linux-amd64-v1.19.33.gz', '132f6f3edf9a65e62f04853aed3358472e0b2b7666daa8419edfa2ddf5bb6323'],
+  'linux-arm64': ['mihomo-linux-arm64-v1.19.33.gz', 'ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187'],
+};
+
+function defaultAsset() {
+  const entry = ASSETS[`${process.platform}-${process.arch}`];
+  if (!entry) return null;
+  const [asset, sha256] = entry;
+  return { asset, sha256, version: DEFAULT_RELEASE, url: `https://github.com/MetaCubeX/mihomo/releases/download/${DEFAULT_RELEASE}/${asset}` };
+}
+
+function walk(dir) {
+  const found = [];
+  for (const name of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, name.name);
+    if (name.isDirectory()) found.push(...walk(full));
+    else found.push(full);
+  }
+  return found;
+}
+
+function extractArchive(archive, dir) {
+  mkdirSync(dir, { recursive: true });
+  const head = readFileSync(archive).subarray(0, 4);
+  const isZip = head[0] === 0x50 && head[1] === 0x4b;
+  // Expand-Archive 只认 .zip 后缀，下载临时文件后缀是 .download，先复制成带后缀的副本。
+  const temp = join(dir, isZip ? 'archive.zip' : 'archive.gz');
+  copyFileSync(archive, temp);
+  if (!isZip) {
+    const out = join(dir, 'mihomo');
+    writeFileSync(out, gunzipSync(readFileSync(temp)));
+    rmSync(temp, { force: true });
+    return out;
+  }
+  if (isZip) {
+    const quote = (value) => `'${String(value).replace(/'/g, "''")}'`;
+    const command = process.platform === 'win32'
+      ? ['powershell', ['-NoProfile', '-NonInteractive', '-Command', `Expand-Archive -LiteralPath ${quote(temp)} -DestinationPath ${quote(dir)} -Force`]]
+      : ['unzip', ['-o', temp, '-d', dir]];
+    const unzip = spawnSync(command[0], command[1], { encoding: 'utf8', windowsHide: true });
+    if (unzip.status !== 0) throw new Error(`解压内核失败：${(unzip.stderr || '').trim() || unzip.status}`);
+    rmSync(temp, { force: true });
+  } else {
+    const tar = spawnSync('tar', ['-xf', basename(temp), '-C', dir], { cwd: dirname(temp), encoding: 'utf8', windowsHide: true });
+    if (tar.status !== 0) throw new Error(`解压内核失败：${(tar.stderr || '').trim() || tar.status}`);
+    rmSync(temp, { force: true });
+  }
+  const binary = walk(dir).find((file) => {
+    const name = basename(file).toLowerCase();
+    return name.startsWith('mihomo') && !name.endsWith('.zip') && !name.endsWith('.gz');
+  });
+  if (!binary) throw new Error('压缩包中没有找到 mihomo 可执行文件');
+  return binary;
 }
 
 export class Kernel {
@@ -154,26 +217,39 @@ export class Kernel {
       portEnd: settings.portEnd,
       path: this.binary(),
       downloadUrl: settings.downloadUrl,
+      defaultDownloadUrl: defaultAsset()?.url || '',
+      defaultVersion: DEFAULT_RELEASE,
     };
   }
 
   async download(url) {
-    const target = url || this.settings().downloadUrl;
-    if (!target) throw new Error('缺少内核下载地址');
+    const fallback = defaultAsset();
+    const target = url || this.settings().downloadUrl || fallback?.url;
+    if (!target) throw new Error('缺少内核下载地址，且当前平台没有内置默认包');
     if (this.downloading) throw new Error('内核正在下载');
     const file = this.binary();
     mkdirSync(dirname(file), { recursive: true });
-    const part = file + '.part';
+    const part = file + '.download';
     this.downloading = true;
     this.progress = { received: 0, total: 0 };
     this.error = '';
     try {
       await this._downloadTo(target, part);
       if (statSync(part).size > DOWNLOAD_LIMIT) throw new Error('内核文件超过 200 MiB');
+      const expected = fallback && target === fallback.url ? fallback.sha256 : '';
+      if (expected) {
+        const digest = createHash('sha256').update(readFileSync(part)).digest('hex');
+        if (digest !== expected) throw new Error('内核压缩包 sha256 与官方发布不一致，已拒绝');
+      }
+      const extractDir = join(this.dir, 'extract');
+      rmSync(extractDir, { recursive: true, force: true });
+      const binary = extractArchive(part, extractDir);
       rmSync(file, { force: true });
-      writeFileSync(file, readFileSync(part));
+      copyFileSync(binary, file);
+      rmSync(extractDir, { recursive: true, force: true });
       rmSync(part, { force: true });
       if (process.platform !== 'win32') chmodSync(file, 0o755);
+      this.versionCache = '';
       return { path: file, bytes: statSync(file).size };
     } catch (error) {
       this.error = String(error.message || error);
@@ -189,7 +265,7 @@ export class Kernel {
     return new Promise((resolve, reject) => {
       if (redirects > 3) { reject(new Error('下载重定向次数过多')); return; }
       const getter = url.startsWith('https:') ? httpsGet : httpGet;
-      const request = getter(url, { timeout: 20_000 }, (response) => {
+      const request = getter(url, { timeout: 120_000 }, (response) => {
         if ([301, 302, 307, 308].includes(response.statusCode)) {
           response.resume();
           const next = new URL(response.headers.location || '', url).toString();
