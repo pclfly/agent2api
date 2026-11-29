@@ -158,11 +158,20 @@ export class Scheduler {
   }
 }
 
-export function loadConfig(raw) {
+export function loadConfig(raw, read = readFileSync) {
   if (type(raw) !== 'object') throw new Error('config must be an object');
-  if (!Array.isArray(raw.nodes) || raw.nodes.length === 0) throw new Error('nodes required');
+  let nodes = raw.nodes;
+  if (raw.nodesFile !== undefined) {
+    if (typeof raw.nodesFile !== 'string' || !raw.nodesFile) throw new Error('nodesFile invalid');
+    let extra;
+    try { extra = JSON.parse(read(raw.nodesFile, 'utf8')); }
+    catch { throw new Error('nodesFile unreadable'); }
+    if (!extra || !Array.isArray(extra.nodes)) throw new Error('nodesFile nodes invalid');
+    nodes = [...(Array.isArray(raw.nodes) ? raw.nodes : []), ...extra.nodes];
+  }
+  if (!Array.isArray(nodes) || nodes.length === 0) throw new Error('nodes required');
   const ids = new Set();
-  for (const node of raw.nodes) {
+  for (const node of nodes) {
     if (typeof node.id !== 'string' || !node.id || node.id.length > 200 || ids.has(node.id)) {
       throw new Error('node id invalid or duplicated');
     }
@@ -180,7 +189,7 @@ export function loadConfig(raw) {
     }
     if (!Number.isInteger(account.priority)) throw new Error('account priority invalid');
   }
-  return raw;
+  return { ...raw, nodes };
 }
 
 function type(value) {

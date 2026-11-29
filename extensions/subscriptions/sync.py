@@ -25,7 +25,7 @@ MAX_NAME = 120
 MAX_ARTIFACT = 256 * 1024 * 1024
 TIMEOUT = 15
 REDIRECTS = 3
-SCHEMES = ('ss', 'vmess', 'trojan', 'vless')
+SCHEMES = ('ss', 'vmess', 'trojan', 'vless', 'http', 'https', 'socks5', 'socks5h')
 LOOPBACK = ('127.0.0.1', '::1', 'localhost')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 BAD_HOST = set('<>"\\/|?#@ \t\r\n')
@@ -132,26 +132,36 @@ def parse_url_like(scheme, rest, where):
         raise Invalid(f'{where} 的 {scheme} 端口无效。')
     if not parts.hostname or not port:
         raise Invalid(f'{where} 的 {scheme} 端点缺少主机或端口。')
-    credential = urllib.parse.unquote(parts.username or '')
+    username = urllib.parse.unquote(parts.username or '')
+    password = urllib.parse.unquote(parts.password or '')
+    credential = username if not password else f'{username}:{password}'
+    if scheme in ('http', 'https', 'socks5', 'socks5h'):
+        if not username and not password:
+            credential = ''
+        return check_host(parts.hostname, where), check_port(port, where), credential, name, username, password
     if not credential:
         raise Invalid(f'{where} 的 {scheme} 链接缺少凭据。')
-    return check_host(parts.hostname, where), check_port(port, where), credential, name
+    return check_host(parts.hostname, where), check_port(port, where), credential, name, username, password
 
 
 def parse_line(line, where):
     scheme, sep, rest = line.partition('://')
     if not sep or scheme not in SCHEMES:
         raise Invalid(f'{where} 不是受支持的节点链接。')
+    username = password = ''
     if scheme == 'ss':
         host, port, credential, name = parse_ss(rest, where)
+        if ':' in credential:
+            username, password = credential.split(':', 1)
     elif scheme == 'vmess':
         host, port, credential, name = parse_vmess(rest, where)
     else:
-        host, port, credential, name = parse_url_like(scheme, rest, where)
+        host, port, credential, name, username, password = parse_url_like(scheme, rest, where)
     digest = hashlib.sha256(f'{scheme}\0{credential}'.encode('utf-8')).hexdigest()
     node_id = hashlib.sha256(f'{scheme}\0{host}\0{port}\0{digest}'.encode('utf-8')).hexdigest()[:16]
     return {'id': node_id, 'scheme': scheme, 'host': host, 'port': port,
-            'name': name or f'{scheme}-{host}:{port}', 'credentialSha256': digest}
+            'name': name or f'{scheme}-{host}:{port}', 'credentialSha256': digest,
+            '_username': username, '_password': password}
 
 
 def body_lines(body):
@@ -201,7 +211,7 @@ def analyze(body):
 
 
 def parse_subscription(body):
-    return analyze(body)[0]
+    return public_result(analyze(body)[0])
 
 
 def origin(url):
@@ -282,12 +292,41 @@ def write_atomic(directory, name, data, mode=0o644):
         raise
 
 
-def emit(result, directory, raw_lines, store_raw):
-    payload = json.dumps(result, ensure_ascii=False, indent=2).encode('utf-8') + b'\n'
+def public_result(result):
+    return {'nodes': [{key: value for key, value in node.items() if not key.startswith('_')}
+                      for node in result['nodes']],
+            'counts': result['counts'], 'skippedLines': result['skippedLines']}
+
+
+def sidecar_nodes(result, group):
+    nodes = []
+    for node in result['nodes']:
+        if node['scheme'] not in ('http', 'https', 'socks5', 'socks5h'):
+            continue
+        nodes.append({'id': f"sub-{node['id']}", 'protocol': node['scheme'],
+                      'host': node['host'], 'port': node['port'], 'tier': 'cold',
+                      'group': group, 'username': node.get('_username', ''),
+                      'password': node.get('_password', ''), 'ready': True})
+    return {'nodes': nodes}
+
+
+def emit(result, directory, raw_lines, store_raw, sidecar_path=None, group='subscription'):
+    newline = chr(10)
+    payload = (json.dumps(public_result(result), ensure_ascii=False, indent=2) + newline).encode('utf-8')
     if store_raw:
-        secret = '\n'.join(raw_lines) + '\n'
+        secret = newline.join(raw_lines) + newline
         write_atomic(directory, 'nodes.secret.txt', secret.encode('utf-8'), 0o600)
     write_atomic(directory, 'nodes.json', payload)
+    if sidecar_path:
+        body = (json.dumps(sidecar_nodes(result, group), ensure_ascii=False, indent=2) + newline).encode('utf-8')
+        parent = os.path.dirname(os.path.abspath(sidecar_path)) or '.'
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix='.tmp-')
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(body)
+        if os.name == 'posix':
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, sidecar_path)
     return payload
 
 
@@ -339,11 +378,15 @@ def main(argv):
     parse_cmd.add_argument('--in', dest='source', required=True)
     parse_cmd.add_argument('--out', required=True)
     parse_cmd.add_argument('--store-raw', action='store_true')
+    parse_cmd.add_argument('--emit-sidecar')
+    parse_cmd.add_argument('--group', default='subscription')
     fetch_cmd = sub.add_parser('fetch', help='拉取订阅并解析')
     fetch_cmd.add_argument('--state', required=True)
     fetch_cmd.add_argument('--out', required=True)
     fetch_cmd.add_argument('--store-raw', action='store_true')
     fetch_cmd.add_argument('--allow-local-http', action='store_true')
+    fetch_cmd.add_argument('--emit-sidecar')
+    fetch_cmd.add_argument('--group', default='subscription')
     verify_cmd = sub.add_parser('verify', help='校验内核工件哈希')
     verify_cmd.add_argument('--file', required=True)
     verify_cmd.add_argument('--sha256', required=True)
@@ -368,7 +411,7 @@ def main(argv):
             body = fetch(state['url'], state['allowHosts'], args.allow_local_http)
         result, lines = analyze(body)
         raw = [line for line in lines if '://' in line]
-        payload = emit(result, args.out, raw, args.store_raw)
+        payload = emit(result, args.out, raw, args.store_raw, args.emit_sidecar, args.group)
     except Unsupported as exc:
         sys.stderr.buffer.write(f'拒绝处理：{exc}\n'.encode('utf-8'))
         return 3

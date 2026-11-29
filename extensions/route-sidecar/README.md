@@ -43,6 +43,8 @@ nonDirect/generation`。`nonDirect` 为 true 时，宿主会在这个节点之�
   带上 `exclusions` 重新取一对。
 - 释放失败由租约 TTL 与 sweep 兜底；dormant 只影响冷槽，不影响 resident/manual。
 
+`nodesFile` 会与 `nodes` 合并（同 id 视为重复并拒绝启动），用于引入
+`extensions/subscriptions` 导出的订阅节点；文件由管理页以 0600 写出。
 节点若带 `kernel: "k1"`，就绪状态由监管器维护；`cold` 与 `kernel` 可组合。
 内核进程只在工件哈希匹配时启动，失败只报 `failed`，不会回退直连。
 

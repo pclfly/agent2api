@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>订阅管理</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 system-ui, "Segoe UI", sans-serif; margin: 24px; max-width: 960px; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin: 12px 0; }
+  label { display: grid; gap: 4px; font-size: 12px; opacity: .8; }
+  input, button { font: inherit; padding: 6px 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,.3); }
+  #status { white-space: pre-wrap; margin-top: 12px; opacity: .85; }
+  .error { color: #b00020; }
+</style>
+<h1>订阅管理</h1>
+<p>独立页面：只管理订阅清单与节点导出，不修改官方 Server。令牌只保存在本标签页。</p>
+<form id="auth">
+  <label>管理令牌<input id="token" type="password" size="24" autocomplete="off"></label>
+  <button>连接</button>
+</form>
+<h2>订阅</h2>
+<table><thead><tr><th>ID</th><th>主机</th><th>地址</th><th>操作</th></tr></thead>
+<tbody id="rows"></tbody></table>
+<form id="add">
+  <label>ID<input name="id" size="10" required></label>
+  <label>订阅地址<input name="url" size="34" placeholder="https://…" required></label>
+  <label>允许主机<input name="hosts" size="20" placeholder="a.example,b.example" required></label>
+  <button>保存</button>
+</form>
+<p><button id="apply" type="button">导出给 route-sidecar</button></p>
+<div id="status" role="status"></div>
+<script type="module">
+const tokenInput = document.querySelector('#token');
+const rows = document.querySelector('#rows');
+const status = document.querySelector('#status');
+let token = sessionStorage.getItem('agent2api-sub-token') || '';
+tokenInput.value = token;
+
+const call = async (path, init = {}) => {
+  const response = await fetch(path, { ...init, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body.ok === false) throw new Error(body.error || `HTTP ${response.status}`);
+  return body;
+};
+const show = (text, error) => { status.textContent = text; status.className = error ? 'error' : ''; };
+
+async function load() {
+  const data = await call('/api/config');
+  rows.replaceChildren(...data.subscriptions.map((sub) => {
+    const tr = document.createElement('tr');
+    for (const text of [sub.id, sub.host, sub.url]) {
+      const td = document.createElement('td'); td.textContent = text; tr.append(td);
+    }
+    const actions = document.createElement('td');
+    const sync = document.createElement('button');
+    sync.textContent = '同步'; sync.type = 'button';
+    sync.onclick = async () => {
+      try { const r = await call(`/api/sync/${sub.id}`, { method: 'POST' }); await load(); show(`${sub.id}：解析 ${r.counts.parsed ?? 0}，导出 ${r.exported}，跳过 ${r.counts.skipped ?? 0}`); }
+      catch (e) { show(e.message, true); }
+    };
+    const remove = document.createElement('button');
+    remove.textContent = '删除'; remove.type = 'button';
+    remove.onclick = async () => {
+      try { await call(`/api/subscriptions/${sub.id}`, { method: 'DELETE' }); await load(); show(`已删除 ${sub.id}`); }
+      catch (e) { show(e.message, true); }
+    };
+    actions.append(sync, remove); tr.append(actions);
+    return tr;
+  }));
+}
+
+document.querySelector('#auth').onsubmit = async (event) => {
+  event.preventDefault();
+  token = tokenInput.value.trim();
+  sessionStorage.setItem('agent2api-sub-token', token);
+  try { await load(); show('已连接'); } catch (e) { show(e.message, true); }
+};
+
+document.querySelector('#add').onsubmit = async (event) => {
+  event.preventDefault();
+  const data = new FormData(event.target);
+  try {
+    await call('/api/subscriptions', { method: 'POST', body: JSON.stringify({
+      id: String(data.get('id') || '').trim(),
+      url: String(data.get('url') || '').trim(),
+      allowHosts: String(data.get('hosts') || '').split(',').map((s) => s.trim()).filter(Boolean),
+    }) });
+    event.target.reset();
+    await load();
+    show('已保存，点“同步”拉取节点');
+  } catch (e) { show(e.message, true); }
+};
+
+document.querySelector('#apply').onclick = async () => {
+  try { const r = await call('/api/apply', { method: 'POST' }); show(`已写入 ${r.path}（${r.nodes} 个节点）`); }
+  catch (e) { show(e.message, true); }
+};
+
+if (token) load().catch((e) => show(e.message, true));
+</script>
+</html>

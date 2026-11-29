@@ -1,0 +1,8 @@
+{
+  "name": "agent2api-subscription-manager",
+  "private": true,
+  "type": "module",
+  "description": "独立订阅管理页（不修改官方 Server）",
+  "scripts": { "test": "node --test" },
+  "engines": { "node": ">=18.2" }
+}

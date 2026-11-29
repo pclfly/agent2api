@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { Scheduler, createServer, loadConfig } from '../sidecar.mjs';
 
@@ -102,6 +105,20 @@ test('no available candidate is a deny, never a silent direct fallback', () => {
   const denied = scheduler.select({ requestId: 'r1', accountRef: 'acct-a', attempt: 2 });
   assert.equal(denied.decision, 'deny');
   assert.equal(denied.reason, 'no_candidate');
+});
+
+
+test('nodesFile merges generated subscription nodes', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'route-nodes-'));
+  const file = path.join(dir, 'generated.json');
+  writeFileSync(file, JSON.stringify({ nodes: [node('sub-1', 'cold', { group: 'sub' })] }));
+  const merged = loadConfig({ nodes: [node('n1')], nodesFile: file });
+  assert.equal(merged.nodes.length, 2);
+  assert.equal(new Scheduler(merged).nodes.size, 2);
+  const duplicate = { nodes: [node('n1')], nodesFile: file.replace('generated.json', 'dup.json') };
+  writeFileSync(duplicate.nodesFile, JSON.stringify({ nodes: [node('n1')] }));
+  assert.throws(() => loadConfig(duplicate), /duplicated/);
+  assert.throws(() => loadConfig({ nodes: [node('n1')], nodesFile: path.join(dir, 'missing.json') }), /nodesFile/);
 });
 
 test('config validation rejects unsafe shapes', () => {

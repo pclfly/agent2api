@@ -198,6 +198,26 @@ class Cli(unittest.TestCase):
         if os.name == 'posix':
             self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
 
+    def test_http_proxy_uri_and_sidecar_export(self):
+        lines = ['http://user:pass@proxy.example:8080#hp',
+                 'socks5://proxy.example:1080#sp',
+                 'ss://' + b64('aes-256-gcm:secret@example.com:8388') + '#ss']
+        source = self.write('body.txt', chr(10).join(lines))
+        out = self.root / 'out'
+        sidecar = self.root / 'generated.json'
+        p = run(['parse', '--in', str(source), '--out', str(out), '--emit-sidecar', str(sidecar)])
+        self.assertEqual((p.returncode, p.stderr), (0, b''))
+        inventory = json.loads((out / 'nodes.json').read_bytes())
+        self.assertEqual(inventory['counts']['parsed'], 3)
+        self.assertNotIn('user', json.dumps(inventory))
+        exported = json.loads(sidecar.read_bytes())
+        self.assertEqual([n['protocol'] for n in exported['nodes']], ['http', 'socks5'])
+        http = exported['nodes'][0]
+        self.assertEqual((http['username'], http['password']), ('user', 'pass'))
+        self.assertNotIn('aes-256-gcm', json.dumps(exported))
+        if os.name == 'posix':
+            self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600)
+
     def test_failed_parse_leaves_no_output(self):
         source = self.write('body.txt', 'not a subscription at all')
         out = self.root / 'out'
