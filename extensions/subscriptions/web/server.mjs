@@ -1,5 +1,5 @@
 // 独立订阅管理页的后端：只监听 loopback、Bearer token；管理订阅清单、
-// 触发 extensions/subscriptions/sync.py，并把可用的 http/socks 节点导出给
+// 触发 extensions/subscriptions/sync.mjs，并把可用的 http/socks 节点导出给
 // route-sidecar（nodesFile）。不修改官方 Server，也不碰官方设置页。
 import http from 'node:http';
 import { spawnSync } from 'node:child_process';
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SYNC = path.resolve(HERE, '..', 'sync.py');
+const SYNC = path.resolve(HERE, '..', 'sync.mjs');
 const ID = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const BODY = 64 * 1024;
 
@@ -136,17 +136,17 @@ export class Manager {
     const stateFile = path.join(dirs.state, 'state.json');
     writeJson(stateFile, { url: sub.url, allowHosts: sub.allowHosts });
     // Linux/OpenWrt 通常只有 python3，Windows 的启动器是 python。
-    const python = process.env.AGENT2API_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-    // add() 已把 http 限制在回环地址；这里补上 sync.py 的显式本地开关，
+    // 同步器是 Node 实现，直接复用当前可执行文件，目标机不再需要 Python。
+    // add() 已把 http 限制在回环地址；这里补上显式本地开关，
     // 否则本机测试订阅会被“必须是 https”拒绝（公网地址仍走 https）。
     const local = ['127.0.0.1', '::1', 'localhost'].includes(new URL(sub.url).hostname);
     const args = [SYNC, 'fetch', '--state', stateFile, '--out', dirs.state,
       '--emit-sidecar', dirs.sidecar, '--group', sub.id];
     if (local) args.push('--allow-local-http');
-    const result = spawnSync(python, args, { encoding: 'utf8', timeout: 120_000 });
+    const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 120_000 });
     if (result.status !== 0) {
       const detail = String(result.stderr || '').trim().split(String.fromCharCode(10)).filter(Boolean).pop();
-      throw new Error(detail ? `同步失败：${detail}` : `同步失败：sync.py 退出码 ${result.status}`);
+      throw new Error(detail ? `同步失败：${detail}` : `同步失败：sync.mjs 退出码 ${result.status}`);
     }
     return {
       inventory: readJson(dirs.inventory, { nodes: [], counts: {} }),

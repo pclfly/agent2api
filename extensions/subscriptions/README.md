@@ -17,17 +17,11 @@ python -I -B test_sync.py
 
 ## 运行依赖
 
-- **Node.js 18+**：官方侧边栏的管理进程（`web/server.mjs`）和 `route-sidecar` 都是 Node。
-- **Python 3.8+**：`sync.py` 只使用标准库，无第三方包。Windows 默认执行 `python`，
-  Linux/OpenWrt 默认执行 `python3`；可用 `AGENT2API_PYTHON` 指定解释器路径。
-- 官方 Server 二进制本身不内置 Node/Python，也不自动携带 `extensions/` 目录；
-  换机器或软路由部署时要把本目录一并复制过去，或只搬 `generated-nodes.json`。
-
-不想在目标机装 Python 时：
-
-1. 在主力机同步并导出 `generated-nodes.json`，把该文件复制到目标机，
-   `route-sidecar` 的 `nodesFile` 指向它即可（目标机只需 Node 跑 sidecar）；
-2. 或把 `sync.py` 换成 Node 实现（当前未提供），整个外挂就只需要 Node。
+- **Node.js 18+**：同步器 `sync.mjs`、管理进程 `web/server.mjs` 和 `route-sidecar` 都是 Node，
+  不再需要 Python。
+- `sync.py` 保留为历史参考实现，管理进程不会调用它；新部署不要依赖 Python。
+- 官方 Server 二进制不内置 Node，也不自动携带 `extensions/` 目录；换机器或软路由
+  部署时把本目录一并复制过去即可。
 
 ## 管理入口（官方侧边栏，宿主自动启动）
 
@@ -66,7 +60,7 @@ node web/server.mjs --data .\data --token-file .\seam.token --port 18081
 生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里（可填主机本身或父域，如 `example.com` 覆盖 `sub.example.com`）；URL 不得内嵌凭据、
 查询串或片段；不跟随跨源重定向；不读错误响应正文；正文上限 4 MiB、节点上限 1000。
 
-**解析**：接受三种正文：明文节点行、整段 base64 包裹、Clash YAML（含 base64 包裹
+**解析**（`sync.mjs` 与历史 `sync.py` 行为一致）：接受三种正文：明文节点行、整段 base64 包裹、Clash YAML（含 base64 包裹
 的 YAML）。Clash 读取顶层 `proxies:` 的 `http/https/socks5/ss/vmess/trojan/vless`，
 不依赖 PyYAML；`proxy-groups`/`rules` 等其它键忽略，不支持的代理类型逐条跳过。
 节点列表识别 `ss`（SIP002 与整体 base64 两种）、`vmess`（base64 JSON）、`trojan`、
