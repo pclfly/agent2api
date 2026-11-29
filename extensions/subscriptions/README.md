@@ -49,7 +49,7 @@ node web/server.mjs --data .\data --token-file .\seam.token --port 18081
 此时用 `http://127.0.0.1:<网关端口>` 直接打开面板。
 
 **取数约束**：只允许 `https`；`--allow-local-http` 只对 `127.0.0.1`/`::1`/`localhost`
-生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里；URL 不得内嵌凭据、
+生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里（可填主机本身或父域，如 `example.com` 覆盖 `sub.example.com`）；URL 不得内嵌凭据、
 查询串或片段；不跟随跨源重定向；不读错误响应正文；正文上限 4 MiB、节点上限 1000。
 
 **解析**：接受三种正文：明文节点行、整段 base64 包裹、Clash YAML（含 base64 包裹
