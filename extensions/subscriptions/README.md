@@ -15,6 +15,20 @@ python -I -B test_sync.py
 `http/https/socks5/socks5h` 节点；`nodes.json` 与标准输出始终只有
 `credentialSha256`。`ss/vmess/trojan/vless` 需要内核转成本地端口，不进入该文件。
 
+## 运行依赖
+
+- **Node.js 18+**：官方侧边栏的管理进程（`web/server.mjs`）和 `route-sidecar` 都是 Node。
+- **Python 3.8+**：`sync.py` 只使用标准库，无第三方包。Windows 默认执行 `python`，
+  Linux/OpenWrt 默认执行 `python3`；可用 `AGENT2API_PYTHON` 指定解释器路径。
+- 官方 Server 二进制本身不内置 Node/Python，也不自动携带 `extensions/` 目录；
+  换机器或软路由部署时要把本目录一并复制过去，或只搬 `generated-nodes.json`。
+
+不想在目标机装 Python 时：
+
+1. 在主力机同步并导出 `generated-nodes.json`，把该文件复制到目标机，
+   `route-sidecar` 的 `nodesFile` 指向它即可（目标机只需 Node 跑 sidecar）；
+2. 或把 `sync.py` 换成 Node 实现（当前未提供），整个外挂就只需要 Node。
+
 ## 管理入口（官方侧边栏，宿主自动启动）
 
 headless server 启动时会自动拉起本目录的管理进程：

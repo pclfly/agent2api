@@ -135,7 +135,8 @@ export class Manager {
     mkdirSync(dirs.state, { recursive: true });
     const stateFile = path.join(dirs.state, 'state.json');
     writeJson(stateFile, { url: sub.url, allowHosts: sub.allowHosts });
-    const python = process.env.AGENT2API_PYTHON || 'python';
+    // Linux/OpenWrt 通常只有 python3，Windows 的启动器是 python。
+    const python = process.env.AGENT2API_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
     // add() 已把 http 限制在回环地址；这里补上 sync.py 的显式本地开关，
     // 否则本机测试订阅会被“必须是 https”拒绝（公网地址仍走 https）。
     const local = ['127.0.0.1', '::1', 'localhost'].includes(new URL(sub.url).hostname);
