@@ -25,10 +25,15 @@
 
 因此本次只建立同提交的新分支 `custom/3.6.1-plugins`，不移动旧分支。
 
-## 若要把旧分支名指向新线（需要单独授权）
+## 执行记录（2026-11-29 已执行）
 
-前提：主工作树不能停留在 `custom/agent2api-server`（当前有未提交的 `AGENTS.md`、
-`ck.tmp.log`、`docs/diagrams/`、`docs/upstream-sync-review.md`），且必须先备份。
+旧分支名已指向新线：`custom/agent2api-server` 与 `custom/3.6.1-plugins` 同为
+`c2938d28`；远端 `origin/custom/agent2api-server` 已用 `--force-with-lease` 更新，
+旧提交同时保留在 `origin/backup/custom-pre-3.6.1-20261129` 与本地
+`backup/custom-baseline-20261128`。主工作树已切到 `custom/3.6.1-plugins`。
+
+执行前的状态是：主工作树停留在 `custom/agent2api-server`，存在未提交的
+`AGENTS.md` 与若干未跟踪脚本/日志；这些已通过 stash 与补丁备份处理。
 
 ```powershell
 cd D:\Ai\api\agent2api-dev\Agent2API
