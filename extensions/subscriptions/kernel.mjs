@@ -245,7 +245,7 @@ export class Kernel {
     return providers;
   }
 
-  _allocate(providers) {
+  async _allocate(providers) {
     const settings = this.settings();
     const saved = readJson(this.portsFile, {});
     const used = new Set();
@@ -256,10 +256,10 @@ export class Kernel {
       for (const name of provider.names) {
         const key = `${provider.sub.id}::${name}`;
         let port = saved[key];
-        if (!port || used.has(port)) {
+        if (!port || used.has(port) || await probe(port, 200)) {
           port = null;
           while (cursor <= settings.portEnd) {
-            if (!used.has(cursor)) { port = cursor; break; }
+            if (!used.has(cursor) && !(await probe(cursor, 200))) { port = cursor; break; }
             cursor += 1;
           }
         }
@@ -284,7 +284,7 @@ export class Kernel {
     const subs = this.getSubscriptions();
     const providers = this._providers(subs);
     if (!providers.length) throw new Error('没有可用的 Clash YAML 订阅（本地节点列表无法交给内核）');
-    const listeners = this._allocate(providers);
+    const listeners = await this._allocate(providers);
     if (!listeners.length) throw new Error('端口区间已满或无效，无法分配监听端口');
     const groups = listeners.map((item, index) => ({
       name: `wl_${index}`, type: 'select', use: [item.provider], filter: `^${escapeRegex(item.name)}$`,
