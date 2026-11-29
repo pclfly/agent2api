@@ -75,10 +75,35 @@ export class Manager {
           nodes: Array.isArray(inventory?.nodes) ? inventory.nodes.length : 0,
           schemes,
           exclude: sub.exclude || [],
+          listen: sub.listen || [],
+          kernelAvailable: this.kernel.availableFor({ ...sub, rawFile: path.join(this._dirs(sub.id).state, 'raw.bin') }).length,
           ports: this.kernel.listenersFor(sub.id).map((item) => ({ name: item.name, port: item.port })),
         };
       }),
     };
+  }
+
+  kernelNodes(id) {
+    const sub = readJson(this.configFile, { subscriptions: [] }).subscriptions.find((item) => item.id === id);
+    if (!sub) throw new Invalid('订阅不存在');
+    return {
+      nodes: this.kernel.availableFor({ ...sub, rawFile: path.join(this._dirs(id).state, 'raw.bin') }),
+    };
+  }
+
+  async setListen(id, names) {
+    if (typeof id !== 'string' || !ID.test(id)) throw new Invalid('id 不合法');
+    if (!Array.isArray(names) || names.some((name) => typeof name !== 'string')) throw new Invalid('names 必须是字符串数组');
+    const config = readJson(this.configFile, { subscriptions: [] });
+    const sub = config.subscriptions.find((item) => item.id === id);
+    if (!sub) throw new Invalid('订阅不存在');
+    const available = new Set(this.kernel.availableFor({ ...sub, rawFile: path.join(this._dirs(id).state, 'raw.bin') }).map((item) => item.name));
+    sub.listen = [...new Set(names)].filter((name) => available.has(name));
+    writeJson(this.configFile, config);
+    if (this.kernel.running()) {
+      try { await this.kernel.restart(); } catch { /* 状态里记录错误 */ }
+    }
+    return { id, listen: sub.listen, status: this.kernel.status() };
   }
 
   nodes(id) {
@@ -399,6 +424,15 @@ export function createServer(manager) {
         .catch((error) => send(500, { ok: false, error: error.message }));
       return;
     }
+    const kernelNodesMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/kernel-nodes$/);
+    if (request.method === 'GET' && kernelNodesMatch) {
+      try { return send(200, { ok: true, ...manager.kernelNodes(kernelNodesMatch[1]) }); }
+      catch (error) { return send(400, { ok: false, error: error.message }); }
+    }
+    const listenMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/listen$/);
+    if (request.method === 'POST' && listenMatch) {
+      // body 在下面的统一解析器里读取
+    }
     const nodesMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/nodes$/);
     if (request.method === 'GET' && nodesMatch) {
       try { return send(200, { ok: true, ...manager.nodes(nodesMatch[1]) }); }
@@ -454,6 +488,13 @@ export function createServer(manager) {
             try { await manager.prepareKernel(); await manager.kernel.start(); } catch { /* 安装成功但启动失败时由状态显示原因 */ }
             send(200, { ok: true, ...result, kernel: manager.kernel.status() });
           })
+          .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
+      const listenMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/listen$/);
+      if (request.method === 'POST' && listenMatch) {
+        manager.setListen(listenMatch[1], body?.names || [])
+          .then((result) => send(200, { ok: true, ...result }))
           .catch((error) => send(400, { ok: false, error: error.message }));
         return;
       }

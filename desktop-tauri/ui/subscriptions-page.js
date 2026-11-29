@@ -19,6 +19,8 @@
   let nodesBody = null;
   let nodesTitle = null;
   let kernelBox = null;
+  let kernelList = null;
+  let listenSub = null;
   let editing = null;
   let syncKindFields = null;
   let styled = false;
@@ -77,6 +79,9 @@
   .sub-kernel-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
   .sub-kernel-state { font-size: 12px; font-weight: 500; color: #2563eb; }
   .sub-kernel-meta { font-size: 11px; opacity: .6; overflow-wrap: anywhere; }
+  .sub-kernel-list { display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow: auto; padding: 8px; border: 1px solid rgba(127,127,127,.25); border-radius: 8px; }
+  .sub-kernel-node { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .sub-kernel-node span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(127,127,127,.4); opacity: .8; }
   .sub-badge.file { border-color: rgba(220,147,46,.5); color: #b9770e; opacity: 1; }
   .sub-schemes { font-size: 11px; opacity: .6; }
@@ -287,7 +292,8 @@
         el('span', { text: countsText(sub) }),
         el('span', { text: `同步 ${fmtTime(sub.lastSyncAt)}` }),
       ]),
-      (sub.schemes || []).length ? el('div', { class: 'sub-schemes', text: '类型 ' + sub.schemes.join(' / ') }) : null,
+      (sub.schemes || []).length ? el('div', { class: 'sub-schemes', text: '直连解析 ' + sub.schemes.join(' / ') }) : null,
+      sub.kernelAvailable ? el('div', { class: 'sub-schemes', text: `内核可监听 ${sub.kernelAvailable} 个，已选 ${(sub.listen || []).length} 个` }) : null,
       (sub.ports || []).length ? el('div', { class: 'sub-schemes', text: '监听端口 ' + sub.ports.map((item) => item.port).join(', ') }) : null,
       (sub.exclude || []).length ? el('div', { class: 'sub-schemes', text: '过滤词 ' + sub.exclude.join(' / ') }) : null,
       sub.lastError ? el('div', { class: 'sub-error-line', text: `上次失败：${sub.lastError}` }) : null,
@@ -327,21 +333,39 @@
 
   async function openNodes(sub) {
     busy(async () => {
-      const data = await api(`/api/subscriptions/${sub.id}/nodes`);
-      nodesTitle.textContent = `${sub.name || sub.id}：${data.nodes.length} 个节点`;
-      const rows = data.nodes.map((node) => el('tr', {}, [
+      listenSub = sub;
+      const [parsed, kernel] = await Promise.all([
+        api(`/api/subscriptions/${sub.id}/nodes`).catch(() => ({ nodes: [], counts: {} })),
+        api(`/api/subscriptions/${sub.id}/kernel-nodes`).catch(() => ({ nodes: [] })),
+      ]);
+      nodesTitle.textContent = `${sub.name || sub.id}：解析 ${parsed.nodes.length} 个 · 内核可监听 ${kernel.nodes.length} 个`;
+      const rows = parsed.nodes.map((node) => el('tr', {}, [
         el('td', { text: (node.scheme || '').toUpperCase() }),
         el('td', { text: node.name || '' }),
         el('td', { class: 'mono', text: node.host }),
         el('td', { text: String(node.port ?? '') }),
         el('td', { class: 'mono', text: (node.credentialSha256 || '').slice(0, 12) }),
       ]));
-      nodesBody.replaceChildren(...(rows.length ? rows : [el('tr', {}, [el('td', { colspan: '5', text: '没有节点' })])]));
+      nodesBody.replaceChildren(...(rows.length ? rows : [el('tr', {}, [el('td', { colspan: '5', text: '没有解析出的节点' })])]));
+
+      const selected = kernel.nodes.filter((node) => node.selected).length;
+      kernelList.replaceChildren(
+        el('div', { class: 'sub-hint', text: `勾选后分配监听端口（已选 ${selected} / 共 ${kernel.nodes.length}）。不勾选不会监听。` }),
+        ...(kernel.nodes.length ? kernel.nodes.map((node) => {
+          const box = el('input', { type: 'checkbox', value: node.name });
+          box.checked = !!node.selected;
+          return el('label', { class: 'sub-kernel-node' }, [
+            box,
+            el('span', { text: node.name }),
+            node.port ? el('span', { class: 'sub-schemes', text: `端口 ${node.port}` }) : null,
+          ]);
+        }) : [el('div', { class: 'sub-hint', text: '没有可交给内核的 Clash 节点；纯节点列表无法监听。' })]),
+      );
       nodesDialog.showModal();
-      const skipped = data.counts?.skipped ?? 0;
-      setStatus(`已载入 ${data.nodes.length} 个节点${skipped ? `，${skipped} 行无法解析` : ''}`);
+      setStatus(`已载入解析节点 ${parsed.nodes.length} 个，内核节点 ${kernel.nodes.length} 个`);
     });
   }
+
 
   function qrButton(urlInput, hostsInput) {
     if (typeof window.BarcodeDetector !== 'function') return null;
@@ -403,6 +427,7 @@
     dialog = el('dialog', { class: 'sub-dialog' });
     nodesTitle = el('h3', { text: '节点' });
     nodesBody = el('tbody');
+    kernelList = el('div', { class: 'sub-kernel-list' });
     nodesDialog = el('dialog', { class: 'sub-dialog' }, [
       el('div', { class: 'sub-form' }, [
         nodesTitle,
@@ -415,7 +440,19 @@
             nodesBody,
           ]),
         ]),
+        el('h3', { text: '内核节点（手动勾选监听）' }),
+        kernelList,
         el('div', { class: 'sub-dialog-actions' }, [
+          el('button', {
+            type: 'button', class: 'sub-btn sub-primary', text: '保存监听',
+            onclick: () => busy(async () => {
+              if (!listenSub) return;
+              const names = [...kernelList.querySelectorAll('input[type=checkbox]:checked')].map((box) => box.value);
+              await api(`/api/subscriptions/${listenSub.id}/listen`, { method: 'POST', body: JSON.stringify({ names }) });
+              await load();
+              setStatus(`已保存 ${names.length} 个监听节点；内核已按选择重启`);
+            }),
+          }),
           el('button', { type: 'button', class: 'sub-btn', text: '关闭', onclick: () => nodesDialog.close() }),
         ]),
       ]),

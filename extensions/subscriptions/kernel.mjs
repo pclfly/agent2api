@@ -300,29 +300,47 @@ export class Kernel {
     });
   }
 
+  _blockFor(rawFile) {
+    if (!rawFile || !existsSync(rawFile)) return null;
+    let text = readFileSync(rawFile, 'utf8');
+    let block = proxiesBlock(text);
+    if (!block && /^[A-Za-z0-9+/=\s]+$/.test(text)) {
+      try {
+        const decoded = Buffer.from(text.replace(/\s+/g, ''), 'base64').toString('utf8');
+        const decodedBlock = proxiesBlock(decoded);
+        if (decodedBlock) { text = decoded; block = decodedBlock; }
+      } catch { /* 不是 base64 YAML */ }
+    }
+    return block;
+  }
+
+  availableFor(sub) {
+    const block = this._blockFor(sub.rawFile);
+    if (!block) return [];
+    const exclude = sub.exclude || [];
+    const selected = new Set(sub.listen || []);
+    const saved = readJson(this.portsFile, {});
+    return proxyNames(block)
+      .filter((name) => !exclude.some((word) => name.includes(word)))
+      .map((name) => ({ name, selected: selected.has(name), port: saved[`${sub.id}::${name}`] || null }));
+  }
+
   _providers(subs) {
     const providerDir = join(this.dir, 'providers');
     mkdirSync(providerDir, { recursive: true });
     const providers = [];
     for (const sub of subs) {
       if (sub.enabled === false) continue;
-      const rawFile = sub.rawFile;
-      if (!rawFile || !existsSync(rawFile)) continue;
-      let text = readFileSync(rawFile, 'utf8');
-      let block = proxiesBlock(text);
-      if (!block && /^[A-Za-z0-9+/=\s]+$/.test(text)) {
-        try {
-          const decoded = Buffer.from(text.replace(/\s+/g, ''), 'base64').toString('utf8');
-          const decodedBlock = proxiesBlock(decoded);
-          if (decodedBlock) { text = decoded; block = decodedBlock; }
-        } catch { /* 不是 base64 YAML */ }
-      }
+      const block = this._blockFor(sub.rawFile);
       if (!block) continue;
       const exclude = sub.exclude || [];
-      const names = proxyNames(block).filter((name) => !exclude.some((word) => name.includes(word)));
+      const selected = new Set(sub.listen || []);
+      // 只有用户手动勾选的节点才分配端口；默认不监听任何节点。
+      const names = proxyNames(block)
+        .filter((name) => selected.has(name) && !exclude.some((word) => name.includes(word)));
       if (!names.length) continue;
       const file = join(providerDir, `p_${sub.id}.yaml`);
-      writeFileSync(file, block.join('\n') + '\n', { mode: 0o600 });
+      writeFileSync(file, block.join(String.fromCharCode(10)) + String.fromCharCode(10), { mode: 0o600 });
       providers.push({ sub, key: `p_${sub.id}`, file, names });
     }
     return providers;
@@ -366,9 +384,7 @@ export class Kernel {
     if (!this.installed()) throw new Error('内核未安装：请先下载或填写可执行文件路径');
     const subs = this.getSubscriptions();
     const providers = this._providers(subs);
-    if (!providers.length) throw new Error('没有可交给内核的 Clash YAML 订阅：请先对订阅点一次“强制刷新”；纯节点列表无法交给内核');
-    const listeners = await this._allocate(providers);
-    if (!listeners.length) throw new Error('端口区间已满或无效，无法分配监听端口');
+    const listeners = providers.length ? await this._allocate(providers) : [];
     const groups = listeners.map((item, index) => ({
       name: `wl_${index}`, type: 'select', use: [item.provider], filter: `^${escapeRegex(item.name)}$`,
     }));
