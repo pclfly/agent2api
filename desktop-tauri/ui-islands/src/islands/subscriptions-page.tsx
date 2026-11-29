@@ -28,6 +28,7 @@ function PoolPage(): React.ReactElement {
   const [tests, setTests] = React.useState<Record<string, { ok: boolean; ms: number; error?: string }>>({})
   const [busy, setBusy] = React.useState('')
   const [selected, setSelected] = React.useState<Set<string>>(new Set())
+  const [notice, setNotice] = React.useState('')
   const [manageOpen, setManageOpen] = React.useState(false)
   const [kernelOpen, setKernelOpen] = React.useState(false)
   const [modal, setModal] = React.useState<{ item: SubscriptionItem | null } | null>(null)
@@ -158,6 +159,7 @@ function PoolPage(): React.ReactElement {
     const items = rows.filter(row => selected.has(`${row.subId}::${row.name}`)).map(row => ({ subId: row.subId, name: row.name }))
     if (!items.length) return
     setBusy('batch')
+    setNotice(action === 'test' ? t('正在测试 {n} 个节点…', { n: items.length }) : t('正在批量{action} {n} 个节点…', { action: action === 'enable' ? t('启用') : t('禁用'), n: items.length }))
     try {
       const response = await fetch('/api/subscriptions/manage', { credentials: 'same-origin' })
       const info = await response.json()
@@ -172,6 +174,15 @@ function PoolPage(): React.ReactElement {
       }
       if (result?.ok && result.pool?.rows) setRows(result.pool.rows)
       if (result?.ok && result.kernel) setKernel(result.kernel)
+      if (!result?.ok) {
+        setNotice(t('批量操作失败：{error}。若提示 404，请先重启 sidecar。', { error: result?.error || `HTTP` }))
+      } else if (action === 'test' && result.results) {
+        const values = Object.values(result.results) as Array<{ ok: boolean }>
+        const ok = values.filter(item => item.ok).length
+        setNotice(t('测试完成：成功 {ok} / 失败 {fail}', { ok, fail: values.length - ok }))
+      } else {
+        setNotice(action === 'enable' ? t('批量启用完成') : t('批量禁用完成'))
+      }
     } finally { setBusy('') }
   }
 
@@ -259,6 +270,8 @@ function PoolPage(): React.ReactElement {
           {t('显示 {shown} / 共 {total} 个出口', { shown: shown.length, total: rows.length })}
         </span>
       </div>
+
+      {notice ? <p className='m-0 text-[11px] text-subtle'>{notice}</p> : null}
 
       <div className='min-h-0 flex-1 overflow-auto rounded-md border border-border'>
         <table className='models-table w-full'>
