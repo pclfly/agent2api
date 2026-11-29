@@ -349,8 +349,9 @@ export class Manager {
     return { pool: this.pool(), kernel: this.kernel.status() };
   }
 
-  async testNode(subId, name) {
-    return this.kernel.testByName(subId, name);
+  async testNode(subId, name, options) {
+    if (typeof subId !== 'string' || !ID.test(subId) || typeof name !== 'string' || !name.trim()) throw new Invalid('缺少有效的订阅或节点名');
+    return this.kernel.testByName(subId, name, options);
   }
 
   async batchToggle(items, enabled) {
@@ -375,14 +376,24 @@ export class Manager {
     return { pool: this.pool(), kernel: this.kernel.status() };
   }
 
-  async batchTest(items) {
-    const results = {};
+  // 旧客户端仍收一次 JSON；新页面使用 /pool/test，谁先完成就先显示谁。
+  async batchTest(items, { signal } = {}) {
+    const unique = new Map();
     for (const item of items) {
-      if (!item?.subId || !item?.name) continue;
-      const key = `${item.subId}::${item.name}`;
-      try { results[key] = await this.kernel.testByName(item.subId, item.name); }
-      catch (error) { results[key] = { ok: false, ms: 0, error: error.message }; }
+      if (typeof item?.subId !== 'string' || !ID.test(item.subId) || typeof item?.name !== 'string' || !item.name.trim()) throw new Invalid('批次包含无效节点');
+      unique.set(`${item.subId}::${item.name}`, item);
     }
+    const entries = [...unique];
+    const results = {};
+    let next = 0;
+    const worker = async () => {
+      while (next < entries.length && !signal?.aborted) {
+        const [key, { subId, name }] = entries[next++];
+        try { results[key] = await this.testNode(subId, name, { signal }); }
+        catch (error) { results[key] = { ok: false, ms: 0, error: error.message }; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, entries.length) }, worker));
     return { results };
   }
 
@@ -489,7 +500,7 @@ export function createServer(manager) {
       return send(200, {
         ok: true,
         version: 2,
-        features: ['file', 'nodes', 'syncAll', 'lastError', 'listen', 'kernel'],
+        features: ['file', 'nodes', 'syncAll', 'lastError', 'listen', 'kernel', 'poolNodeDelay'],
         subscriptions: subscriptions.length,
         enabled: subscriptions.filter((sub) => sub.enabled).length,
         synced: subscriptions.filter((sub) => sub.lastSyncAt).length,
@@ -519,15 +530,6 @@ export function createServer(manager) {
     }
     if (request.method === 'GET' && url.pathname === '/api/pool') {
       return send(200, { ok: true, ...manager.pool() });
-    }
-    if (request.method === 'POST' && url.pathname === '/api/pool/toggle') {
-      // body 在统一解析器里读取
-    }
-    if (request.method === 'POST' && url.pathname === '/api/pool/test') {
-      // body 在统一解析器里读取
-    }
-    if (request.method === 'POST' && url.pathname === '/api/pool/batch') {
-      // body 在统一解析器里读取
     }
     const testMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/test$/);
     if (request.method === 'POST' && testMatch) {
@@ -609,22 +611,23 @@ export function createServer(manager) {
           .catch((error) => send(400, { ok: false, error: error.message }));
         return;
       }
-      if (request.method === 'POST' && url.pathname === '/api/pool/batch') {
-        const items = Array.isArray(body?.items) ? body.items : [];
-        if (body?.action === 'test') {
-          manager.batchTest(items).then((result) => send(200, { ok: true, ...result }))
+      if (request.method === 'POST' && (url.pathname === '/api/pool/test' || url.pathname === '/api/pool/batch')) {
+        if (url.pathname.endsWith('/batch') && body?.action !== 'test') {
+          if (!['enable', 'disable'].includes(body?.action) || !Array.isArray(body.items)) return send(400, { ok: false, error: '批量操作参数无效' });
+          manager.batchToggle(body.items, body.action === 'enable').then((result) => send(200, { ok: true, ...result }))
             .catch((error) => send(400, { ok: false, error: error.message }));
-        } else {
-          manager.batchToggle(items, body?.action === 'enable')
-            .then((result) => send(200, { ok: true, ...result }))
-            .catch((error) => send(400, { ok: false, error: error.message }));
+          return;
         }
-        return;
-      }
-      if (request.method === 'POST' && url.pathname === '/api/pool/test') {
-        manager.testNode(body?.subId, body?.name)
-          .then((result) => send(200, { ok: true, ...result }))
-          .catch((error) => send(400, { ok: false, error: error.message }));
+        const batch = url.pathname.endsWith('/batch');
+        if (batch && (!Array.isArray(body.items) || body.items.length > 1000)) return send(400, { ok: false, error: '请提供最多 1000 个测速节点' });
+        const abort = new AbortController();
+        const closed = () => { if (!response.writableEnded) abort.abort(); };
+        response.once('close', closed);
+        const work = batch ? manager.batchTest(body.items, { signal: abort.signal })
+          : manager.testNode(body?.subId, body?.name, { signal: abort.signal });
+        work.then((result) => { if (!abort.signal.aborted) send(200, { ok: true, ...result }); })
+          .catch((error) => { if (!abort.signal.aborted) send(400, { ok: false, error: error.message }); })
+          .finally(() => response.off('close', closed));
         return;
       }
       const listenMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/listen$/);

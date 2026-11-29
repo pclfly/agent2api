@@ -121,6 +121,73 @@ test('health reports subscription counts', async () => {
   }
 });
 
+test('batched JSON client keeps its contract; independent probes use at most four workers', async () => {
+  const manager = Object.assign(Object.create(Manager.prototype), { token: 't', kernel: {} });
+  let active = 0, peak = 0;
+  const calls = [];
+  manager.kernel.testByName = async (subId, name) => {
+    calls.push(`${subId}::${name}`);
+    peak = Math.max(peak, ++active);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 12));
+      if (subId === 'b') throw new Error('模拟超时');
+      return { ok: true, ms: 5 };
+    } finally { --active; }
+  };
+  const server = createServer(manager);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const items = Array.from({ length: 10 }, (_, i) => ({ subId: i % 2 ? 'b' : 'a', name: `节点 ${Math.floor(i/2)}` }));
+  try {
+    const post = (body) => fetch(`${base}/api/pool/batch`, { method: 'POST', headers: { authorization: 'Bearer t', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const response = await post({ action: 'test', items: [...items, items[0]] });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /application\/json/);
+    const body = await response.json();
+    assert.equal(body.ok, true);
+    assert.equal(peak, 4);
+    assert.equal(calls.length, items.length);
+    for (const item of items) assert.equal(body.results[`${item.subId}::${item.name}`].ok, item.subId === 'a');
+    assert.equal((await post({ action: 'test', items: [null] })).status, 400);
+    assert.equal((await post({ action: 'bad-action', items })).status, 400);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('disconnect aborts in-flight single and batch probes and no remaining work is started', { timeout: 5000 }, async () => {
+  for (const path of ['/api/pool/test', '/api/pool/batch']) {
+    const manager = Object.assign(Object.create(Manager.prototype), { token: 't', kernel: {} });
+    let started = 0, stopped = 0, ready, drained;
+    const allStarted = new Promise((resolve) => { ready = resolve; });
+    const allStopped = new Promise((resolve) => { drained = resolve; });
+    const limit = path.endsWith('/test') ? 1 : 4;
+    manager.kernel.testByName = (_subId, _name, { signal }) => new Promise((resolve) => {
+      if (++started === limit) ready();
+      signal.addEventListener('abort', () => { resolve({ ok: false, ms: 0 }); if (++stopped === limit) drained(); }, { once: true });
+    });
+    const server = createServer(manager);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const abort = new AbortController();
+    try {
+      const items = Array.from({ length: 10 }, (_, i) => ({ subId: 's', name: `node-${i}` }));
+      const work = fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+        method: 'POST', signal: abort.signal, headers: { authorization: 'Bearer t', 'content-type': 'application/json' },
+        body: JSON.stringify(limit === 1 ? items[0] : { action: 'test', items }),
+      });
+      await allStarted;
+      abort.abort();
+      await assert.rejects(work, { name: 'AbortError' });
+      await allStopped;
+      assert.equal(started, limit);
+    } finally {
+      abort.abort(); server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+});
+
 test('local file subscriptions parse without network', async () => {
   const manager = new Manager({ dataDir: dir(), token: 't' });
   const content = ['http://u:p@127.0.0.1:8080#a', 'socks5://127.0.0.1:1080#b', ''].join(String.fromCharCode(10));

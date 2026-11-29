@@ -4,14 +4,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { createWriteStream, openSync, closeSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync, renameSync, copyFileSync } from 'node:fs';
-import { connect } from 'node:net';
-import { get as httpGet, request as httpRequest } from 'node:http';
+import { connect, createServer } from 'node:net';
+import { get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { basename, dirname, join } from 'node:path';
 
 const DEFAULT_BASE = 19100;
 const DEFAULT_END = 19200;
 const DOWNLOAD_LIMIT = 200 * 1024 * 1024;
+const DELAY_QUERY = `url=${encodeURIComponent('http://www.gstatic.com/generate_204')}&timeout=5000`;
+const DELAY_DEADLINE_MS = 6000;
 
 function readJson(file, fallback) {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; }
@@ -372,60 +374,77 @@ export class Kernel {
     return listeners;
   }
 
-  async _freeNear(start) {
-    for (let port = start; port > 1024; port -= 1) {
-      if (!(await probe(port, 120))) return port;
+  async _controllerPort(listeners) {
+    // Ask the OS for a free loopback port, even for portBase=1024. The planned
+    // node listeners are not bound yet, so exclude their ports explicitly.
+    const reserved = new Set(listeners.map((item) => item.port));
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      const port = await new Promise((resolve, reject) => {
+        const server = createServer();
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          const port = server.address().port;
+          server.close((error) => error ? reject(error) : resolve(port));
+        });
+      });
+      if (!reserved.has(port)) return port;
     }
-    return null;
+    throw new Error('未能分配内核测速端口');
   }
 
-  _select(nodeName) {
-    const state = readJson(this.stateFile, {});
-    if (!state.controllerPort || !state.secret) return Promise.reject(new Error('内核测试接口未就绪'));
-    return new Promise((resolve, reject) => {
-      const body = JSON.stringify({ name: nodeName });
-      const request = httpRequest({
-        host: '127.0.0.1', port: state.controllerPort, method: 'PUT',
-        path: '/proxies/wbtest',
-        headers: { authorization: `Bearer ${state.secret}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
-        timeout: 3000,
-      }, (response) => {
-        response.resume();
-        if (response.statusCode >= 200 && response.statusCode < 300) resolve(true);
-        else reject(new Error(`切换测试节点失败：HTTP ${response.statusCode}`));
-      });
-      request.on('timeout', () => request.destroy(new Error('切换测试节点超时')));
-      request.on('error', reject);
-      request.end(body);
-    });
-  }
-
-  async testByName(subId, name) {
-    if (!this.running()) throw new Error('内核未运行，请先启动内核');
-    const listener = this.listenersFor(subId).find((item) => item.name === name);
-    if (listener) return this._probePort(listener.port);
-    const state = readJson(this.stateFile, {});
-    if (!state.testPort) throw new Error('内核测试端口未就绪');
-    await this._select(name);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    return this._probePort(state.testPort);
-  }
-
-  _probePort(port) {
+  async testByName(subId, name, { signal } = {}) {
+    const failed = (error) => ({ ok: false, ms: 0, error });
+    if (signal?.aborted) return failed('测速已取消');
+    if (!this.running()) return failed('内核未运行，请先启动内核');
+    if (typeof subId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(subId) || typeof name !== 'string' || !name) {
+      return failed('订阅 ID 或节点名称无效');
+    }
+    const { controllerPort, secret } = readJson(this.stateFile, {});
+    if (!Number.isInteger(controllerPort) || controllerPort < 1 || controllerPort > 65535 || typeof secret !== 'string' || !secret) {
+      return failed('内核测速接口未就绪，请重启内核');
+    }
+    let path;
+    try {
+      // Address the provider adapter itself, not a global proxy name, listener or mutable group.
+      path = `/providers/proxies/p_${subId}/${encodeURIComponent(name)}/healthcheck?${DELAY_QUERY}`;
+    } catch { return failed('节点名称无效'); }
     return new Promise((resolve) => {
-      const started = Date.now();
-      const request = httpRequest({
-        host: '127.0.0.1', port, method: 'GET',
-        path: 'http://www.gstatic.com/generate_204',
-        headers: { host: 'www.gstatic.com' }, timeout: 5000,
-      }, (response) => {
-        response.resume();
-        resolve({ ok: response.statusCode >= 200 && response.statusCode < 400, ms: Date.now() - started, status: response.statusCode });
+      const request = httpGet({ host: '127.0.0.1', port: controllerPort, path, agent: false,
+        headers: { authorization: `Bearer ${secret}` }, signal }, (response) => {
+        response.on('error', () => finish(failed(signal?.aborted ? '测速已取消' : '内核测速响应中断')));
+        const status = response.statusCode;
+        if (status !== 200) {
+          if (status === 404) finish(failed('内核中未找到该订阅或节点，请检查订阅或重启内核'));
+          else if (status === 504 || status === 408) finish(failed('节点测速超时'));
+          else if (status === 503) finish(failed('节点连接失败或目标不可达'));
+          else finish(failed(`内核测速接口返回 HTTP ${status}`));
+          return;
+        }
+        const chunks = [];
+        let bytes = 0;
+        response.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (bytes > 4096) finish(failed('内核测速响应过大'));
+          else chunks.push(chunk);
+        });
+        response.on('end', () => {
+          let delay;
+          try { delay = JSON.parse(Buffer.concat(chunks).toString('utf8')).delay; } catch { /* invalid */ }
+          finish(Number.isSafeInteger(delay) && delay > 0 ? { ok: true, ms: delay } : failed('内核返回无效的节点延迟'));
+        });
       });
-      request.on('timeout', () => { request.destroy(); resolve({ ok: false, ms: Date.now() - started, error: 'timeout' }); });
-      request.on('error', (error) => resolve({ ok: false, ms: Date.now() - started, error: error.message }));
-      request.end();
-    });
+      let done = false;
+      const timer = setTimeout(() => finish(failed('节点测速超时（6 秒）')), DELAY_DEADLINE_MS);
+      function finish(result) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        request.destroy();
+        resolve(result);
+      }
+      // Never echo controller response text, node names, low-level errors or AbortSignal.reason.
+      request.on('error', () => finish(failed(signal?.aborted ? '测速已取消' : '无法连接内核测速接口')));
+    }).catch(() => failed('无法连接内核测速接口')); // 包括无效状态文件造成的同步请求错误。
   }
 
   async start() {
@@ -436,30 +455,22 @@ export class Kernel {
       await new Promise((resolve) => setTimeout(resolve, 300));
     }
     if (!this.installed()) throw new Error('内核未安装：请先下载或填写可执行文件路径');
-    const settings = this.settings();
     const subs = this.getSubscriptions();
     const providers = this._providers(subs);
     const listeners = providers.length ? await this._allocate(providers) : [];
     const groups = listeners.map((item, index) => ({
       name: `wl_${index}`, type: 'select', use: [item.provider], filter: `^${escapeRegex(item.name)}$`,
     }));
-    const testPort = providers.length ? await this._freeNear(settings.portBase - 1) : null;
-    const controllerPort = testPort ? await this._freeNear(testPort - 1) : null;
+    const controllerPort = providers.length ? await this._controllerPort(listeners) : null;
     const secret = randomBytes(16).toString('hex');
-    if (providers.length) {
-      groups.push({ name: 'wbtest', type: 'select', use: providers.map((provider) => provider.key) });
-    }
     const config = {
       mode: 'rule', 'log-level': 'warning', ipv6: false,
       ...(controllerPort ? { 'external-controller': `127.0.0.1:${controllerPort}`, secret } : {}),
       'proxy-providers': Object.fromEntries(providers.map((provider) => [provider.key, { type: 'file', path: provider.file }])),
       proxies: [], 'proxy-groups': groups, rules: ['MATCH,DIRECT'],
-      listeners: [
-        ...listeners.map((item, index) => ({
-          name: `wl_${index}`, type: 'mixed', port: item.port, listen: '127.0.0.1', proxy: `wl_${index}`,
-        })),
-        ...(testPort ? [{ name: 'wbtest', type: 'mixed', port: testPort, listen: '127.0.0.1', proxy: 'wbtest' }] : []),
-      ],
+      listeners: listeners.map((item, index) => ({
+        name: `wl_${index}`, type: 'mixed', port: item.port, listen: '127.0.0.1', proxy: `wl_${index}`,
+      })),
     };
     writeJson(this.configFile, config);
     const logFd = openSync(this.logFile, 'a');
@@ -469,7 +480,7 @@ export class Kernel {
     closeSync(logFd);
     this.error = '';
     const deadline = Date.now() + 10_000;
-    const waitPorts = [...listeners.map((item) => item.port), ...(testPort ? [testPort] : [])];
+    const waitPorts = [...listeners.map((item) => item.port), ...(controllerPort ? [controllerPort] : [])];
     for (const port of waitPorts) {
       let ok = false;
       while (Date.now() < deadline) {
@@ -484,7 +495,7 @@ export class Kernel {
       }
     }
     this.child.once('exit', () => { this.error = '内核进程已退出'; });
-    writeJson(this.stateFile, { listeners, pid: this.child.pid, testPort, controllerPort, secret, startedAt: new Date().toISOString(), error: '' });
+    writeJson(this.stateFile, { listeners, pid: this.child.pid, controllerPort, secret, startedAt: new Date().toISOString(), error: '' });
     return this.status();
   }
 
