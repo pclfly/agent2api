@@ -221,7 +221,8 @@
         el('label', { class: 'sub-field' }, ['结束端口', el('input', { name: 'portEnd', type: 'number', min: '1024', max: '65535', value: String(k.portEnd), required: 'required' })]),
       ]),
       el('label', { class: 'sub-field' }, ['内核可执行文件路径（留空用数据目录 kernel/bin）', el('input', { name: 'path', type: 'text', value: k.path || '', placeholder: '例如 D:\tools\mihomo.exe' })]),
-      el('label', { class: 'sub-field' }, ['下载地址（Linux / Windows 对应 mihomo 包）', el('input', { name: 'downloadUrl', type: 'text', value: k.downloadUrl || '', placeholder: 'https://…' })]),
+      el('label', { class: 'sub-field' }, ['下载地址（留空使用官方默认包）', el('input', { name: 'downloadUrl', type: 'text', value: k.downloadUrl || '', placeholder: k.defaultDownloadUrl || 'https://…' })]),
+      el('div', { class: 'sub-hint', text: k.defaultDownloadUrl ? `留空时下载官方 mihomo ${k.defaultVersion}（${k.defaultDownloadUrl.split('/').pop()}），并校验 sha256。` : '当前平台没有内置默认包，请填写下载地址。' }),
       el('div', { class: 'sub-dialog-actions' }, [el('button', { type: 'submit', class: 'sub-btn sub-primary', text: '保存设置' })]),
     ]);
 

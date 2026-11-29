@@ -308,8 +308,15 @@ export class Kernel {
       if (sub.enabled === false) continue;
       const rawFile = sub.rawFile;
       if (!rawFile || !existsSync(rawFile)) continue;
-      const text = readFileSync(rawFile, 'utf8');
-      const block = proxiesBlock(text);
+      let text = readFileSync(rawFile, 'utf8');
+      let block = proxiesBlock(text);
+      if (!block && /^[A-Za-z0-9+/=\s]+$/.test(text)) {
+        try {
+          const decoded = Buffer.from(text.replace(/\s+/g, ''), 'base64').toString('utf8');
+          const decodedBlock = proxiesBlock(decoded);
+          if (decodedBlock) { text = decoded; block = decodedBlock; }
+        } catch { /* 不是 base64 YAML */ }
+      }
       if (!block) continue;
       const exclude = sub.exclude || [];
       const names = proxyNames(block).filter((name) => !exclude.some((word) => name.includes(word)));
@@ -359,7 +366,7 @@ export class Kernel {
     if (!this.installed()) throw new Error('内核未安装：请先下载或填写可执行文件路径');
     const subs = this.getSubscriptions();
     const providers = this._providers(subs);
-    if (!providers.length) throw new Error('没有可用的 Clash YAML 订阅（本地节点列表无法交给内核）');
+    if (!providers.length) throw new Error('没有可交给内核的 Clash YAML 订阅：请先对订阅点一次“强制刷新”；纯节点列表无法交给内核');
     const listeners = await this._allocate(providers);
     if (!listeners.length) throw new Error('端口区间已满或无效，无法分配监听端口');
     const groups = listeners.map((item, index) => ({

@@ -3,7 +3,7 @@
 // route-sidecar（nodesFile）。不修改官方 Server，也不碰官方设置页。
 import http from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Kernel } from '../kernel.mjs';
 import { fileURLToPath } from 'node:url';
@@ -267,6 +267,17 @@ export class Manager {
     }
   }
 
+  async prepareKernel() {
+    const config = readJson(this.configFile, { subscriptions: [] });
+    for (const sub of config.subscriptions) {
+      if (sub.enabled === false) continue;
+      const raw = this._dirs(sub.id).state + '/raw.bin';
+      if (!existsSync(raw)) {
+        try { await this.sync(sub.id); } catch { /* 错误已记录，内核启动时会给出具体原因 */ }
+      }
+    }
+  }
+
   async autoRefresh() {
     const config = readJson(this.configFile, { subscriptions: [] });
     let changed = false;
@@ -380,9 +391,9 @@ export function createServer(manager) {
     if (request.method === 'POST' && kernelAction && kernelAction[1] !== 'download') {
       const action = kernelAction[1];
       let work;
-      if (action === 'start') work = manager.kernel.start();
+      if (action === 'start') work = manager.prepareKernel().then(() => manager.kernel.start());
       else if (action === 'stop') work = Promise.resolve(manager.kernel.stop());
-      else if (action === 'restart') work = manager.kernel.restart();
+      else if (action === 'restart') work = manager.prepareKernel().then(() => manager.kernel.restart());
       else work = Promise.resolve(manager.kernel.remove());
       work.then((result) => send(200, { ok: true, ...(result && result.listeners ? result : manager.kernel.status()) }))
         .catch((error) => send(500, { ok: false, error: error.message }));
@@ -439,7 +450,10 @@ export function createServer(manager) {
       }
       if (request.method === 'POST' && url.pathname === '/api/kernel/download') {
         manager.kernel.download(body?.url)
-          .then((result) => send(200, { ok: true, ...result }))
+          .then(async (result) => {
+            try { await manager.prepareKernel(); await manager.kernel.start(); } catch { /* 安装成功但启动失败时由状态显示原因 */ }
+            send(200, { ok: true, ...result, kernel: manager.kernel.status() });
+          })
           .catch((error) => send(400, { ok: false, error: error.message }));
         return;
       }
@@ -474,5 +488,9 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).
     const timer = setInterval(() => { manager.autoRefresh().catch(() => {}); }, 10 * 60 * 1000);
     timer.unref();
     manager.autoRefresh().catch(() => {});
+    // 已安装内核时自动运行；没有可交给内核的订阅时保持停止状态并记录原因。
+    if (manager.kernel.installed() && manager.configSubs().some((sub) => sub.enabled !== false)) {
+      manager.prepareKernel().then(() => manager.kernel.start()).catch(() => {});
+    }
   });
 }
