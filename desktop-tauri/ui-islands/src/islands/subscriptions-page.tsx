@@ -1,215 +1,303 @@
 /**
- * 订阅管理页：旧版订阅面板的完整形态（常驻表格 + 内核状态条）。
+ * 代理池页（按旧版截图还原）：内核状态 + 订阅节点池表格 + 筛选/测速/分页。
  *
- * 旧版把表格放在弹窗里；这里按“原界面全部移植”的要求改成页面常驻，
- * 新增/编辑、监听、内核设置仍复用旧版弹窗组件。
+ * 数据来自 sidecar 的 /api/pool（所有订阅的 Clash 节点，含未分配端口的）。
+ * “启用”= 手动加入内核监听列表；未启用的行显示“未分配端口”。
  */
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import { Badge, Button } from '@ui'
 import { mountOnPage } from '../island-lazy'
 import { t } from '../i18n'
-import { formatTime } from './proxies-state'
-import { KernelBar, KernelDialog, ListenDialog, SubscriptionModal } from './subscriptions-sub-view'
-import {
-  getSnapshot, loadSubscriptions, refreshSubscription, removeSubscription,
-  setSubscriptionEnabled, subscribe, testSubscription, downloadKernel, restartKernel, stopKernel,
-  type SubscriptionItem,
-} from './subscriptions-sub-state'
+import { KernelBar, KernelDialog, SubscriptionManagerDialog, SubscriptionModal } from './subscriptions-sub-view'
+import { downloadKernel, getSnapshot, loadSubscriptions, restartKernel, subscribe, type SubscriptionItem } from './subscriptions-sub-state'
 
-function shortUrl(url: string): string {
-  try {
-    const parsed = new URL(url)
-    return parsed.host + (parsed.pathname !== '/' ? '/…' : '')
-  } catch {
-    return url.slice(0, 60)
-  }
-}
+type PoolRow = { subId: string; subName: string; subEnabled: boolean; name: string; selected: boolean; port: number | null }
+type KernelInfo = { installed: boolean; running: boolean; version: string; listenerCount: number; portBase: number; portEnd: number; error?: string } | null
 
-function SubscriptionPage(): React.ReactElement {
+const PAGE_SIZE = 50
+
+function PoolPage(): React.ReactElement {
   const snapshot = React.useSyncExternalStore(subscribe, getSnapshot)
-  const [modal, setModal] = React.useState<{ item: SubscriptionItem | null } | null>(null)
-  const [listenItem, setListenItem] = React.useState<SubscriptionItem | null>(null)
+  const [rows, setRows] = React.useState<PoolRow[]>([])
+  const [kernel, setKernel] = React.useState<KernelInfo>(null)
+  const [query, setQuery] = React.useState('')
+  const [provider, setProvider] = React.useState('all')
+  const [status, setStatus] = React.useState('all')
+  const [page, setPage] = React.useState(1)
+  const [tests, setTests] = React.useState<Record<string, { ok: boolean; ms: number; error?: string }>>({})
+  const [busy, setBusy] = React.useState('')
+  const [manageOpen, setManageOpen] = React.useState(false)
   const [kernelOpen, setKernelOpen] = React.useState(false)
-  const [restarting, setRestarting] = React.useState(false)
-  const [notice, setNotice] = React.useState('')
-  const [tests, setTests] = React.useState<Record<string, string>>({})
+  const [modal, setModal] = React.useState<{ item: SubscriptionItem | null } | null>(null)
 
-  React.useEffect(() => { void loadSubscriptions() }, [])
-
-  const restartSidecar = async (): Promise<void> => {
-    setRestarting(true)
-    setNotice(t('正在重启 sidecar…'))
+  const loadPoolRows = React.useCallback(async (): Promise<void> => {
     try {
-      const response = await fetch('/api/subscriptions/restart', { method: 'POST', credentials: 'same-origin' })
-      const body = await response.json().catch(() => null)
-      if (!response.ok || body?.ok === false) throw new Error(body?.error || `HTTP ${response.status}`)
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        await new Promise(resolve => window.setTimeout(resolve, 250))
-        await loadSubscriptions()
-        if (getSnapshot().status === 'ready') break
-      }
-      setNotice(t('sidecar 已重启并重新连接'))
-    } catch (error) {
-      setNotice(t('重启失败：{error}', { error: String(error) }))
+      const response = await fetch('/api/subscriptions/manage', { credentials: 'same-origin' })
+      const info = await response.json()
+      if (!response.ok || !info?.ok) return
+      const base = String(info.base).replace(/\/$/, '')
+      const auth = { authorization: `Bearer ${info.token}` }
+      const pool = await fetch(base + '/api/pool', { headers: auth }).then(r => r.json())
+      const kernelInfo = await fetch(base + '/api/kernel', { headers: auth }).then(r => r.json())
+      if (pool?.ok) setRows(pool.rows || [])
+      if (kernelInfo?.ok) setKernel(kernelInfo)
+    } catch { /* 忽略单次失败 */ }
+  }, [])
+
+  const reload = React.useCallback(async (): Promise<void> => {
+    await loadSubscriptions()
+    await loadPoolRows()
+  }, [])
+
+  // 通过 sidecar 连接读取 pool（状态层已处理 base/token）。
+  const loadPool = React.useCallback(async (): Promise<void> => {
+    await loadSubscriptions()
+  }, [])
+
+  React.useEffect(() => {
+    void loadPool()
+    void reload()
+  }, [loadPool, reload])
+
+  // sidecar 的 /api/pool 与宿主不同源，直接 fetch 会失败；页面用状态层订阅数 +
+  // 每个订阅的 kernel-nodes 聚合。这里改用 sidecar 连接（由状态层暴露 base/token
+  // 不便于外部使用），因此由 /api/pool 的宿主代理不可用 —— 见下方 fallback。
+  React.useEffect(() => {
+    let alive = true
+    void (async () => {
+      try {
+        const response = await fetch('/api/subscriptions/manage', { credentials: 'same-origin' })
+        const info = await response.json()
+        if (!response.ok || !info?.ok) return
+        const base = String(info.base).replace(/\/$/, '')
+        const auth = { authorization: `Bearer ${info.token}`, 'content-type': 'application/json' }
+        const [poolResponse, kernelResponse] = await Promise.all([
+          fetch(base + '/api/pool', { headers: auth }),
+          fetch(base + '/api/kernel', { headers: auth }),
+        ])
+        const pool = await poolResponse.json()
+        const kernelInfo = await kernelResponse.json()
+        if (!alive) return
+        if (pool?.ok) setRows(pool.rows || [])
+        if (kernelInfo?.ok) setKernel(kernelInfo)
+      } catch { /* 错误由状态层/页面提示 */ }
+    })()
+    return () => { alive = false }
+  }, [snapshot.items.length, snapshot.kernel?.running])
+
+  const providers = React.useMemo(() => {
+    const map = new Map<string, { id: string; name: string; count: number }>()
+    for (const row of rows) {
+      const entry = map.get(row.subId) || { id: row.subId, name: row.subName, count: 0 }
+      entry.count += 1
+      map.set(row.subId, entry)
+    }
+    return [...map.values()]
+  }, [rows])
+
+  const counts = React.useMemo(() => {
+    const enabled = rows.filter(row => row.selected).length
+    const unassigned = rows.length - enabled
+    const ok = rows.filter(row => tests[`${row.subId}::${row.name}`]?.ok).length
+    const failed = rows.filter(row => tests[`${row.subId}::${row.name}`] && !tests[`${row.subId}::${row.name}`].ok).length
+    return { enabled, unassigned, ok, failed }
+  }, [rows, tests])
+
+  const shown = rows.filter(row => {
+    if (provider !== 'all' && row.subId !== provider) return false
+    if (status === 'enabled' && !row.selected) return false
+    if (status === 'unassigned' && row.selected) return false
+    if (status === 'failed' && !tests[`${row.subId}::${row.name}`]?.ok && tests[`${row.subId}::${row.name}`]) return true
+    if (status === 'failed') return false
+    if (query && !`${row.name} ${row.subName} ${row.port ?? ''}`.toLowerCase().includes(query.toLowerCase())) return false
+    return true
+  })
+  const totalPages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE))
+  const current = Math.min(page, totalPages)
+  const pageRows = shown.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE)
+
+  const toggle = async (row: PoolRow, enabled: boolean): Promise<void> => {
+    setBusy(`${row.subId}::${row.name}`)
+    try {
+      const response = await fetch('/api/subscriptions/manage', { credentials: 'same-origin' })
+      const info = await response.json()
+      const base = String(info.base).replace(/\/$/, '')
+      const result = await fetch(base + '/api/pool/toggle', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ subId: row.subId, name: row.name, enabled }),
+      }).then(r => r.json())
+      if (result?.ok && result.pool?.rows) setRows(result.pool.rows)
+      if (result?.ok && result.kernel) setKernel(result.kernel)
     } finally {
-      setRestarting(false)
+      setBusy('')
     }
   }
 
+  const test = async (row: PoolRow): Promise<void> => {
+    const key = `${row.subId}::${row.name}`
+    setBusy(key)
+    try {
+      const response = await fetch('/api/subscriptions/manage', { credentials: 'same-origin' })
+      const info = await response.json()
+      const base = String(info.base).replace(/\/$/, '')
+      const result = await fetch(base + '/api/pool/test', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ subId: row.subId, name: row.name }),
+      }).then(r => r.json())
+      setTests(previous => ({ ...previous, [key]: { ok: !!result.ok, ms: result.ms || 0, error: result.error } }))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const restartSidecar = async (): Promise<void> => {
+    setBusy('restart')
+    try {
+      await fetch('/api/subscriptions/restart', { method: 'POST', credentials: 'same-origin' })
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        await new Promise(resolve => window.setTimeout(resolve, 250))
+        await loadPoolRows()
+        if (rows.length) break
+      }
+    } finally { setBusy('') }
+  }
+
   return (
-    <div className='flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4'>
-      <div className='flex flex-wrap items-end justify-between gap-3'>
-        <div>
-          <h2 className='m-0 text-[20px] font-semibold'>{t('订阅管理')}</h2>
-          <p className='m-0 mt-1 text-xs text-subtle'>
-            {snapshot.status === 'loading' ? t('加载中…') : t('{n} 条订阅', { n: snapshot.items.length })}
-            {' · '}
-            {t('在线订阅每 24 小时由内核自动刷新；本地 YAML 不刷新')}
-          </p>
+    <div className='flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3'>
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <div className='flex items-baseline gap-2'>
+          <h2 className='m-0 text-[17px] font-semibold'>{t('代理池')}</h2>
+          <span className='text-[11px] text-subtle'>
+            {t('已启用候选 {enabled} · 已配置端口 {ports} · 待按需启动 {unassigned} · 订阅与 Clash 的出口自动镜像进来', {
+              enabled: counts.enabled, ports: counts.enabled, unassigned: counts.unassigned,
+            })}
+          </span>
         </div>
         <div className='flex flex-wrap items-center gap-2'>
-          <Button size='sm' variant='outline' disabled={restarting} onClick={() => void restartSidecar()}>
-            {restarting ? t('重启中…') : t('重启 sidecar')}
-          </Button>
-          {snapshot.kernel && !snapshot.kernel.installed ? (
-            <Button size='sm' variant='outline' disabled={!!snapshot.busy}
-              onClick={() => { void downloadKernel().then(r => { if (!r.ok) setNotice(r.error || t('下载失败')); else setNotice(t('内核已下载并自动启动')) }) }}>
+          {!snapshot.kernel?.installed ? (
+            <Button size='sm' variant='outline' disabled={busy === 'restart'} onClick={() => { void downloadKernel() }}>
               {t('下载内核')}
             </Button>
           ) : null}
           {snapshot.kernel?.installed && !snapshot.kernel.running ? (
-            <Button size='sm' variant='outline' disabled={!!snapshot.busy}
-              onClick={() => { void restartKernel().then(r => { if (!r.ok) setNotice(r.error || t('启动失败')); else setNotice(t('内核已启动')) }) }}>
+            <Button size='sm' variant='outline' disabled={busy === 'restart'} onClick={() => { void restartKernel() }}>
               {t('启动内核')}
             </Button>
           ) : null}
-          {snapshot.kernel?.running ? (
-            <>
-              <Button size='sm' variant='outline' disabled={!!snapshot.busy}
-                onClick={() => { void restartKernel().then(r => { if (!r.ok) setNotice(r.error || t('重启失败')); else setNotice(t('内核已重启')) }) }}>
-                {t('重启内核')}
-              </Button>
-              <Button size='sm' variant='outline' disabled={!!snapshot.busy}
-                onClick={() => { void stopKernel().then(r => { if (!r.ok) setNotice(r.error || t('停止失败')); else setNotice(t('内核已停止')) }) }}>
-                {t('停止内核')}
-              </Button>
-            </>
-          ) : null}
-          <Button size='sm' variant='outline' onClick={() => setKernelOpen(true)}>{t('内核设置')}</Button>
-          <Button size='sm' variant='outline' disabled={!!snapshot.busy} onClick={() => void loadSubscriptions()}>
-            {t('刷新列表')}
+          <Button size='sm' variant='outline' disabled={busy === 'restart'} onClick={() => void restartSidecar()}>
+            {busy === 'restart' ? t('重启中…') : t('重启 sidecar')}
           </Button>
-          <Button size='sm' disabled={!!snapshot.busy} onClick={() => setModal({ item: null })}>
-            {t('＋ 新增订阅')}
+          <Button size='sm' variant='outline' onClick={() => setKernelOpen(true)}>{t('设置')}</Button>
+          <Button size='sm' variant='outline' onClick={() => setManageOpen(true)}>
+            {t('订阅管理（{n}）', { n: snapshot.items.length })}
           </Button>
+          <Button size='sm' variant='outline' onClick={() => void loadPool()}>{t('刷新')}</Button>
+          <Button size='sm' onClick={() => setModal({ item: null })}>{t('＋ 新增订阅')}</Button>
         </div>
       </div>
 
       <KernelBar kernel={snapshot.kernel} onOpen={() => setKernelOpen(true)} />
 
-      {notice ? <p className='m-0 text-xs text-subtle'>{notice}</p> : null}
-      {snapshot.status === 'error' ? <p className='m-0 text-sm text-danger'>{snapshot.error}</p> : null}
+      <div className='flex flex-wrap items-center gap-2'>
+        <input
+          className='h-8 w-[220px] rounded-md border border-border bg-transparent px-2 text-[12px]'
+          placeholder={t('搜索名称 / 地址 / 端口')} value={query}
+          onChange={event => { setQuery(event.target.value); setPage(1) }}
+        />
+        <select className='h-8 rounded-md border border-border bg-transparent px-2 text-[12px]'
+          value={provider} onChange={event => { setProvider(event.target.value); setPage(1) }}>
+          <option value='all'>{t('全部提供方')}</option>
+          {providers.map(item => <option key={item.id} value={item.id}>{item.name} {item.count}</option>)}
+        </select>
+        {[
+          ['all', t('全部'), rows.length],
+          ['enabled', t('已启用'), counts.enabled],
+          ['unassigned', t('未分配端口'), counts.unassigned],
+          ['failed', t('测试失败'), counts.failed],
+        ].map(([key, label, count]) => (
+          <Button key={String(key)} size='sm' variant={status === key ? 'default' : 'outline'}
+            onClick={() => { setStatus(String(key)); setPage(1) }}>
+            {label} {count}
+          </Button>
+        ))}
+        <span className='ml-auto text-[11px] text-subtle'>
+          {t('显示 {shown} / 共 {total} 个出口', { shown: shown.length, total: rows.length })}
+        </span>
+      </div>
 
-      <div className='models-table-wrap'>
-        <table className='models-table'>
-          <colgroup>
-            <col className='w-[20%]' />
-            <col className='w-[26%]' />
-            <col className='w-[9%]' />
-            <col className='w-[14%]' />
-            <col className='w-[8%]' />
-            <col className='w-[23%]' />
-          </colgroup>
-          <thead>
+      <div className='min-h-0 flex-1 overflow-auto rounded-md border border-border'>
+        <table className='models-table w-full'>
+          <thead className='sticky top-0 z-10 bg-surface'>
             <tr>
-              <th>{t('名称')}</th>
-              <th>{t('订阅来源')}</th>
-              <th className='ta-center'>{t('节点')}</th>
-              <th>{t('上次同步')}</th>
+              <th>{t('节点')}</th>
+              <th>{t('地址')}</th>
               <th className='ta-center'>{t('启用')}</th>
+              <th>{t('连通性')}</th>
               <th className='ta-right'>{t('操作')}</th>
             </tr>
           </thead>
           <tbody>
-            {snapshot.items.length ? snapshot.items.map(item => {
-              const local = item.kind === 'file'
-              const isBusy = snapshot.busy === `refresh:${item.id}`
-                || snapshot.busy === `toggle:${item.id}`
-                || snapshot.busy === `remove:${item.id}`
-              const sync = snapshot.kernel?.providerSync?.[item.id]
+            {pageRows.map(row => {
+              const key = `${row.subId}::${row.name}`
+              const tested = tests[key]
               return (
-                <tr key={item.id} className={item.enabled ? '' : 'off'}>
+                <tr key={key} className={row.selected ? '' : 'off'}>
                   <td>
-                    <b>{item.name || t('未命名')}</b>
-                    {tests[item.id] ? <div className='text-[10px] text-subtle'>{tests[item.id]}</div> : null}
-                  </td>
-                  <td>
-                    <span className='font-mono text-[12px] text-text-2' title={local ? item.fileName : item.url}>
-                      {local ? (item.fileName || t('本地 YAML 文件')) : shortUrl(item.url)}
-                    </span>
-                    <Badge variant='secondary' shape='tag' className='ml-1'>{local ? t('本地文件') : t('链接')}</Badge>
-                  </td>
-                  <td className='ta-center'>
-                    {item.nodeCount > 0
-                      ? <Badge variant='secondary'>{t('{n} 个', { n: item.nodeCount })}</Badge>
-                      : <span className='text-subtle'>{t('—')}</span>}
-                  </td>
-                  <td>
-                    {sync?.at
-                      ? <span className='text-[12px] text-text-2' title={formatTime(sync.at)}>
-                        {new Date(sync.at).toLocaleString('zh-CN', { hour12: false })}
-                      </span>
-                      : <span className='text-subtle'>{local ? t('导入时') : t('未同步')}</span>}
-                  </td>
-                  <td className='ta-center'>
-                    <input type='checkbox' checked={item.enabled} disabled={!!snapshot.busy}
-                      aria-label={t('启用「{name}」', { name: item.name })}
-                      onChange={event => void setSubscriptionEnabled(item, event.target.checked)} />
-                  </td>
-                  <td>
-                    <div className='row-actions'>
-                      <Button variant='ghost' size='sm' disabled={isBusy || !!snapshot.busy || !item.enabled}
-                        onClick={() => void refreshSubscription(item.id)}>
-                        {isBusy ? t('更新中…') : t('立即更新')}
-                      </Button>
-                      <Button variant='ghost' size='sm' disabled={!!snapshot.busy}
-                        onClick={() => { void testSubscription(item.id).then(result => {
-                          setTests(previous => ({ ...previous, [item.id]: result.ok
-                            ? (result.results || []).map(one => `${one.name}: ${one.ok ? `${one.ms}ms` : (one.error || t('失败'))}`).join('；')
-                            : (result.error || t('测速失败')) }))
-                        }) }}>{t('测速')}</Button>
-                      <Button variant='ghost' size='sm' disabled={!!snapshot.busy}
-                        onClick={() => setListenItem(item)}>{t('监听')}</Button>
-                      <Button variant='ghost' size='sm' disabled={!!snapshot.busy}
-                        onClick={() => setModal({ item })}>{t('编辑')}</Button>
-                      <Button variant='destructive' size='sm' disabled={!!snapshot.busy}
-                        onClick={() => {
-                          if (!window.confirm(t('删除订阅「{name}」？', { name: item.name }))) return
-                          void removeSubscription(item.id)
-                        }}>{t('删除')}</Button>
+                    <div className='flex flex-col gap-0.5'>
+                      <b>{row.subName} · {row.name}</b>
+                      <span className='text-[10px] text-subtle'>{t('订阅 {name}', { name: row.subName })}</span>
                     </div>
+                  </td>
+                  <td>
+                    {row.port
+                      ? <span className='font-mono text-[12px]'>127.0.0.1:{row.port}</span>
+                      : <span className='text-subtle'>{t('未分配端口')}</span>}
+                  </td>
+                  <td className='ta-center'>
+                    <input type='checkbox' checked={row.selected} disabled={busy === key}
+                      onChange={event => void toggle(row, event.target.checked)} />
+                  </td>
+                  <td>
+                    {tested
+                      ? <span className={tested.ok ? 'text-success' : 'text-danger'}>
+                        {tested.ok ? `${tested.ms}ms` : (tested.error || t('失败'))}
+                      </span>
+                      : <span className='text-subtle'>{t('未测试')}</span>}
+                  </td>
+                  <td className='ta-right'>
+                    <Button size='sm' variant='ghost' disabled={busy === key} onClick={() => void test(row)}>
+                      {busy === key ? t('测试中…') : t('测试')}
+                    </Button>
                   </td>
                 </tr>
               )
-            }) : (
-              <tr>
-                <td colSpan={6} className='empty'>
-                  {snapshot.status === 'loading' ? t('加载中…') : t('还没有订阅：点右上角「新增订阅」。')}
-                </td>
-              </tr>
-            )}
+            })}
+            {!pageRows.length ? (
+              <tr><td colSpan={5} className='empty'>{snapshot.status === 'loading' ? t('加载中…') : t('没有匹配的节点')}</td></tr>
+            ) : null}
           </tbody>
         </table>
       </div>
 
-      {modal ? (
-        <SubscriptionModal item={modal.item} disabled={!!snapshot.busy} onClose={() => setModal(null)} />
-      ) : null}
-      {listenItem ? <ListenDialog item={listenItem} onClose={() => setListenItem(null)} /> : null}
-      {kernelOpen ? (
-        <KernelDialog kernel={snapshot.kernel} busy={snapshot.busy} onClose={() => setKernelOpen(false)} />
-      ) : null}
+      <div className='flex flex-wrap items-center justify-end gap-3 text-[11px] text-subtle'>
+        <span>{t('共 {n} 条 · 当前第 {from}-{to} 条', {
+          n: shown.length, from: shown.length ? (current - 1) * PAGE_SIZE + 1 : 0,
+          to: Math.min(current * PAGE_SIZE, shown.length),
+        })}</span>
+        <select className='h-7 rounded border border-border bg-transparent px-1' value={PAGE_SIZE} disabled>
+          <option value={PAGE_SIZE}>{t('每页 {n}', { n: PAGE_SIZE })}</option>
+        </select>
+        <Button size='sm' variant='outline' disabled={current <= 1} onClick={() => setPage(current - 1)}>{t('上一页')}</Button>
+        <Button size='sm' variant='outline' disabled={current >= totalPages} onClick={() => setPage(current + 1)}>{t('下一页')}</Button>
+        <span>{t('第 {page} / {total} 页', { page: current, total: totalPages })}</span>
+      </div>
+
+      {manageOpen ? <SubscriptionManagerDialog onClose={() => setManageOpen(false)} /> : null}
+      {kernelOpen ? <KernelDialog kernel={snapshot.kernel} busy={snapshot.busy} onClose={() => setKernelOpen(false)} /> : null}
+      {modal ? <SubscriptionModal item={modal.item} disabled={!!snapshot.busy} onClose={() => setModal(null)} /> : null}
     </div>
   )
 }
@@ -234,5 +322,5 @@ mountOnPage('subscriptions', '.page[data-page="subscriptions"]', () => {
   const container = document.createElement('div')
   container.className = 'flex min-h-0 flex-1 flex-col'
   host.appendChild(container)
-  createRoot(container).render(<SubscriptionPage />)
+  createRoot(container).render(<PoolPage />)
 })

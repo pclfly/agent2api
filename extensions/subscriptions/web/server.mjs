@@ -320,11 +320,44 @@ export class Manager {
   }
 
 
-  async testListeners(id) {
-    if (!this.kernel.running()) throw new Invalid('内核未运行，请先启动内核并在“监听”里勾选节点');
-    const listeners = this.kernel.listenersFor(id);
-    if (!listeners.length) throw new Invalid('该订阅没有监听节点，请先在“监听”里勾选');
-    const one = (port) => new Promise((resolve) => {
+  pool() {
+    const config = readJson(this.configFile, { subscriptions: [] });
+    const rows = [];
+    for (const sub of config.subscriptions) {
+      const available = this.kernel.availableFor({ ...sub, rawFile: path.join(this._dirs(sub.id).state, 'raw.bin') });
+      for (const item of available) {
+        rows.push({
+          subId: sub.id, subName: sub.name || sub.id, subEnabled: sub.enabled !== false,
+          name: item.name, selected: item.selected, port: item.port,
+        });
+      }
+    }
+    return { rows };
+  }
+
+  async toggleNode(subId, name, enabled) {
+    const config = readJson(this.configFile, { subscriptions: [] });
+    const sub = config.subscriptions.find((item) => item.id === subId);
+    if (!sub) throw new Invalid('订阅不存在');
+    const current = new Set(sub.listen || []);
+    if (enabled) current.add(name); else current.delete(name);
+    sub.listen = [...current];
+    writeJson(this.configFile, config);
+    if (this.kernel.running()) {
+      try { await this.kernel.restart(); } catch { /* 状态里记录错误 */ }
+    }
+    return { pool: this.pool(), kernel: this.kernel.status() };
+  }
+
+  async testNode(subId, name) {
+    if (!this.kernel.running()) throw new Invalid('内核未运行，请先启动内核并启用节点');
+    const listener = this.kernel.listenersFor(subId).find((item) => item.name === name);
+    if (!listener) throw new Invalid('该节点还没有监听端口，请先启用');
+    return this._probeProxy(listener.port);
+  }
+
+  _probeProxy(port) {
+    return new Promise((resolve) => {
       const started = Date.now();
       const request = http.request({
         host: '127.0.0.1', port, method: 'GET',
@@ -338,8 +371,14 @@ export class Manager {
       request.on('error', (error) => resolve({ ok: false, ms: Date.now() - started, error: error.message }));
       request.end();
     });
+  }
+
+  async testListeners(id) {
+    if (!this.kernel.running()) throw new Invalid('内核未运行，请先启动内核并启用节点');
+    const listeners = this.kernel.listenersFor(id);
+    if (!listeners.length) throw new Invalid('该订阅没有监听节点，请先在“监听”里勾选');
     const results = [];
-    for (const item of listeners) results.push({ name: item.name, port: item.port, ...(await one(item.port)) });
+    for (const item of listeners) results.push({ name: item.name, port: item.port, ...(await this._probeProxy(item.port)) });
     return { results };
   }
 
@@ -448,6 +487,15 @@ export function createServer(manager) {
         .catch((error) => send(500, { ok: false, error: error.message }));
       return;
     }
+    if (request.method === 'GET' && url.pathname === '/api/pool') {
+      return send(200, { ok: true, ...manager.pool() });
+    }
+    if (request.method === 'POST' && url.pathname === '/api/pool/toggle') {
+      // body 在统一解析器里读取
+    }
+    if (request.method === 'POST' && url.pathname === '/api/pool/test') {
+      // body 在统一解析器里读取
+    }
     const testMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/test$/);
     if (request.method === 'POST' && testMatch) {
       manager.testListeners(testMatch[1])
@@ -519,6 +567,18 @@ export function createServer(manager) {
             try { await manager.prepareKernel(); await manager.kernel.start(); } catch { /* 安装成功但启动失败时由状态显示原因 */ }
             send(200, { ok: true, ...result, kernel: manager.kernel.status() });
           })
+          .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/api/pool/toggle') {
+        manager.toggleNode(body?.subId, body?.name, body?.enabled !== false)
+          .then((result) => send(200, { ok: true, ...result }))
+          .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/api/pool/test') {
+        manager.testNode(body?.subId, body?.name)
+          .then((result) => send(200, { ok: true, ...result }))
           .catch((error) => send(400, { ok: false, error: error.message }));
         return;
       }
