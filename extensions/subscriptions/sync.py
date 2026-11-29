@@ -144,6 +144,14 @@ def parse_url_like(scheme, rest, where):
     return check_host(parts.hostname, where), check_port(port, where), credential, name, username, password
 
 
+def make_node(scheme, host, port, credential, name, username='', password=''):
+    digest = hashlib.sha256(f'{scheme}\0{credential}'.encode('utf-8')).hexdigest()
+    node_id = hashlib.sha256(f'{scheme}\0{host}\0{port}\0{digest}'.encode('utf-8')).hexdigest()[:16]
+    return {'id': node_id, 'scheme': scheme, 'host': host, 'port': port,
+            'name': name or f'{scheme}-{host}:{port}', 'credentialSha256': digest,
+            '_username': username, '_password': password}
+
+
 def parse_line(line, where):
     scheme, sep, rest = line.partition('://')
     if not sep or scheme not in SCHEMES:
@@ -187,8 +195,179 @@ def body_lines(body):
     return lines
 
 
+def _yaml_scalar(raw):
+    value = raw.strip()
+    if not value:
+        return ''
+    if value[0] == '"' and value.endswith('"'):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value[1:-1]
+    if value[0] == "'" and value.endswith("'"):
+        return value[1:-1].replace("''", "'")
+    value = re.sub(r'\s+#.*$', '', value).strip()
+    if value in ('true', 'True'):
+        return True
+    if value in ('false', 'False'):
+        return False
+    return value
+
+
+def _yaml_flow(text):
+    inner = text.strip()[1:-1]
+    fields, part, quote = {}, '', ''
+    for ch in inner:
+        if quote:
+            part += ch
+            if ch == quote:
+                quote = ''
+        elif ch in ('"', "'"):
+            quote = ch
+            part += ch
+        elif ch == ',':
+            fields.update(_yaml_pair(part))
+            part = ''
+        else:
+            part += ch
+    if part.strip():
+        fields.update(_yaml_pair(part))
+    return fields
+
+
+def _yaml_pair(text):
+    if ':' not in text:
+        return {}
+    key, value = text.split(':', 1)
+    return {key.strip(): _yaml_scalar(value)}
+
+
+def _clash_block(text):
+    """取出顶层 `proxies:` 块；没有则返回 None。不依赖 PyYAML。"""
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        match = re.match(r'^proxies:\s*(.*)$', line)
+        if match and (not match.group(1).strip() or match.group(1).lstrip().startswith('#')):
+            start = index + 1
+            break
+        if match and match.group(1).strip() == '[]':
+            return []
+    if start is None:
+        return None
+    items, current = [], None
+    for line in lines[start:]:
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+        if indent == 0 and not stripped.startswith('-'):
+            break
+        if stripped.startswith('-'):
+            if current is not None:
+                items.append(current)
+            rest = stripped[1:].strip()
+            current = {}
+            if rest.startswith('{') and rest.endswith('}'):
+                current = _yaml_flow(rest)
+            elif ':' in rest:
+                current.update(_yaml_pair(rest))
+        elif current is not None and ':' in stripped:
+            key, value = stripped.split(':', 1)
+            if value.strip():
+                current[key.strip()] = _yaml_scalar(value)
+    if current is not None:
+        items.append(current)
+    return items
+
+
+def _clash_node(proxy, where):
+    ptype = str(proxy.get('type', '')).strip().lower()
+    server = check_host(str(proxy.get('server', '')).strip(), where)
+    port = check_port(proxy.get('port', ''), where)
+    name = ''.join(ch for ch in str(proxy.get('name', '')) if ord(ch) >= 32 and ord(ch) != 127)[:MAX_NAME]
+    username = str(proxy.get('username', '') or '')
+    password = str(proxy.get('password', '') or '')
+    if ptype in ('http', 'https'):
+        credential = f'{username}:{password}' if password else username
+        return make_node(ptype, server, port, credential, name, username, password)
+    if ptype in ('socks5', 'socks5h'):
+        credential = f'{username}:{password}' if password else username
+        return make_node(ptype, server, port, credential, name, username, password)
+    if ptype == 'ss':
+        cipher = str(proxy.get('cipher', '') or '')
+        if not cipher or not password:
+            raise Invalid(f'{where} 的 ss 缺少 cipher/password。')
+        return make_node('ss', server, port, f'{cipher}:{password}', name)
+    if ptype == 'vmess':
+        uuid = str(proxy.get('uuid', '') or '')
+        if not uuid:
+            raise Invalid(f'{where} 的 vmess 缺少 uuid。')
+        return make_node('vmess', server, port, uuid, name)
+    if ptype == 'trojan':
+        if not password:
+            raise Invalid(f'{where} 的 trojan 缺少 password。')
+        return make_node('trojan', server, port, password, name)
+    if ptype == 'vless':
+        uuid = str(proxy.get('uuid', '') or '')
+        if not uuid:
+            raise Invalid(f'{where} 的 vless 缺少 uuid。')
+        return make_node('vless', server, port, uuid, name)
+    raise Invalid(f'{where} 的 Clash 类型 {ptype or "未知"} 不支持。')
+
+
+def _analyze_clash(text):
+    proxies = _clash_block(text)
+    if proxies is None:
+        return None
+    if not proxies:
+        raise Unsupported('Clash 配置里没有 proxies 节点。')
+    if len(proxies) > MAX_NODES:
+        raise Unsupported('节点数超过上限；不截断。')
+    nodes, skipped, seen = [], 0, set()
+    for index, proxy in enumerate(proxies, 1):
+        try:
+            node = _clash_node(proxy, f'第 {index} 个代理')
+        except Invalid:
+            skipped += 1
+            continue
+        if node['id'] in seen:
+            continue
+        seen.add(node['id'])
+        nodes.append(node)
+    nodes.sort(key=lambda node: (node['scheme'], node['host'], node['port'], node['id']))
+    return {'nodes': nodes,
+            'counts': {'parsed': len(nodes), 'skipped': skipped,
+                       'duplicates': len(proxies) - skipped - len(nodes)},
+            'skippedLines': []}
+
+
+def _decode_text(body):
+    try:
+        return body.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        raise Unsupported('订阅正文不是 UTF-8；不猜测编码。')
+
+
 def analyze(body):
-    lines = body_lines(body)
+    text = _decode_text(body)
+    clash = _analyze_clash(text)
+    if clash is not None:
+        return clash, []
+    lines = [line.strip() for line in text.splitlines()
+             if line.strip() and not line.lstrip().startswith('#')]
+    if not lines or not all('://' in line for line in lines):
+        try:
+            inner = decode64(''.join(text.split())).decode('utf-8', 'strict')
+        except (Invalid, UnicodeDecodeError):
+            raise Unsupported('订阅正文既不是节点列表，也不是可解的 base64，也不是 Clash 配置。')
+        clash = _analyze_clash(inner)
+        if clash is not None:
+            return clash, []
+        lines = [line.strip() for line in inner.splitlines()
+                 if line.strip() and not line.lstrip().startswith('#')]
+        if not lines:
+            raise Unsupported('订阅正文没有节点行；不拿空结果覆盖现有清单。')
     if len(lines) > MAX_NODES:
         raise Unsupported('节点数超过上限；不截断。')
     nodes, skipped, seen = [], [], set()

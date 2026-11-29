@@ -143,7 +143,10 @@ export class Manager {
       '--emit-sidecar', dirs.sidecar, '--group', sub.id];
     if (local) args.push('--allow-local-http');
     const result = spawnSync(python, args, { encoding: 'utf8', timeout: 120_000 });
-    if (result.status !== 0) throw new Error('同步失败：sync.py 退出码 ' + String(result.status));
+    if (result.status !== 0) {
+      const detail = String(result.stderr || '').trim().split(String.fromCharCode(10)).filter(Boolean).pop();
+      throw new Error(detail ? `同步失败：${detail}` : `同步失败：sync.py 退出码 ${result.status}`);
+    }
     return {
       inventory: readJson(dirs.inventory, { nodes: [], counts: {} }),
       sidecar: readJson(dirs.sidecar, { nodes: [] }),

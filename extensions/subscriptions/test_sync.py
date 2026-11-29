@@ -111,6 +111,50 @@ class Parse(unittest.TestCase):
         self.assertEqual(len({n['credentialSha256'] for n in out['nodes']}), 3)
 
 
+class Clash(unittest.TestCase):
+    YAML = """proxies:
+  - name: "香港 01"
+    type: http
+    server: 1.2.3.4
+    port: 8080
+    username: user
+    password: "p@ss #x"
+  - {name: socks, type: socks5, server: 5.6.7.8, port: 1080}
+  - name: ss1
+    type: ss
+    server: 9.9.9.9
+    port: 443
+    cipher: aes-256-gcm
+    password: secret
+  - name: unsupported
+    type: hysteria2
+    server: 8.8.8.8
+    port: 443
+proxy-groups:
+  - name: auto
+    type: url-test
+"""
+
+    def test_parses_proxies_block(self):
+        result, _ = sync.analyze(self.YAML.encode())
+        self.assertEqual([node['scheme'] for node in result['nodes']], ['http', 'socks5', 'ss'])
+        self.assertEqual(result['counts'], {'parsed': 3, 'skipped': 1, 'duplicates': 0})
+        self.assertEqual(result['nodes'][0]['name'], '香港 01')
+
+    def test_parses_base64_wrapped_yaml(self):
+        result, _ = sync.analyze(base64.b64encode(self.YAML.encode()))
+        self.assertEqual(result['counts']['parsed'], 3)
+
+    def test_empty_proxies_is_rejected(self):
+        with self.assertRaises(sync.Unsupported):
+            sync.analyze(b'proxies: []\n')
+
+    def test_sidecar_keeps_only_supported_schemes(self):
+        result, _ = sync.analyze(self.YAML.encode())
+        nodes = sync.sidecar_nodes(result, 'g')['nodes']
+        self.assertEqual([node['protocol'] for node in nodes], ['http', 'socks5'])
+
+
 class Fetch(unittest.TestCase):
     def test_https_is_required(self):
         state = {'url': 'http://example.com/sub', 'allowHosts': ['example.com']}

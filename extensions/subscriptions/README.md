@@ -52,9 +52,12 @@ node web/server.mjs --data .\data --token-file .\seam.token --port 18081
 生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里；URL 不得内嵌凭据、
 查询串或片段；不跟随跨源重定向；不读错误响应正文；正文上限 4 MiB、节点上限 1000。
 
-**解析**：明文行或整段 base64 包裹都接受；识别 `ss`（SIP002 与整体 base64 两种）、
-`vmess`（base64 JSON）、`trojan`、`vless`。无法确定结构的行跳过并记行号，不猜格式。
-空订阅整份拒绝，避免用空结果覆盖现有清单。
+**解析**：接受三种正文：明文节点行、整段 base64 包裹、Clash YAML（含 base64 包裹
+的 YAML）。Clash 读取顶层 `proxies:` 的 `http/https/socks5/ss/vmess/trojan/vless`，
+不依赖 PyYAML；`proxy-groups`/`rules` 等其它键忽略，不支持的代理类型逐条跳过。
+节点列表识别 `ss`（SIP002 与整体 base64 两种）、`vmess`（base64 JSON）、`trojan`、
+`vless`。无法确定结构的行跳过并记行号，不猜格式；空订阅整份拒绝，避免用空结果
+覆盖现有清单。
 
 **凭据**：标准输出与 `nodes.json` 只有 `credentialSha256` 与稳定 `id`，永远不含
 密码/UUID。只有显式 `--store-raw` 才额外写 `nodes.secret.txt`（POSIX 0600，原子替换），
