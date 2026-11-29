@@ -77,7 +77,7 @@ function normalizeItem(raw: any): SubscriptionItem {
     fileName: String(raw.fileName || ''),
     exclude: (raw.exclude || []).join(' '),
     enabled: raw.enabled !== false,
-    nodeCount: Number(raw.counts?.parsed ?? raw.nodes ?? 0),
+    nodeCount: Number(raw.kernelAvailable > 0 ? raw.kernelAvailable : (raw.counts?.parsed ?? raw.nodes ?? 0)),
     createdAt: 0,
     updatedAt: Number.isFinite(synced) ? synced : 0,
   }
@@ -276,4 +276,11 @@ export function saveKernelListen(id: string, names: string[]): Promise<{ ok: boo
     method: 'POST',
     body: JSON.stringify({ names }),
   }))
+}
+
+/** 通过内核已监听端口做一次 HTTP 可达性测试。 */
+export async function testSubscription(id: string): Promise<{ ok: boolean; results?: Array<{ name: string; port: number; ok: boolean; ms: number; error?: string }>; error?: string }> {
+  const result = await api(`/api/subscriptions/${id}/test`, { method: 'POST', body: '{}' })
+  if (result.status >= 400 || result.body?.ok === false) return { ok: false, error: String(result.body?.error || `HTTP ${result.status}`) }
+  return { ok: true, results: result.body.results || [] }
 }

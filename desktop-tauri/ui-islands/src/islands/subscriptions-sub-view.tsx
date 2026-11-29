@@ -111,7 +111,7 @@ export function KernelBar({ kernel, onOpen }: { kernel: KernelStatus | null; onO
 
 /* ─── 新增 / 编辑弹窗 ─────────────────────────── */
 
-function SubscriptionModal({
+export function SubscriptionModal({
   item, disabled, onClose,
 }: {
   item: SubscriptionItem | null
@@ -393,7 +393,7 @@ export function KernelDialog({ kernel, busy, onClose }: { kernel: KernelStatus |
 
 /* ─── 手动监听节点 ───────────────────────────── */
 
-function ListenDialog({ item, onClose }: { item: SubscriptionItem; onClose: () => void }) {
+export function ListenDialog({ item, onClose }: { item: SubscriptionItem; onClose: () => void }) {
   const [nodes, setNodes] = React.useState<Array<{ name: string; selected: boolean; port: number | null }> | null>(null)
   const [selected, setSelected] = React.useState<Set<string>>(new Set())
   const [error, setError] = React.useState('')

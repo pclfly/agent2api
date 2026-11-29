@@ -319,6 +319,30 @@ export class Manager {
     return changed;
   }
 
+
+  async testListeners(id) {
+    if (!this.kernel.running()) throw new Invalid('内核未运行，请先启动内核并在“监听”里勾选节点');
+    const listeners = this.kernel.listenersFor(id);
+    if (!listeners.length) throw new Invalid('该订阅没有监听节点，请先在“监听”里勾选');
+    const one = (port) => new Promise((resolve) => {
+      const started = Date.now();
+      const request = http.request({
+        host: '127.0.0.1', port, method: 'GET',
+        path: 'http://www.gstatic.com/generate_204',
+        headers: { host: 'www.gstatic.com' }, timeout: 5000,
+      }, (response) => {
+        response.resume();
+        resolve({ ok: response.statusCode >= 200 && response.statusCode < 400, ms: Date.now() - started, status: response.statusCode });
+      });
+      request.on('timeout', () => { request.destroy(); resolve({ ok: false, ms: Date.now() - started, error: 'timeout' }); });
+      request.on('error', (error) => resolve({ ok: false, ms: Date.now() - started, error: error.message }));
+      request.end();
+    });
+    const results = [];
+    for (const item of listeners) results.push({ name: item.name, port: item.port, ...(await one(item.port)) });
+    return { results };
+  }
+
   async syncAll() {
     const config = readJson(this.configFile, { subscriptions: [] });
     const results = [];
@@ -422,6 +446,13 @@ export function createServer(manager) {
       else work = Promise.resolve(manager.kernel.remove());
       work.then((result) => send(200, { ok: true, ...(result && result.listeners ? result : manager.kernel.status()) }))
         .catch((error) => send(500, { ok: false, error: error.message }));
+      return;
+    }
+    const testMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/test$/);
+    if (request.method === 'POST' && testMatch) {
+      manager.testListeners(testMatch[1])
+        .then((result) => send(200, { ok: true, ...result }))
+        .catch((error) => send(400, { ok: false, error: error.message }));
       return;
     }
     const kernelNodesMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/kernel-nodes$/);
