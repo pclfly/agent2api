@@ -13,7 +13,7 @@
 | `usage-report/` | Node CLI | 请求用量脱敏汇总、两版契约对照 | 无 |
 | `usage-overlay/` | Node CLI | `overlay_ledger_today`：今日账单叠加（直读受保护 API） | 无 |
 | `billing-overlay/` | Python CLI | 任意账单行与当日读数的离线裁决（无 snapshot 的 provider/导出） | 无 |
-| `subscriptions/` | Python CLI + 独立管理页 | 订阅拉取、脱敏清单、sidecar 节点导出、内核工件校验；页面不碰官方 UI | 无 |
+| `subscriptions/` | Python CLI + 官方侧边栏原生页 | 订阅增删/同步/导出、脱敏清单、内核工件校验；页面为原生 DOM（无 iframe） | 仅 UI 菜单与页面容器 |
 | `provider-config/` | Python CLI | provider 选型：优先官方 custom provider 的建卡预检 | 无 |
 | `prompt-rules/` | Python CLI | 旧 `/api/prompt` 快照 → 官方 `/api/prompt/rules` 转换 | 无 |
 | `route-sidecar/` | Node 服务 | 路由候选：优先级错开、主备去重、2/16 槽位与休眠、健康探测、内核进程监管 | 无（接缝契约已就绪） |

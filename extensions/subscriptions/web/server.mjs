@@ -136,6 +136,15 @@ export function createServer(manager) {
       });
       response.end(text);
     };
+    // 管理页与 sidecar 不同端口，需要 CORS；令牌仍必须随 Authorization 头发送，
+    // 因此放行来源不等于放行操作。不使用 Cookie。
+    response.setHeader('access-control-allow-origin', '*');
+    response.setHeader('access-control-allow-headers', 'authorization, content-type');
+    response.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS');
+    if (request.method === 'OPTIONS') {
+      response.writeHead(204);
+      return response.end();
+    }
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (request.method === 'GET' && url.pathname === '/') {
       const page = readFileSync(path.join(HERE, 'index.html'));

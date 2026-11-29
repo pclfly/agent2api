@@ -17,7 +17,7 @@
 |---|---|---|---|
 | provider 认证/模型/余额/签到（MiniMax、OpenCode 等） | A（纯协议）/ B（依赖本地出口） | 纯 HTTP 语义走官方 provider 脚本插件；依赖 `PreparedRoute`、双跳或出口 pin 的适配是宿主管道改动，不能伪装成插件 | 登录续期、模型列表、余额单位、签到失败语义、账号归属 |
 | 用量报表、今日用量叠加 | A | 独立只读工具读受保护 API | 只算终态、去重、缺测与 0 区分、来源与新鲜度门槛 |
-| 订阅增删/节点同步/内核下载（控制面） | 抓取/解析 A（已落地）；内核监管 A（已落地） | `extensions/subscriptions` 出清单；`route-sidecar/kernel.mjs` 校验工件、启动、等端口、空闲停止。官方无池导入 API，节点入池与转发仍走路由接缝 | 不改官方转发；哈希不符拒绝启动；失败不回退直连 |
+| 订阅增删/节点同步/内核下载（控制面） | 抓取/解析 A（已落地）；内核监管 A（已落地）；侧边栏入口 B | `extensions/subscriptions` 出清单 + 官方侧边栏原生管理页（无 iframe）；`route-sidecar/kernel.mjs` 校验工件、启动、等端口、空闲停止。官方无池导入 API，节点入池与转发仍走路由接缝 | 不改官方 API；哈希不符拒绝启动；失败不回退直连 |
 | 面板与请求详情等视觉差异 | A | 独立页面（`AGENT2API_UI_DIR` 或独立面板） | 不依赖官方页面插槽（WASM 清单禁自带 UI、`pack_view.ui` 为空） |
 | 提示词模型范围（空名单/未命中不回退） | A → B | 转换器能表达就转，表达不了整份拒绝；确需等价再加宿主选择器 | 表驱动核对别名、大小写、空数组、未命中与降级 |
 | Bedrock EventStream / Vertex 原生 SSE | B（已落地） | 宿主 converter：`custom/protocol/{bedrock,vertex}_outbound.rs`，官方只加两个协议枚举值与两行路径声明，forward/translate 各加两个分支 | 分块边界、usage、工具调用、缓存读写、错误与专有字段（Bedrock 45 项、Vertex 44 项离线测试） |

@@ -15,17 +15,23 @@ python -I -B test_sync.py
 `http/https/socks5/socks5h` 节点；`nodes.json` 与标准输出始终只有
 `credentialSha256`。`ss/vmess/trojan/vless` 需要内核转成本地端口，不进入该文件。
 
-## 独立管理页（不修改官方 Server）
+## 管理入口（官方侧边栏 + 独立页）
 
 ```powershell
 # token 文件必须只有属主可读
 node web/server.mjs --data .\data --token-file .\seam.token --port 18081
 ```
 
-打开 `http://127.0.0.1:18081`，填令牌后可增删订阅、同步、点“导出给 route-sidecar”。
+官方侧边栏“转发链路 → 订阅管理”是**原生页面**（无 iframe），直接调用这个进程的
+API：填管理地址与令牌后可增删订阅、同步、导出。也可以直接打开
+`http://127.0.0.1:18081` 使用同一套接口。
+
 导出写到 `<data>/generated-nodes.json`，在 route-sidecar 配置里用
 `"nodesFile": "<data>/generated-nodes.json"` 引入即可；sidecar 重启后生效。
 页面只监听 loopback，API 要 Bearer token；令牌存 sessionStorage，不进 URL。
+API 对任意来源放行 CORS（无 Cookie），但缺少令牌仍然拒绝，因此放行来源不等于放行操作。
+若网关通过 https 反代访问，浏览器会拦截到 http sidecar 的混合内容；此时用
+`http://127.0.0.1:<端口>` 直接打开面板，或让 sidecar 也走同一层反代。
 
 **取数约束**：只允许 `https`；`--allow-local-http` 只对 `127.0.0.1`/`::1`/`localhost`
 生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里；URL 不得内嵌凭据、
