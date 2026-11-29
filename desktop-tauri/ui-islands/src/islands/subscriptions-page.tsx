@@ -27,6 +27,7 @@ function PoolPage(): React.ReactElement {
   const [page, setPage] = React.useState(1)
   const [tests, setTests] = React.useState<Record<string, { ok: boolean; ms: number; error?: string }>>({})
   const [busy, setBusy] = React.useState('')
+  const [selected, setSelected] = React.useState<Set<string>>(new Set())
   const [manageOpen, setManageOpen] = React.useState(false)
   const [kernelOpen, setKernelOpen] = React.useState(false)
   const [modal, setModal] = React.useState<{ item: SubscriptionItem | null } | null>(null)
@@ -153,6 +154,27 @@ function PoolPage(): React.ReactElement {
     }
   }
 
+  const batch = async (action: 'test' | 'enable' | 'disable'): Promise<void> => {
+    const items = rows.filter(row => selected.has(`${row.subId}::${row.name}`)).map(row => ({ subId: row.subId, name: row.name }))
+    if (!items.length) return
+    setBusy('batch')
+    try {
+      const response = await fetch('/api/subscriptions/manage', { credentials: 'same-origin' })
+      const info = await response.json()
+      const base = String(info.base).replace(/\/$/, '')
+      const result = await fetch(base + '/api/pool/batch', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ action, items }),
+      }).then(r => r.json())
+      if (result?.ok && result.results) {
+        setTests(previous => ({ ...previous, ...result.results }))
+      }
+      if (result?.ok && result.pool?.rows) setRows(result.pool.rows)
+      if (result?.ok && result.kernel) setKernel(result.kernel)
+    } finally { setBusy('') }
+  }
+
   const restartSidecar = async (): Promise<void> => {
     setBusy('restart')
     try {
@@ -223,6 +245,16 @@ function PoolPage(): React.ReactElement {
             {label} {count}
           </Button>
         ))}
+        <span className='mx-2 h-5 w-px bg-border' />
+        <Button size='sm' variant='outline' disabled={!selected.size || busy === 'batch'} onClick={() => void batch('test')}>
+          {t('批量测试')} {selected.size || ''}
+        </Button>
+        <Button size='sm' variant='outline' disabled={!selected.size || busy === 'batch'} onClick={() => void batch('enable')}>
+          {t('批量启用')}
+        </Button>
+        <Button size='sm' variant='outline' disabled={!selected.size || busy === 'batch'} onClick={() => void batch('disable')}>
+          {t('批量禁用')}
+        </Button>
         <span className='ml-auto text-[11px] text-subtle'>
           {t('显示 {shown} / 共 {total} 个出口', { shown: shown.length, total: rows.length })}
         </span>
@@ -232,6 +264,20 @@ function PoolPage(): React.ReactElement {
         <table className='models-table w-full'>
           <thead className='sticky top-0 z-10 bg-surface'>
             <tr>
+              <th className='w-8'>
+                <input type='checkbox'
+                  checked={pageRows.length > 0 && pageRows.every(row => selected.has(`${row.subId}::${row.name}`))}
+                  onChange={event => {
+                    setSelected(previous => {
+                      const next = new Set(previous)
+                      for (const row of pageRows) {
+                        const key = `${row.subId}::${row.name}`
+                        if (event.target.checked) next.add(key); else next.delete(key)
+                      }
+                      return next
+                    })
+                  }} />
+              </th>
               <th>{t('节点')}</th>
               <th>{t('地址')}</th>
               <th className='ta-center'>{t('启用')}</th>
@@ -245,6 +291,14 @@ function PoolPage(): React.ReactElement {
               const tested = tests[key]
               return (
                 <tr key={key} className={row.selected ? '' : 'off'}>
+                  <td className='w-8'>
+                    <input type='checkbox' checked={selected.has(key)}
+                      onChange={event => setSelected(previous => {
+                        const next = new Set(previous)
+                        if (event.target.checked) next.add(key); else next.delete(key)
+                        return next
+                      })} />
+                  </td>
                   <td>
                     <div className='flex flex-col gap-0.5'>
                       <b>{row.subName} · {row.name}</b>
@@ -276,7 +330,7 @@ function PoolPage(): React.ReactElement {
               )
             })}
             {!pageRows.length ? (
-              <tr><td colSpan={5} className='empty'>{snapshot.status === 'loading' ? t('加载中…') : t('没有匹配的节点')}</td></tr>
+              <tr><td colSpan={6} className='empty'>{snapshot.status === 'loading' ? t('加载中…') : t('没有匹配的节点')}</td></tr>
             ) : null}
           </tbody>
         </table>

@@ -1,11 +1,11 @@
 // 代理内核监管：把订阅里的节点转成本机 mixed 监听端口，供 route-sidecar 使用。
 // 只依赖 Node 内置模块；内核二进制由用户下载或指定路径。
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { createWriteStream, openSync, closeSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chmodSync, renameSync, copyFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { get as httpGet } from 'node:http';
+import { get as httpGet, request as httpRequest } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { basename, dirname, join } from 'node:path';
 
@@ -335,13 +335,11 @@ export class Kernel {
       if (!block) continue;
       const exclude = sub.exclude || [];
       const selected = new Set(sub.listen || []);
-      // 只有用户手动勾选的节点才分配端口；默认不监听任何节点。
-      const names = proxyNames(block)
-        .filter((name) => selected.has(name) && !exclude.some((word) => name.includes(word)));
+      const names = proxyNames(block).filter((name) => !exclude.some((word) => name.includes(word)));
       if (!names.length) continue;
       const file = join(providerDir, `p_${sub.id}.yaml`);
       writeFileSync(file, block.join(String.fromCharCode(10)) + String.fromCharCode(10), { mode: 0o600 });
-      providers.push({ sub, key: `p_${sub.id}`, file, names });
+      providers.push({ sub, key: `p_${sub.id}`, file, names, selected: names.filter((name) => selected.has(name)) });
     }
     return providers;
   }
@@ -354,7 +352,7 @@ export class Kernel {
     let cursor = settings.portBase;
     const listeners = [];
     for (const provider of providers) {
-      for (const name of provider.names) {
+      for (const name of provider.selected) {
         const key = `${provider.sub.id}::${name}`;
         let port = saved[key];
         if (!port || used.has(port) || await probe(port, 200)) {
@@ -374,6 +372,62 @@ export class Kernel {
     return listeners;
   }
 
+  async _freeNear(start) {
+    for (let port = start; port > 1024; port -= 1) {
+      if (!(await probe(port, 120))) return port;
+    }
+    return null;
+  }
+
+  _select(nodeName) {
+    const state = readJson(this.stateFile, {});
+    if (!state.controllerPort || !state.secret) return Promise.reject(new Error('内核测试接口未就绪'));
+    return new Promise((resolve, reject) => {
+      const body = JSON.stringify({ name: nodeName });
+      const request = httpRequest({
+        host: '127.0.0.1', port: state.controllerPort, method: 'PUT',
+        path: '/proxies/wbtest',
+        headers: { authorization: `Bearer ${state.secret}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+        timeout: 3000,
+      }, (response) => {
+        response.resume();
+        if (response.statusCode >= 200 && response.statusCode < 300) resolve(true);
+        else reject(new Error(`切换测试节点失败：HTTP ${response.statusCode}`));
+      });
+      request.on('timeout', () => request.destroy(new Error('切换测试节点超时')));
+      request.on('error', reject);
+      request.end(body);
+    });
+  }
+
+  async testByName(subId, name) {
+    if (!this.running()) throw new Error('内核未运行，请先启动内核');
+    const listener = this.listenersFor(subId).find((item) => item.name === name);
+    if (listener) return this._probePort(listener.port);
+    const state = readJson(this.stateFile, {});
+    if (!state.testPort) throw new Error('内核测试端口未就绪');
+    await this._select(name);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    return this._probePort(state.testPort);
+  }
+
+  _probePort(port) {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const request = httpRequest({
+        host: '127.0.0.1', port, method: 'GET',
+        path: 'http://www.gstatic.com/generate_204',
+        headers: { host: 'www.gstatic.com' }, timeout: 5000,
+      }, (response) => {
+        response.resume();
+        resolve({ ok: response.statusCode >= 200 && response.statusCode < 400, ms: Date.now() - started, status: response.statusCode });
+      });
+      request.on('timeout', () => { request.destroy(); resolve({ ok: false, ms: Date.now() - started, error: 'timeout' }); });
+      request.on('error', (error) => resolve({ ok: false, ms: Date.now() - started, error: error.message }));
+      request.end();
+    });
+  }
+
   async start() {
     if (this.running()) return this.status();
     const previous = readJson(this.stateFile, {});
@@ -382,19 +436,30 @@ export class Kernel {
       await new Promise((resolve) => setTimeout(resolve, 300));
     }
     if (!this.installed()) throw new Error('内核未安装：请先下载或填写可执行文件路径');
+    const settings = this.settings();
     const subs = this.getSubscriptions();
     const providers = this._providers(subs);
     const listeners = providers.length ? await this._allocate(providers) : [];
     const groups = listeners.map((item, index) => ({
       name: `wl_${index}`, type: 'select', use: [item.provider], filter: `^${escapeRegex(item.name)}$`,
     }));
+    const testPort = providers.length ? await this._freeNear(settings.portBase - 1) : null;
+    const controllerPort = testPort ? await this._freeNear(testPort - 1) : null;
+    const secret = randomBytes(16).toString('hex');
+    if (providers.length) {
+      groups.push({ name: 'wbtest', type: 'select', use: providers.map((provider) => provider.key) });
+    }
     const config = {
       mode: 'rule', 'log-level': 'warning', ipv6: false,
+      ...(controllerPort ? { 'external-controller': `127.0.0.1:${controllerPort}`, secret } : {}),
       'proxy-providers': Object.fromEntries(providers.map((provider) => [provider.key, { type: 'file', path: provider.file }])),
       proxies: [], 'proxy-groups': groups, rules: ['MATCH,DIRECT'],
-      listeners: listeners.map((item, index) => ({
-        name: `wl_${index}`, type: 'mixed', port: item.port, listen: '127.0.0.1', proxy: `wl_${index}`,
-      })),
+      listeners: [
+        ...listeners.map((item, index) => ({
+          name: `wl_${index}`, type: 'mixed', port: item.port, listen: '127.0.0.1', proxy: `wl_${index}`,
+        })),
+        ...(testPort ? [{ name: 'wbtest', type: 'mixed', port: testPort, listen: '127.0.0.1', proxy: 'wbtest' }] : []),
+      ],
     };
     writeJson(this.configFile, config);
     const logFd = openSync(this.logFile, 'a');
@@ -404,21 +469,22 @@ export class Kernel {
     closeSync(logFd);
     this.error = '';
     const deadline = Date.now() + 10_000;
-    for (const item of listeners) {
+    const waitPorts = [...listeners.map((item) => item.port), ...(testPort ? [testPort] : [])];
+    for (const port of waitPorts) {
       let ok = false;
       while (Date.now() < deadline) {
-        if (await probe(item.port)) { ok = true; break; }
+        if (await probe(port)) { ok = true; break; }
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
       if (!ok) {
         this.stop();
-        this.error = `端口 ${item.port} 未监听，内核可能启动失败（见 kernel.log）`;
+        this.error = `端口 ${port} 未监听，内核可能启动失败（见 kernel.log）`;
         writeJson(this.stateFile, { error: this.error, listeners: [] });
         throw new Error(this.error);
       }
     }
     this.child.once('exit', () => { this.error = '内核进程已退出'; });
-    writeJson(this.stateFile, { listeners, pid: this.child.pid, startedAt: new Date().toISOString(), error: '' });
+    writeJson(this.stateFile, { listeners, pid: this.child.pid, testPort, controllerPort, secret, startedAt: new Date().toISOString(), error: '' });
     return this.status();
   }
 

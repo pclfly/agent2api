@@ -350,10 +350,40 @@ export class Manager {
   }
 
   async testNode(subId, name) {
-    if (!this.kernel.running()) throw new Invalid('内核未运行，请先启动内核并启用节点');
-    const listener = this.kernel.listenersFor(subId).find((item) => item.name === name);
-    if (!listener) throw new Invalid('该节点还没有监听端口，请先启用');
-    return this._probeProxy(listener.port);
+    return this.kernel.testByName(subId, name);
+  }
+
+  async batchToggle(items, enabled) {
+    const config = readJson(this.configFile, { subscriptions: [] });
+    const bySub = new Map();
+    for (const item of items) {
+      if (!item?.subId || !item?.name) continue;
+      if (!bySub.has(item.subId)) bySub.set(item.subId, new Set());
+      bySub.get(item.subId).add(item.name);
+    }
+    for (const [subId, names] of bySub) {
+      const sub = config.subscriptions.find((entry) => entry.id === subId);
+      if (!sub) continue;
+      const current = new Set(sub.listen || []);
+      for (const name of names) { if (enabled) current.add(name); else current.delete(name); }
+      sub.listen = [...current];
+    }
+    writeJson(this.configFile, config);
+    if (this.kernel.running()) {
+      try { await this.kernel.restart(); } catch { /* 状态记录错误 */ }
+    }
+    return { pool: this.pool(), kernel: this.kernel.status() };
+  }
+
+  async batchTest(items) {
+    const results = {};
+    for (const item of items) {
+      if (!item?.subId || !item?.name) continue;
+      const key = `${item.subId}::${item.name}`;
+      try { results[key] = await this.kernel.testByName(item.subId, item.name); }
+      catch (error) { results[key] = { ok: false, ms: 0, error: error.message }; }
+    }
+    return { results };
   }
 
   _probeProxy(port) {
@@ -496,6 +526,9 @@ export function createServer(manager) {
     if (request.method === 'POST' && url.pathname === '/api/pool/test') {
       // body 在统一解析器里读取
     }
+    if (request.method === 'POST' && url.pathname === '/api/pool/batch') {
+      // body 在统一解析器里读取
+    }
     const testMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/test$/);
     if (request.method === 'POST' && testMatch) {
       manager.testListeners(testMatch[1])
@@ -574,6 +607,18 @@ export function createServer(manager) {
         manager.toggleNode(body?.subId, body?.name, body?.enabled !== false)
           .then((result) => send(200, { ok: true, ...result }))
           .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/api/pool/batch') {
+        const items = Array.isArray(body?.items) ? body.items : [];
+        if (body?.action === 'test') {
+          manager.batchTest(items).then((result) => send(200, { ok: true, ...result }))
+            .catch((error) => send(400, { ok: false, error: error.message }));
+        } else {
+          manager.batchToggle(items, body?.action === 'enable')
+            .then((result) => send(200, { ok: true, ...result }))
+            .catch((error) => send(400, { ok: false, error: error.message }));
+        }
         return;
       }
       if (request.method === 'POST' && url.pathname === '/api/pool/test') {
