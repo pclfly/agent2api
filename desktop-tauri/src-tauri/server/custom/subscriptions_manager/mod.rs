@@ -2,8 +2,9 @@
 //!
 //! 订阅的抓取/解析/导出在 `extensions/subscriptions`，本模块只负责：
 //!   1. 启动时拉起 Node 管理进程（令牌随机生成，写 0600 文件）；
-//!   2. 给管理面返回 `{base, token}`，页面据此自动连接，用户不用手填；
-//!   3. 进程退出时（Drop）终止子进程，避免残留。
+//!   2. 给管理面返回 `{base, token}`，页面据此自动连接；
+//!   3. 支持管理面主动重启 sidecar（换端口与令牌，数据目录不变）；
+//!   4. 进程退出时（Drop）终止子进程，避免残留。
 //!
 //! 关闭方式：`AGENT2API_SUBSCRIPTIONS_MANAGER=off`；自定义入口：
 //! `AGENT2API_SUBSCRIPTIONS_MANAGER=<server.mjs 路径>`；Node 可执行文件可用
@@ -18,10 +19,16 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-struct Manager {
+struct Inner {
     base: String,
     token: String,
-    child: Mutex<Option<Child>>,
+    child: Option<Child>,
+}
+
+struct Manager {
+    inner: Mutex<Inner>,
+    data_dir: PathBuf,
+    script: PathBuf,
 }
 
 static MANAGER: OnceLock<Option<Manager>> = OnceLock::new();
@@ -61,7 +68,6 @@ fn script_path() -> Option<PathBuf> {
 fn token() -> String {
     let mut bytes = [0_u8; 24];
     if getrandom::getrandom(&mut bytes).is_err() {
-        // 退回时间 + 进程号；只用于本机回环鉴权，不用于对外密钥。
         let seed = format!("{}-{}", std::process::id(), std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         let len = seed.len().min(bytes.len());
@@ -74,11 +80,12 @@ fn free_port() -> Option<u16> {
     TcpListener::bind(("127.0.0.1", 0)).ok()?.local_addr().ok().map(|addr| addr.port())
 }
 
-fn start(data_dir: &Path) -> Option<Manager> {
-    if env("AGENT2API_SUBSCRIPTIONS_MANAGER").as_deref() == Some("off") {
-        return None;
-    }
-    let script = script_path()?;
+fn log(message: &str) {
+    eprintln!("[Subscriptions] {message}");
+}
+
+/// 启动一个新进程并返回 (base, token, child)。调用方负责先停掉旧进程。
+fn spawn_process(data_dir: &Path, script: &Path) -> Option<(String, String, Child)> {
     let data = data_dir.join("subscriptions");
     if let Err(error) = std::fs::create_dir_all(&data) {
         log(&format!("创建订阅数据目录失败：{error}"));
@@ -86,13 +93,6 @@ fn start(data_dir: &Path) -> Option<Manager> {
     }
     let token = token();
     let token_file = data.join("manager.token");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true)
-            .mode(0o600).open(&token_file).and_then(|mut file| std::io::Write::write_all(&mut file, token.as_bytes()));
-    }
-    #[cfg(not(unix))]
     if std::fs::write(&token_file, &token).is_err() {
         log("写入订阅管理令牌失败，跳过 sidecar");
         return None;
@@ -100,7 +100,7 @@ fn start(data_dir: &Path) -> Option<Manager> {
     let port = free_port()?;
     let node = env("AGENT2API_NODE").unwrap_or_else(|| "node".into());
     let mut command = Command::new(&node);
-    command.arg(&script)
+    command.arg(script)
         .arg("--data").arg(&data)
         .arg("--token-file").arg(&token_file)
         .arg("--port").arg(port.to_string())
@@ -117,7 +117,7 @@ fn start(data_dir: &Path) -> Option<Manager> {
     match command.spawn() {
         Ok(child) => {
             log(&format!("订阅管理 sidecar 已启动：http://127.0.0.1:{port}"));
-            Some(Manager { base: format!("http://127.0.0.1:{port}"), token, child: Mutex::new(Some(child)) })
+            Some((format!("http://127.0.0.1:{port}"), token, child))
         }
         Err(error) => {
             log(&format!("启动订阅管理 sidecar 失败（{node}）：{error}"));
@@ -126,9 +126,37 @@ fn start(data_dir: &Path) -> Option<Manager> {
     }
 }
 
-fn log(message: &str) {
-    // 启动期日志系统可能尚未就绪，失败也不影响主流程。
-    eprintln!("[Subscriptions] {message}");
+fn start(data_dir: &Path) -> Option<Manager> {
+    if env("AGENT2API_SUBSCRIPTIONS_MANAGER").as_deref() == Some("off") {
+        return None;
+    }
+    let script = script_path()?;
+    let (base, token, child) = spawn_process(data_dir, &script)?;
+    Some(Manager {
+        inner: Mutex::new(Inner { base, token, child: Some(child) }),
+        data_dir: data_dir.to_path_buf(),
+        script,
+    })
+}
+
+impl Manager {
+    fn info(&self) -> Option<(String, String)> {
+        let guard = self.inner.lock().ok()?;
+        Some((guard.base.clone(), guard.token.clone()))
+    }
+
+    fn restart(&self) -> Option<(String, String)> {
+        let mut guard = self.inner.lock().ok()?;
+        if let Some(mut child) = guard.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (base, token, child) = spawn_process(&self.data_dir, &self.script)?;
+        guard.base = base.clone();
+        guard.token = token.clone();
+        guard.child = Some(child);
+        Some((base, token))
+    }
 }
 
 /// 幂等初始化；返回是否可用。
@@ -137,8 +165,8 @@ pub fn ensure(data_dir: &Path) {
 }
 
 pub async fn info() -> Response {
-    match MANAGER.get().and_then(|entry| entry.as_ref()) {
-        Some(manager) => Json(json!({ "ok": true, "base": manager.base, "token": manager.token })).into_response(),
+    match MANAGER.get().and_then(|entry| entry.as_ref()).and_then(|manager| manager.info()) {
+        Some((base, token)) => Json(json!({ "ok": true, "base": base, "token": token })).into_response(),
         None => (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "ok": false, "error": "subscriptions_manager_unavailable" })),
@@ -146,10 +174,20 @@ pub async fn info() -> Response {
     }
 }
 
+pub async fn restart() -> Response {
+    match MANAGER.get().and_then(|entry| entry.as_ref()).and_then(|manager| manager.restart()) {
+        Some((base, token)) => Json(json!({ "ok": true, "base": base, "token": token })).into_response(),
+        None => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "subscriptions_restart_failed" })),
+        ).into_response(),
+    }
+}
+
 impl Drop for Manager {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut child) = guard.child.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }

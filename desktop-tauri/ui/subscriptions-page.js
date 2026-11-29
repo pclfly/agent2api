@@ -403,6 +403,20 @@
         el('div', { class: 'sub-toolbar' }, [
           el('button', { type: 'button', class: 'sub-btn sub-primary', text: '新建订阅', onclick: () => openDialog(null) }),
           el('button', {
+            type: 'button', class: 'sub-btn', text: '重启 sidecar',
+            onclick: () => busy(async () => {
+              if (!window.confirm('重启订阅管理 sidecar？正在进行的同步会中断，随后页面会自动重连。')) return;
+              const response = await fetch('/api/subscriptions/restart', { method: 'POST', credentials: 'same-origin' });
+              const payload = await response.json().catch(() => ({}));
+              if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`);
+              state.connected = false;
+              state.stale = false;
+              await connect();
+              await load();
+              setStatus(`sidecar 已重启并重新连接（${state.base}）`);
+            }),
+          }),
+          el('button', {
             type: 'button', class: 'sub-btn', text: '导出给 route-sidecar',
             onclick: () => busy(async () => {
               const result = await api('/api/apply', { method: 'POST' });
