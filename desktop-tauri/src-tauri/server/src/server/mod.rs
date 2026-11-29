@@ -155,6 +155,9 @@ pub mod request_stats;
 // 路由接缝：新增实现全部在仓库 `custom/route_seam/`，这里只有一行路径引用。
 #[path = "../../custom/route_seam/mod.rs"]
 pub(crate) mod route_seam;
+// 订阅 sidecar 监管：新增实现全部在仓库 `custom/subscriptions_manager/`。
+#[path = "../../custom/subscriptions_manager/mod.rs"]
+pub(crate) mod subscriptions_manager;
 mod static_files;
 pub use static_files::EmbeddedUiAssets;
 
@@ -609,6 +612,7 @@ impl ServerState {
             upgrade_pending: Arc::new(AtomicBool::new(upgrade_pending)),
             startup_maintenance: Arc::new(AtomicBool::new(false)),
         };
+        crate::server::subscriptions_manager::ensure(&state.config_dir);
         logging::log("[Server]", "Agent2API 多提供商本地网关（Rust 进程内服务）启动中…");
         logging::log("[Config]", &format!("API 端口: {}", port));
         logging::log("[Config]", &format!("API 监听地址: {}", host));

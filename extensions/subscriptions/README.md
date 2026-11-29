@@ -15,23 +15,38 @@ python -I -B test_sync.py
 `http/https/socks5/socks5h` 节点；`nodes.json` 与标准输出始终只有
 `credentialSha256`。`ss/vmess/trojan/vless` 需要内核转成本地端口，不进入该文件。
 
-## 管理入口（官方侧边栏 + 独立页）
+## 管理入口（官方侧边栏，宿主自动启动）
+
+headless server 启动时会自动拉起本目录的管理进程：
+
+- 随机令牌写入 `<AGENT2API_PROXY_HOME>/subscriptions/manager.token`（0600）；
+- 监听 `127.0.0.1` 的随机空闲端口；
+- 页面通过同一网关的受保护接口 `/api/subscriptions/manage` 取得地址与令牌，
+  打开“转发链路 → 订阅管理”即自动连接，无需手填。
+
+可用环境变量覆盖：
+
+| 变量 | 作用 |
+|---|---|
+| `AGENT2API_SUBSCRIPTIONS_MANAGER=off` | 不启动 sidecar |
+| `AGENT2API_SUBSCRIPTIONS_MANAGER=<server.mjs 路径>` | 指定脚本位置 |
+| `AGENT2API_NODE=<node 路径>` | 指定 Node 可执行文件 |
+
+页面是**原生 DOM**（无 iframe）：卡片列表、启用开关、新建/编辑、强制刷新、
+删除、导出；停用的订阅不会写入导出文件。内核由 `route-sidecar` 监管，
+此页不重复下载。
+
+单独调试管理进程仍可手工运行：
 
 ```powershell
-# token 文件必须只有属主可读
 node web/server.mjs --data .\data --token-file .\seam.token --port 18081
 ```
 
-官方侧边栏“转发链路 → 订阅管理”是**原生页面**（无 iframe），直接调用这个进程的
-API：填管理地址与令牌后可增删订阅、同步、导出。也可以直接打开
-`http://127.0.0.1:18081` 使用同一套接口。
-
 导出写到 `<data>/generated-nodes.json`，在 route-sidecar 配置里用
 `"nodesFile": "<data>/generated-nodes.json"` 引入即可；sidecar 重启后生效。
-页面只监听 loopback，API 要 Bearer token；令牌存 sessionStorage，不进 URL。
-API 对任意来源放行 CORS（无 Cookie），但缺少令牌仍然拒绝，因此放行来源不等于放行操作。
-若网关通过 https 反代访问，浏览器会拦截到 http sidecar 的混合内容；此时用
-`http://127.0.0.1:<端口>` 直接打开面板，或让 sidecar 也走同一层反代。
+管理 API 只监听 loopback，必须 Bearer token；令牌不进 URL。
+若网关通过 https 反代访问，浏览器会拦截页面到 `http://127.0.0.1` 的请求：
+此时用 `http://127.0.0.1:<网关端口>` 直接打开面板。
 
 **取数约束**：只允许 `https`；`--allow-local-http` 只对 `127.0.0.1`/`::1`/`localhost`
 生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里；URL 不得内嵌凭据、

@@ -1,55 +1,22 @@
 /**
  * 订阅管理页（官方侧边栏固定项，原生 DOM，无 iframe）。
  *
- * 页面本身由网关提供；订阅的增删/同步/导出由本机 sidecar 进程
- * `extensions/subscriptions/web/server.mjs` 完成（loopback + Bearer token）。
- * 因此这里是同页直连管理接口，不嵌 iframe：
- *   - 地址默认 http://127.0.0.1:18081，可用输入框或 localStorage 覆盖；
- *   - 令牌只放 sessionStorage，随 Authorization 头发送，不进 URL。
+ * 进程由宿主在启动时拉起，页面通过同一网关的 `/api/subscriptions/manage`
+ * 拿到 {base, token} 后自动连接，不需要用户填地址或令牌。
+ * 订阅的抓取/解析/导出由 `extensions/subscriptions/web/server.mjs` 完成。
  */
 (function () {
   'use strict';
 
   const PAGE = 'subscriptions';
-  const DEFAULT_BASE = 'http://127.0.0.1:18081';
-  const TOKEN_KEY = 'agent2api-sub-token';
-  const BASE_KEY = 'agent2api-subscriptions-url';
-  const state = { base: DEFAULT_BASE, token: '', subscriptions: [], busy: false };
+  const state = { base: '', token: '', subs: [], busy: false, connected: false };
   let section = null;
-  let body = null;
+  let grid = null;
   let status = null;
-  let baseInput = null;
-  let tokenInput = null;
-  let tableBody = null;
+  let dialog = null;
+  let form = null;
+  let editing = null;
   let styled = false;
-
-  const CSS = `
-  .sub-page { padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; max-width: 1100px; }
-  .sub-head { display: flex; flex-direction: column; gap: 4px; }
-  .sub-title { font-size: 16px; font-weight: 600; }
-  .sub-note { font-size: 12px; opacity: .7; }
-  .sub-connect, .sub-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
-  .sub-label { display: grid; gap: 4px; font-size: 12px; opacity: .85; }
-  .sub-input { font: inherit; padding: 6px 8px; border: 1px solid rgba(127,127,127,.35); border-radius: 6px; background: transparent; color: inherit; }
-  .sub-btn { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(127,127,127,.35); background: transparent; color: inherit; cursor: pointer; margin-right: 6px; }
-  .sub-primary { border-color: currentColor; }
-  .sub-danger { color: #c0392b; }
-  .sub-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  .sub-table th, .sub-table td { text-align: left; padding: 7px 8px; border-bottom: 1px solid rgba(127,127,127,.25); }
-  .sub-empty { opacity: .6; }
-  .sub-actions { display: flex; gap: 8px; }
-  .sub-status { font-size: 12px; opacity: .8; white-space: pre-wrap; }
-  .sub-error { color: #c0392b; opacity: 1; }
-  `;
-
-  function ensureStyle() {
-    if (styled) return;
-    styled = true;
-    const style = document.createElement('style');
-    style.dataset.owner = 'subscriptions-page';
-    style.textContent = CSS;
-    document.head.appendChild(style);
-  }
 
   const el = (tag, props = {}, children = []) => {
     const node = document.createElement(tag);
@@ -64,23 +31,70 @@
     return node;
   };
 
-  function readBase() {
-    try {
-      const saved = localStorage.getItem(BASE_KEY);
-      return saved && /^https?:\/\//.test(saved) ? saved.replace(/\/$/, '') : DEFAULT_BASE;
-    } catch {
-      return DEFAULT_BASE;
-    }
-  }
+  const CSS = `
+  .sub-page { padding: 18px 22px 32px; display: flex; flex-direction: column; gap: 16px; max-width: 1180px; }
+  .sub-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .sub-title { font-size: 17px; font-weight: 600; }
+  .sub-note { font-size: 12px; opacity: .68; margin-top: 4px; max-width: 720px; line-height: 1.6; }
+  .sub-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .sub-btn { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 7px; border: 1px solid rgba(127,127,127,.35); background: transparent; color: inherit; cursor: pointer; }
+  .sub-btn:hover { background: rgba(127,127,127,.1); }
+  .sub-btn:disabled { opacity: .5; cursor: default; }
+  .sub-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .sub-primary:hover { background: #1d4ed8; }
+  .sub-danger { color: #c0392b; border-color: rgba(192,57,43,.4); }
+  .sub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+  .sub-card { border: 1px solid rgba(127,127,127,.28); border-radius: 10px; padding: 14px 15px; display: flex; flex-direction: column; gap: 10px; min-height: 150px; }
+  .sub-card.off { opacity: .62; }
+  .sub-card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .sub-name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub-id { font-size: 11px; opacity: .55; margin-left: 6px; }
+  .sub-url { font-size: 12px; opacity: .7; word-break: break-all; line-height: 1.5; }
+  .sub-meta { display: flex; gap: 14px; font-size: 12px; opacity: .78; flex-wrap: wrap; }
+  .sub-meta b { font-weight: 600; }
+  .sub-actions { display: flex; gap: 6px; margin-top: auto; flex-wrap: wrap; }
+  .sub-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; user-select: none; }
+  .sub-switch input { accent-color: #2563eb; }
+  .sub-empty { padding: 44px 16px; text-align: center; border: 1px dashed rgba(127,127,127,.35); border-radius: 10px; opacity: .7; font-size: 13px; }
+  .sub-status { font-size: 12px; opacity: .8; white-space: pre-wrap; min-height: 16px; }
+  .sub-error { color: #c0392b; opacity: 1; }
+  .sub-dialog { border: 1px solid rgba(127,127,127,.35); border-radius: 12px; padding: 0; width: min(520px, 92vw); background: Canvas; color: CanvasText; }
+  .sub-dialog::backdrop { background: rgba(0,0,0,.45); }
+  .sub-form { display: grid; gap: 12px; padding: 18px 20px 16px; }
+  .sub-form h3 { margin: 0; font-size: 15px; }
+  .sub-field { display: grid; gap: 5px; font-size: 12px; }
+  .sub-field input[type=text] { font: inherit; font-size: 13px; padding: 7px 9px; border-radius: 7px; border: 1px solid rgba(127,127,127,.4); background: transparent; color: inherit; }
+  .sub-hint { font-size: 11px; opacity: .6; }
+  .sub-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  `;
 
-  function readToken() {
-    try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
+  function ensureStyle() {
+    if (styled) return;
+    styled = true;
+    const style = document.createElement('style');
+    style.dataset.owner = 'subscriptions-page';
+    style.textContent = CSS;
+    document.head.appendChild(style);
   }
 
   function setStatus(text, error) {
     if (!status) return;
     status.textContent = text;
     status.className = error ? 'sub-status sub-error' : 'sub-status';
+  }
+
+  function busy(run) {
+    if (state.busy) return;
+    state.busy = true;
+    Promise.resolve().then(run).catch((error) => setStatus(error.message, true))
+      .finally(() => { state.busy = false; });
+  }
+
+  async function manageInfo() {
+    const response = await fetch('/api/subscriptions/manage', { credentials: 'same-origin' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok || body.ok === false) throw new Error(body.error || `HTTP ${response.status}`);
+    return body;
   }
 
   async function api(path, init = {}) {
@@ -93,71 +107,99 @@
       },
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok || payload.ok === false) {
-      throw new Error(payload.error || `HTTP ${response.status}`);
-    }
+    if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`);
     return payload;
   }
 
-  function busy(run) {
-    if (state.busy) return;
-    state.busy = true;
-    Promise.resolve().then(run).catch((error) => setStatus(error.message, true))
-      .finally(() => { state.busy = false; });
+  async function connect() {
+    const info = await manageInfo();
+    state.base = String(info.base || '').replace(/\/$/, '');
+    state.token = info.token || '';
+    state.connected = true;
   }
 
   async function load() {
     const data = await api('/api/config');
-    state.subscriptions = data.subscriptions || [];
-    renderRows();
-    setStatus(`已连接：${state.subscriptions.length} 个订阅`);
+    state.subs = data.subscriptions || [];
+    render();
   }
 
-  function renderRows() {
-    if (!tableBody) return;
-    if (!state.subscriptions.length) {
-      tableBody.replaceChildren(el('tr', {}, [el('td', { colspan: '4', class: 'sub-empty', text: '还没有订阅' })]));
-      return;
-    }
-    tableBody.replaceChildren(...state.subscriptions.map((sub) => el('tr', {}, [
-      el('td', { text: sub.id }),
-      el('td', { text: sub.host }),
-      el('td', { text: sub.url }),
-      el('td', {}, [
+  function fmtTime(iso) {
+    if (!iso) return '未同步';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '未同步';
+    return date.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function countsText(sub) {
+    const c = sub.counts || {};
+    const parsed = Number(c.parsed ?? sub.nodes ?? 0);
+    const exported = Number(c.exported ?? 0);
+    const skipped = Number(c.skipped ?? 0);
+    return `节点 ${parsed}${exported ? ` · 可导出 ${exported}` : ''}${skipped ? ` · 跳过 ${skipped}` : ''}`;
+  }
+
+  function card(sub) {
+    const toggle = el('input', {
+      type: 'checkbox',
+      onchange: (event) => busy(async () => {
+        await api(`/api/subscriptions/${sub.id}`, { method: 'PATCH', body: JSON.stringify({ enabled: event.target.checked }) });
+        await load();
+        setStatus(`${sub.name} 已${event.target.checked ? '启用' : '停用'}；导出时${event.target.checked ? '会' : '不会'}包含它的节点`);
+      }),
+    });
+    toggle.checked = sub.enabled !== false;
+    return el('div', { class: 'sub-card' + (sub.enabled === false ? ' off' : '') }, [
+      el('div', { class: 'sub-card-top' }, [
+        el('div', { class: 'sub-name', title: sub.url }, [sub.name || sub.id, el('span', { class: 'sub-id', text: sub.id })]),
+        el('label', { class: 'sub-switch' }, [toggle, sub.enabled === false ? '已停用' : '启用']),
+      ]),
+      el('div', { class: 'sub-url', text: sub.url }),
+      el('div', { class: 'sub-meta' }, [
+        el('span', {}, ['主机 ', el('b', { text: sub.host })]),
+        el('span', { text: countsText(sub) }),
+        el('span', { text: `同步 ${fmtTime(sub.lastSyncAt)}` }),
+      ]),
+      el('div', { class: 'sub-actions' }, [
         el('button', {
-          type: 'button', text: '同步', class: 'sub-btn',
+          type: 'button', class: 'sub-btn', text: '强制刷新',
           onclick: () => busy(async () => {
-            setStatus(`正在同步 ${sub.id}…`);
+            setStatus(`正在同步 ${sub.name || sub.id}…`);
             const result = await api(`/api/sync/${sub.id}`, { method: 'POST' });
             await load();
-            setStatus(`${sub.id}：解析 ${result.counts?.parsed ?? 0}，导出 ${result.exported}，跳过 ${result.counts?.skipped ?? 0}`);
+            setStatus(`${sub.name || sub.id}：解析 ${result.counts?.parsed ?? 0}，导出 ${result.exported}`);
           }),
         }),
+        el('button', { type: 'button', class: 'sub-btn', text: '编辑', onclick: () => openDialog(sub) }),
         el('button', {
-          type: 'button', text: '删除', class: 'sub-btn sub-danger',
+          type: 'button', class: 'sub-btn sub-danger', text: '删除',
           onclick: () => busy(async () => {
+            if (!window.confirm(`删除订阅「${sub.name || sub.id}」？已同步的节点文件不会自动删除。`)) return;
             await api(`/api/subscriptions/${sub.id}`, { method: 'DELETE' });
             await load();
-            setStatus(`已删除 ${sub.id}`);
+            setStatus(`已删除 ${sub.name || sub.id}`);
           }),
         }),
       ]),
-    ])));
+    ]);
   }
 
-  function connect() {
-    state.base = (baseInput.value || DEFAULT_BASE).trim().replace(/\/$/, '');
-    state.token = tokenInput.value.trim();
-    if (!/^https?:\/\//.test(state.base)) { setStatus('管理地址必须以 http:// 或 https:// 开头', true); return; }
-    try {
-      localStorage.setItem(BASE_KEY, state.base);
-      sessionStorage.setItem(TOKEN_KEY, state.token);
-    } catch { /* 隐私模式忽略 */ }
-    busy(async () => {
-      try { await load(); } catch (error) {
-        setStatus(`连接失败：${error.message}（先运行 extensions/subscriptions/web/server.mjs）`, true);
-      }
-    });
+  function render() {
+    if (!grid) return;
+    grid.replaceChildren(...(state.subs.length
+      ? state.subs.map(card)
+      : [el('div', { class: 'sub-empty', text: '还没有订阅。点“新建订阅”添加第一条。' })]));
+  }
+
+  function openDialog(sub) {
+    editing = sub || null;
+    form.querySelector('[name="id"]').value = sub?.id || '';
+    form.querySelector('[name="id"]').disabled = !!sub;
+    form.querySelector('[name="name"]').value = sub?.name || '';
+    form.querySelector('[name="url"]').value = sub?.url || '';
+    form.querySelector('[name="hosts"]').value = (sub?.allowHosts || []).join(',');
+    form.querySelector('[name="enabled"]').checked = sub ? sub.enabled !== false : true;
+    dialog.showModal();
   }
 
   function build() {
@@ -167,67 +209,64 @@
       || document.querySelector('.page[data-page="overview"]');
     if (!anchor || !anchor.parentElement) return null;
 
-    baseInput = el('input', { type: 'text', value: readBase(), size: '30', 'aria-label': '管理地址' });
-    tokenInput = el('input', { type: 'password', value: readToken(), size: '24', autocomplete: 'off', 'aria-label': '管理令牌' });
-    baseInput.className = 'sub-input';
-    tokenInput.className = 'sub-input';
-    tableBody = el('tbody');
+    grid = el('div', { class: 'sub-grid' });
     status = el('div', { class: 'sub-status' });
-
-    const connectButton = el('button', { type: 'button', text: '连接', class: 'sub-btn sub-primary', onclick: connect });
-    const applyButton = el('button', {
-      type: 'button', text: '导出给 route-sidecar', class: 'sub-btn sub-primary',
-      onclick: () => busy(async () => {
-        const result = await api('/api/apply', { method: 'POST' });
-        setStatus(`已写入 ${result.path}（${result.nodes} 个节点）；在 sidecar 配置里引用后重启生效`);
-      }),
-    });
-
-    const addForm = el('form', {
+    dialog = el('dialog', { class: 'sub-dialog' });
+    form = el('form', {
       class: 'sub-form',
       onsubmit: (event) => {
         event.preventDefault();
         const data = new FormData(event.target);
+        const payload = {
+          id: String(data.get('id') || '').trim(),
+          name: String(data.get('name') || '').trim(),
+          url: String(data.get('url') || '').trim(),
+          allowHosts: String(data.get('hosts') || '').split(',').map((s) => s.trim()).filter(Boolean),
+          enabled: data.get('enabled') === 'on',
+        };
         busy(async () => {
-          await api('/api/subscriptions', {
-            method: 'POST',
-            body: JSON.stringify({
-              id: String(data.get('id') || '').trim(),
-              url: String(data.get('url') || '').trim(),
-              allowHosts: String(data.get('hosts') || '').split(',').map((s) => s.trim()).filter(Boolean),
-            }),
-          });
-          event.target.reset();
+          if (editing) await api(`/api/subscriptions/${editing.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+          else await api('/api/subscriptions', { method: 'POST', body: JSON.stringify(payload) });
+          dialog.close();
           await load();
-          setStatus('已保存；点“同步”拉取节点');
+          setStatus(editing ? '已保存修改' : '已保存；点“强制刷新”拉取节点');
         });
       },
     }, [
-      el('label', { class: 'sub-label' }, ['ID', el('input', { name: 'id', required: 'required', class: 'sub-input', size: '10' })]),
-      el('label', { class: 'sub-label' }, ['订阅地址', el('input', { name: 'url', required: 'required', class: 'sub-input', size: '34', placeholder: 'https://…' })]),
-      el('label', { class: 'sub-label' }, ['允许主机', el('input', { name: 'hosts', required: 'required', class: 'sub-input', size: '22', placeholder: 'a.example,b.example' })]),
-      el('button', { type: 'submit', text: '保存', class: 'sub-btn sub-primary' }),
+      el('h3', { text: '订阅' }),
+      el('label', { class: 'sub-field' }, ['ID（小写字母/数字/_-，保存后不可改）', el('input', { name: 'id', type: 'text', required: 'required', pattern: '[a-z0-9][a-z0-9_-]{0,31}' })]),
+      el('label', { class: 'sub-field' }, ['名称', el('input', { name: 'name', type: 'text', placeholder: '留空则用 ID' })]),
+      el('label', { class: 'sub-field' }, ['订阅地址', el('input', { name: 'url', type: 'text', required: 'required', placeholder: 'https://…' })]),
+      el('label', { class: 'sub-field' }, ['允许主机（逗号分隔）', el('input', { name: 'hosts', type: 'text', required: 'required', placeholder: 'a.example,b.example' })]),
+      el('label', { class: 'sub-switch' }, [el('input', { name: 'enabled', type: 'checkbox' }), '启用（导出节点时包含）']),
+      el('div', { class: 'sub-dialog-actions' }, [
+        el('button', { type: 'button', class: 'sub-btn', text: '取消', onclick: () => dialog.close() }),
+        el('button', { type: 'submit', class: 'sub-btn sub-primary', text: '保存' }),
+      ]),
     ]);
+    dialog.append(form);
 
     const content = el('div', { class: 'sub-page' }, [
       el('div', { class: 'sub-head' }, [
-        el('div', { class: 'sub-title', text: '订阅管理' }),
-        el('div', { class: 'sub-note', text: '由本机 sidecar 进程管理；页面不修改官方 Server，节点经 route-sidecar 的 nodesFile 生效。' }),
+        el('div', {}, [
+          el('div', { class: 'sub-title', text: '订阅管理' }),
+          el('div', { class: 'sub-note', text: '由宿主启动的本机 sidecar 管理；节点通过 route-sidecar 的 nodesFile 生效。停用的订阅不会导出节点。内核由 route-sidecar 监管，不在此页重复下载。' }),
+        ]),
+        el('div', { class: 'sub-toolbar' }, [
+          el('button', { type: 'button', class: 'sub-btn sub-primary', text: '新建订阅', onclick: () => openDialog(null) }),
+          el('button', {
+            type: 'button', class: 'sub-btn', text: '导出给 route-sidecar',
+            onclick: () => busy(async () => {
+              const result = await api('/api/apply', { method: 'POST' });
+              setStatus(`已写入 ${result.path}（${result.nodes} 个节点${result.skipped?.length ? `，跳过 ${result.skipped.length} 条未同步/停用` : ''}）；sidecar 重启后生效`);
+            }),
+          }),
+          el('button', { type: 'button', class: 'sub-btn', text: '刷新列表', onclick: () => busy(() => load().then(() => setStatus('已刷新'))) }),
+        ]),
       ]),
-      el('div', { class: 'sub-connect' }, [
-        el('label', { class: 'sub-label' }, ['管理地址', baseInput]),
-        el('label', { class: 'sub-label' }, ['管理令牌', tokenInput]),
-        connectButton,
-      ]),
-      el('table', { class: 'sub-table' }, [
-        el('thead', {}, [el('tr', {}, [
-          el('th', { text: 'ID' }), el('th', { text: '主机' }), el('th', { text: '地址' }), el('th', { text: '操作' }),
-        ])]),
-        tableBody,
-      ]),
-      addForm,
-      el('div', { class: 'sub-actions' }, [applyButton]),
+      grid,
       status,
+      dialog,
     ]);
 
     section = el('section', { class: 'page', 'data-page': PAGE });
@@ -236,9 +275,18 @@
     return section;
   }
 
-  function activate() {
+  async function activate() {
     if (!build()) return;
-    if (state.token) busy(() => load().catch(() => {}));
+    if (state.connected) { busy(() => load()); return; }
+    busy(async () => {
+      try {
+        await connect();
+        await load();
+        setStatus(`已自动连接本机订阅服务（${state.base}）`);
+      } catch (error) {
+        setStatus(`订阅服务不可用：${error.message}。确认启动的是 server 二进制，或设置 AGENT2API_SUBSCRIPTIONS_MANAGER 指向 extensions/subscriptions/web/server.mjs。`, true);
+      }
+    });
   }
 
   window.wbSubscriptionsPage = { activate };
@@ -252,11 +300,8 @@
     if (document.querySelector('.page.active[data-page="' + PAGE + '"]')) activate();
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot, { once: true });
-  } else {
-    boot();
-  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+  else boot();
   window.addEventListener('wb:page', (event) => {
     if (event.detail !== PAGE) return;
     setTimeout(() => { build(); activate(); }, 0);

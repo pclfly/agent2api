@@ -239,6 +239,7 @@ pub fn panel_router(state: ServerState) -> Router {
             "/api/logs",
             get(api::logs_api::query_logs).delete(api::logs_api::clear_logs),
         )
+        .route("/api/subscriptions/manage", get(super::subscriptions_manager::info))
         .route("/api/logs/stats", get(api::logs_api::stats_logs))
         .route("/api/logs/download", get(api::logs_api::download_logs))
         // Node 版对 /api/logs* 的未知子路径（含 `/api/logs/` 上的非 GET/DELETE）

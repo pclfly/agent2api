@@ -85,3 +85,38 @@ test('http contract requires the token and lists config', async () => {
     await new Promise((resolve) => server.close(resolve));
   }
 });
+test('patch updates name/enabled and apply skips disabled subscriptions', () => {
+  const base = dir();
+  const manager = new Manager({ dataDir: base, token: 't', runSync: fakeSync([]) });
+  manager.add({ id: 'a', url: 'https://a.example/s', allowHosts: ['a.example'], name: '线路 A' });
+  assert.equal(manager.list().subscriptions[0].name, '线路 A');
+  assert.equal(manager.list().subscriptions[0].enabled, true);
+  manager.patch('a', { enabled: false, name: '备用 A' });
+  const entry = manager.list().subscriptions[0];
+  assert.equal(entry.enabled, false);
+  assert.equal(entry.name, '备用 A');
+  const state = path.join(base, 'state', 'a');
+  mkdirSync(state, { recursive: true });
+  writeFileSync(path.join(state, 'sidecar.json'), JSON.stringify({ nodes: [sample('a')] }));
+  const applied = manager.apply();
+  assert.equal(applied.nodes, 0, '停用订阅不导出');
+  assert.deepEqual(applied.skipped, ['a']);
+});
+
+test('health reports subscription counts', async () => {
+  const manager = new Manager({ dataDir: dir(), token: 'secret', runSync: fakeSync([]) });
+  manager.add({ id: 'a', url: 'https://a.example/s', allowHosts: ['a.example'] });
+  manager.add({ id: 'b', url: 'https://b.example/s', allowHosts: ['b.example'], enabled: false });
+  const server = createServer(manager);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const response = await fetch(`${base}/api/health`, { headers: { authorization: 'Bearer secret' } });
+    const payload = await response.json();
+    assert.deepEqual({ total: payload.subscriptions, enabled: payload.enabled, synced: payload.synced },
+      { total: 2, enabled: 1, synced: 0 });
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
