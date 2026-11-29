@@ -155,6 +155,17 @@ proxy-groups:
         self.assertEqual([node['protocol'] for node in nodes], ['http', 'socks5'])
 
 
+class AllowHosts(unittest.TestCase):
+    def test_exact_and_parent_domain(self):
+        sync.check_url('https://sub.example.com/sub', ['example.com'], False)
+        sync.check_url('https://example.com/sub', ['example.com'], False)
+        with self.assertRaises(sync.Unsupported):
+            sync.check_url('https://evil-example.com/sub', ['example.com'], False)
+
+    def test_leading_dot_is_tolerated(self):
+        sync.check_url('https://a.example.com/sub', ['.example.com'], False)
+
+
 class Fetch(unittest.TestCase):
     def test_https_is_required(self):
         state = {'url': 'http://example.com/sub', 'allowHosts': ['example.com']}

@@ -422,7 +422,10 @@ def check_url(url, allow_hosts, allow_local_http):
         pass
     else:
         raise Unsupported('订阅地址必须是 https；仅本机回环可用 http 且需显式开关。')
-    if host not in {name.lower() for name in allow_hosts}:
+    # 允许列表按“主机本身或其父域”匹配：填 example.com 可覆盖
+    # sub.example.com，避免用户为每个订阅子域重复加条目。
+    allowed = {str(name).strip().lower().lstrip('.') for name in allow_hosts if str(name).strip()}
+    if not any(host == name or host.endswith('.' + name) for name in allowed):
         raise Unsupported('订阅主机不在显式允许列表内。')
     if port is not None and not 1 <= port <= 65535:
         raise Invalid('订阅地址端口无效。')
