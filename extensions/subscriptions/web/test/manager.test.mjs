@@ -26,7 +26,7 @@ test('add validates id, url and allowlist', () => {
   assert.throws(() => manager.add({ id: 'a', url: 'https://a.example', allowHosts: [] }));
   assert.throws(() => manager.add({ id: 'a', url: 'https://u:p@a.example', allowHosts: ['a.example'] }));
   const added = manager.add({ id: 'a', url: 'https://a.example/sub', allowHosts: ['a.example'] });
-  assert.deepEqual(added, { id: 'a', host: 'a.example' });
+  assert.deepEqual(added, { id: 'a', kind: 'url' });
   assert.equal(manager.list().subscriptions.length, 1);
   assert.equal(manager.remove('a'), true);
   assert.equal(manager.remove('a'), false);
@@ -119,4 +119,35 @@ test('health reports subscription counts', async () => {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('local file subscriptions parse without network', async () => {
+  const manager = new Manager({ dataDir: dir(), token: 't' });
+  const content = ['http://u:p@127.0.0.1:8080#a', 'socks5://127.0.0.1:1080#b', ''].join(String.fromCharCode(10));
+  manager.add({ id: 'local', name: '本地文件', fileName: 'nodes.txt', contentBase64: Buffer.from(content).toString('base64') });
+  const entry = manager.list().subscriptions[0];
+  assert.equal(entry.kind, 'file');
+  assert.equal(entry.fileName, 'nodes.txt');
+  assert.equal(entry.host, '本地文件');
+  const result = await manager.sync('local');
+  assert.equal(result.counts.parsed, 2);
+  assert.equal(result.exported, 2);
+  const nodes = manager.nodes('local');
+  assert.equal(nodes.nodes.length, 2);
+  assert.equal('password' in nodes.nodes[0], false);
+});
+
+test('sync failure records lastError and syncAll skips disabled', async () => {
+  const manager = new Manager({
+    dataDir: dir(), token: 't',
+    runSync: async (sub) => { if (sub.id === 'bad') throw new Error('boom'); return { inventory: { nodes: [], counts: { parsed: 0 } }, sidecar: { nodes: [] } }; },
+  });
+  manager.add({ id: 'bad', url: 'https://a.example/s', allowHosts: ['a.example'] });
+  manager.add({ id: 'off', url: 'https://b.example/s', allowHosts: ['b.example'], enabled: false });
+  await assert.rejects(() => manager.sync('bad'), /boom/);
+  assert.equal(manager.list().subscriptions.find((sub) => sub.id === 'bad').lastError, 'boom');
+  const results = await manager.syncAll();
+  assert.equal(results.length, 1, '停用订阅不参与');
+  assert.equal(results[0].ok, false);
+  assert.equal(results[0].id, 'bad');
 });

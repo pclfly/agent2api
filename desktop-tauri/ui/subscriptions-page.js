@@ -15,7 +15,11 @@
   let status = null;
   let dialog = null;
   let form = null;
+  let nodesDialog = null;
+  let nodesBody = null;
+  let nodesTitle = null;
   let editing = null;
+  let syncKindFields = null;
   let styled = false;
 
   const el = (tag, props = {}, children = []) => {
@@ -66,6 +70,17 @@
   .sub-field input[type=text] { font: inherit; font-size: 13px; padding: 7px 9px; border-radius: 7px; border: 1px solid rgba(127,127,127,.4); background: transparent; color: inherit; }
   .sub-hint { font-size: 11px; opacity: .6; }
   .sub-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  .sub-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(127,127,127,.4); opacity: .8; }
+  .sub-badge.file { border-color: rgba(220,147,46,.5); color: #b9770e; opacity: 1; }
+  .sub-schemes { font-size: 11px; opacity: .6; }
+  .sub-error-line { font-size: 11.5px; color: #c0392b; word-break: break-all; }
+  .sub-tabs { display: inline-flex; gap: 4px; padding: 2px; border: 1px solid rgba(127,127,127,.3); border-radius: 8px; }
+  .sub-tab { font: inherit; font-size: 12px; padding: 4px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; opacity: .7; }
+  .sub-tab.on { background: rgba(37,99,235,.14); color: inherit; opacity: 1; }
+  .sub-nodes-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .sub-nodes-table th, .sub-nodes-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(127,127,127,.22); }
+  .sub-nodes-table td.mono { font-family: ui-monospace, monospace; font-size: 11.5px; }
+  .sub-error { color: #c0392b; }
   `;
 
   function ensureStyle() {
@@ -149,18 +164,26 @@
       }),
     });
     toggle.checked = sub.enabled !== false;
+    const source = sub.kind === 'file' ? (sub.fileName || '本地文件') : sub.url;
     return el('div', { class: 'sub-card' + (sub.enabled === false ? ' off' : '') }, [
       el('div', { class: 'sub-card-top' }, [
-        el('div', { class: 'sub-name', title: sub.url }, [sub.name || sub.id, el('span', { class: 'sub-id', text: sub.id })]),
+        el('div', { class: 'sub-name', title: source }, [
+          sub.name || sub.id,
+          el('span', { class: 'sub-id', text: sub.id }),
+          el('span', { class: 'sub-badge' + (sub.kind === 'file' ? ' file' : ''), text: sub.kind === 'file' ? '本地文件' : '链接' }),
+        ]),
         el('label', { class: 'sub-switch' }, [toggle, sub.enabled === false ? '已停用' : '启用']),
       ]),
-      el('div', { class: 'sub-url', text: sub.url }),
+      el('div', { class: 'sub-url', text: source }),
       el('div', { class: 'sub-meta' }, [
         el('span', {}, ['主机 ', el('b', { text: sub.host })]),
         el('span', { text: countsText(sub) }),
         el('span', { text: `同步 ${fmtTime(sub.lastSyncAt)}` }),
       ]),
+      (sub.schemes || []).length ? el('div', { class: 'sub-schemes', text: '类型 ' + sub.schemes.join(' / ') }) : null,
+      sub.lastError ? el('div', { class: 'sub-error-line', text: `上次失败：${sub.lastError}` }) : null,
       el('div', { class: 'sub-actions' }, [
+        sub.nodes > 0 ? el('button', { type: 'button', class: 'sub-btn', text: `节点 ${sub.nodes}`, onclick: () => openNodes(sub) }) : null,
         el('button', {
           type: 'button', class: 'sub-btn', text: '强制刷新',
           onclick: () => busy(async () => {
@@ -176,7 +199,7 @@
         el('button', {
           type: 'button', class: 'sub-btn sub-danger', text: '删除',
           onclick: () => busy(async () => {
-            if (!window.confirm(`删除订阅「${sub.name || sub.id}」？已同步的节点文件不会自动删除。`)) return;
+            if (!window.confirm(`删除订阅「${sub.name || sub.id}」？已同步的节点目录也会一并删除。`)) return;
             await api(`/api/subscriptions/${sub.id}`, { method: 'DELETE' });
             await load();
             setStatus(`已删除 ${sub.name || sub.id}`);
@@ -193,14 +216,67 @@
       : [el('div', { class: 'sub-empty', text: '还没有订阅。点“新建订阅”添加第一条。' })]));
   }
 
+  async function openNodes(sub) {
+    busy(async () => {
+      const data = await api(`/api/subscriptions/${sub.id}/nodes`);
+      nodesTitle.textContent = `${sub.name || sub.id}：${data.nodes.length} 个节点`;
+      const rows = data.nodes.map((node) => el('tr', {}, [
+        el('td', { text: (node.scheme || '').toUpperCase() }),
+        el('td', { text: node.name || '' }),
+        el('td', { class: 'mono', text: node.host }),
+        el('td', { text: String(node.port ?? '') }),
+        el('td', { class: 'mono', text: (node.credentialSha256 || '').slice(0, 12) }),
+      ]));
+      nodesBody.replaceChildren(...(rows.length ? rows : [el('tr', {}, [el('td', { colspan: '5', text: '没有节点' })])]));
+      nodesDialog.showModal();
+      const skipped = data.counts?.skipped ?? 0;
+      setStatus(`已载入 ${data.nodes.length} 个节点${skipped ? `，${skipped} 行无法解析` : ''}`);
+    });
+  }
+
+  function qrButton(urlInput, hostsInput) {
+    if (typeof window.BarcodeDetector !== 'function') return null;
+    const input = el('input', { type: 'file', accept: 'image/*', style: 'display:none' });
+    const button = el('button', {
+      type: 'button', class: 'sub-btn', text: '从二维码导入',
+      onclick: () => input.click(),
+    });
+    input.onchange = async () => {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      try {
+        const bitmap = await createImageBitmap(file);
+        const codes = await new window.BarcodeDetector({ formats: ['qr_code'] }).detect(bitmap);
+        const value = codes[0]?.rawValue || '';
+        if (!/^https?:\/\//.test(value)) throw new Error('二维码里没有订阅链接');
+        urlInput.value = value;
+        if (!hostsInput.value.trim()) {
+          try { hostsInput.value = new URL(value).hostname; } catch { /* 忽略 */ }
+        }
+        setStatus('已从二维码读取订阅地址');
+      } catch (error) {
+        setStatus(`二维码识别失败：${error.message}`, true);
+      } finally {
+        input.value = '';
+      }
+    };
+    return el('span', {}, [input, button]);
+  }
+
   function openDialog(sub) {
     editing = sub || null;
     form.querySelector('[name="id"]').value = sub?.id || '';
     form.querySelector('[name="id"]').disabled = !!sub;
     form.querySelector('[name="name"]').value = sub?.name || '';
+    const kindSelect = form.querySelector('[name="kind"]');
+    kindSelect.value = sub?.kind === 'file' ? 'file' : 'url';
     form.querySelector('[name="url"]').value = sub?.url || '';
     form.querySelector('[name="hosts"]').value = (sub?.allowHosts || []).join(',');
+    form.querySelector('[name="file"]').value = '';
+    form.querySelector('[data-role="file-hint"]').textContent = sub?.kind === 'file'
+      ? `当前文件：${sub.fileName || '本地文件'}；不选新文件则保持不变。` : '选择一个本地 YAML 或节点列表文件。';
     form.querySelector('[name="enabled"]').checked = sub ? sub.enabled !== false : true;
+    syncKindFields?.();
     dialog.showModal();
   }
 
@@ -214,19 +290,52 @@
     grid = el('div', { class: 'sub-grid' });
     status = el('div', { class: 'sub-status' });
     dialog = el('dialog', { class: 'sub-dialog' });
+    nodesTitle = el('h3', { text: '节点' });
+    nodesBody = el('tbody');
+    nodesDialog = el('dialog', { class: 'sub-dialog' }, [
+      el('div', { class: 'sub-form' }, [
+        nodesTitle,
+        el('div', { style: 'max-height:min(60vh,520px); overflow:auto; border:1px solid rgba(127,127,127,.25); border-radius:8px' }, [
+          el('table', { class: 'sub-nodes-table' }, [
+            el('thead', {}, [el('tr', {}, [
+              el('th', { text: '协议' }), el('th', { text: '名称' }), el('th', { text: '主机' }),
+              el('th', { text: '端口' }), el('th', { text: '凭据哈希' }),
+            ])]),
+            nodesBody,
+          ]),
+        ]),
+        el('div', { class: 'sub-dialog-actions' }, [
+          el('button', { type: 'button', class: 'sub-btn', text: '关闭', onclick: () => nodesDialog.close() }),
+        ]),
+      ]),
+    ]);
     form = el('form', {
       class: 'sub-form',
       onsubmit: (event) => {
         event.preventDefault();
         const data = new FormData(event.target);
-        const payload = {
-          id: String(data.get('id') || '').trim(),
-          name: String(data.get('name') || '').trim(),
-          url: String(data.get('url') || '').trim(),
-          allowHosts: String(data.get('hosts') || '').split(',').map((s) => s.trim()).filter(Boolean),
-          enabled: data.get('enabled') === 'on',
-        };
+        const id = String(data.get('id') || '').trim();
+        const name = String(data.get('name') || '').trim();
+        const kind = String(data.get('kind') || 'url');
+        const enabled = data.get('enabled') === 'on';
+        const file = form.querySelector('[name="file"]').files?.[0] || null;
         busy(async () => {
+          const payload = { id, name, enabled };
+          if (kind === 'file') {
+            if (!file && !editing) throw new Error('请选择本地订阅文件');
+            if (file) {
+              const bytes = new Uint8Array(await file.arrayBuffer());
+              let binary = '';
+              for (let i = 0; i < bytes.length; i += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+              }
+              payload.contentBase64 = btoa(binary);
+              payload.fileName = file.name;
+            }
+          } else {
+            payload.url = String(data.get('url') || '').trim();
+            payload.allowHosts = String(data.get('hosts') || '').split(',').map((s) => s.trim()).filter(Boolean);
+          }
           if (editing) await api(`/api/subscriptions/${editing.id}`, { method: 'PATCH', body: JSON.stringify(payload) });
           else await api('/api/subscriptions', { method: 'POST', body: JSON.stringify(payload) });
           dialog.close();
@@ -234,18 +343,49 @@
           setStatus(editing ? '已保存修改' : '已保存；点“强制刷新”拉取节点');
         });
       },
-    }, [
-      el('h3', { text: '订阅' }),
-      el('label', { class: 'sub-field' }, ['ID（小写字母/数字/_-，保存后不可改）', el('input', { name: 'id', type: 'text', required: 'required', pattern: '[a-z0-9][a-z0-9_-]{0,31}' })]),
-      el('label', { class: 'sub-field' }, ['名称', el('input', { name: 'name', type: 'text', placeholder: '留空则用 ID' })]),
-      el('label', { class: 'sub-field' }, ['订阅地址', el('input', { name: 'url', type: 'text', required: 'required', placeholder: 'https://…' })]),
-      el('label', { class: 'sub-field' }, ['允许主机（逗号分隔）', el('input', { name: 'hosts', type: 'text', required: 'required', placeholder: 'a.example,b.example' })]),
-      el('label', { class: 'sub-switch' }, [el('input', { name: 'enabled', type: 'checkbox' }), '启用（导出节点时包含）']),
-      el('div', { class: 'sub-dialog-actions' }, [
-        el('button', { type: 'button', class: 'sub-btn', text: '取消', onclick: () => dialog.close() }),
-        el('button', { type: 'submit', class: 'sub-btn sub-primary', text: '保存' }),
-      ]),
-    ]);
+    }, (() => {
+      const kind = el('select', { name: 'kind', class: 'sub-input' }, [
+        el('option', { value: 'url', text: '链接订阅' }),
+        el('option', { value: 'file', text: '本地文件' }),
+      ]);
+      const urlInput = el('input', { name: 'url', type: 'text', placeholder: 'https://…' });
+      const hostsInput = el('input', { name: 'hosts', type: 'text', placeholder: 'a.example,b.example' });
+      const fileInput = el('input', { name: 'file', type: 'file', accept: '.yaml,.yml,.txt,text/plain' });
+      const urlFields = el('div', { class: 'sub-form', style: 'padding:0; gap:10px', 'data-fields': 'url' }, [
+        el('label', { class: 'sub-field' }, ['订阅地址', urlInput]),
+        el('div', { style: 'display:flex; gap:8px; align-items:center; flex-wrap:wrap' }, [
+          el('label', { class: 'sub-field', style: 'flex:1; min-width:220px' }, ['允许主机（逗号分隔，可填父域）', hostsInput]),
+          qrButton(urlInput, hostsInput),
+        ]),
+      ]);
+      const fileFields = el('div', { class: 'sub-form', style: 'padding:0; gap:10px', 'data-fields': 'file', hidden: 'hidden' }, [
+        el('label', { class: 'sub-field' }, ['本地订阅文件（YAML / 节点列表，最大 4 MiB）', fileInput]),
+        el('div', { class: 'sub-hint', 'data-role': 'file-hint' }),
+      ]);
+      const syncKind = () => {
+        const current = kind.value;
+        urlFields.hidden = current !== 'url';
+        fileFields.hidden = current !== 'file';
+        urlInput.required = current === 'url';
+        hostsInput.required = current === 'url';
+        fileInput.required = current === 'file' && !editing;
+      };
+      kind.onchange = syncKind;
+      syncKindFields = syncKind;
+      return [
+        el('h3', { text: '订阅' }),
+        el('label', { class: 'sub-field' }, ['类型', kind]),
+        el('label', { class: 'sub-field' }, ['ID（小写字母/数字/_-，保存后不可改）', el('input', { name: 'id', type: 'text', required: 'required', pattern: '[a-z0-9][a-z0-9_-]{0,31}' })]),
+        el('label', { class: 'sub-field' }, ['名称', el('input', { name: 'name', type: 'text', placeholder: '留空则用 ID' })]),
+        urlFields,
+        fileFields,
+        el('label', { class: 'sub-switch' }, [el('input', { name: 'enabled', type: 'checkbox' }), '启用（导出节点时包含）']),
+        el('div', { class: 'sub-dialog-actions' }, [
+          el('button', { type: 'button', class: 'sub-btn', text: '取消', onclick: () => dialog.close() }),
+          el('button', { type: 'submit', class: 'sub-btn sub-primary', text: '保存' }),
+        ]),
+      ];
+    })());
     dialog.append(form);
 
     const content = el('div', { class: 'sub-page' }, [
@@ -263,12 +403,23 @@
               setStatus(`已写入 ${result.path}（${result.nodes} 个节点${result.skipped?.length ? `，跳过 ${result.skipped.length} 条未同步/停用` : ''}）；sidecar 重启后生效`);
             }),
           }),
+          el('button', {
+            type: 'button', class: 'sub-btn', text: '同步全部',
+            onclick: () => busy(async () => {
+              const result = await api('/api/sync', { method: 'POST' });
+              await load();
+              const ok = result.results.filter((item) => item.ok).length;
+              const failed = result.results.length - ok;
+              setStatus(`同步完成：成功 ${ok} 条${failed ? `，失败 ${failed} 条` : ''}`);
+            }),
+          }),
           el('button', { type: 'button', class: 'sub-btn', text: '刷新列表', onclick: () => busy(() => load().then(() => setStatus('已刷新'))) }),
         ]),
       ]),
       grid,
       status,
       dialog,
+      nodesDialog,
     ]);
 
     section = el('section', { class: 'page', 'data-page': PAGE });

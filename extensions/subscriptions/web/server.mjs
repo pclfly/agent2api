@@ -3,14 +3,15 @@
 // route-sidecar（nodesFile）。不修改官方 Server，也不碰官方设置页。
 import http from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SYNC = path.resolve(HERE, '..', 'sync.mjs');
 const ID = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const BODY = 64 * 1024;
+const BODY = 6 * 1024 * 1024;
+const MAX_CONTENT = 4 * 1024 * 1024;
 
 export class Invalid extends Error {}
 
@@ -50,18 +51,38 @@ export class Manager {
     return {
       subscriptions: config.subscriptions.map((sub) => {
         const inventory = readJson(this._dirs(sub.id).inventory, null);
+        const kind = sub.kind === 'file' ? 'file' : 'url';
+        const schemes = [...new Set((inventory?.nodes ?? []).map((node) => node.scheme))].sort();
         return {
           id: sub.id,
           name: sub.name || sub.id,
-          url: sub.url,
-          allowHosts: sub.allowHosts,
+          kind,
+          fileName: sub.fileName || null,
+          url: kind === 'url' ? sub.url : null,
+          allowHosts: sub.allowHosts ?? null,
           enabled: sub.enabled !== false,
-          host: new URL(sub.url).hostname,
+          host: kind === 'file' ? '本地文件' : new URL(sub.url).hostname,
           lastSyncAt: sub.lastSyncAt || null,
+          lastError: sub.lastError || null,
           counts: inventory?.counts ?? null,
           nodes: Array.isArray(inventory?.nodes) ? inventory.nodes.length : 0,
+          schemes,
         };
       }),
+    };
+  }
+
+  nodes(id) {
+    if (typeof id !== 'string' || !ID.test(id)) throw new Invalid('id 不合法');
+    const inventory = readJson(this._dirs(id).inventory, null);
+    if (!inventory) throw new Invalid('该订阅还没有同步过');
+    return {
+      nodes: (inventory.nodes ?? []).slice(0, 1000).map((node) => ({
+        scheme: node.scheme, host: node.host, port: node.port,
+        name: node.name, credentialSha256: node.credentialSha256,
+      })),
+      counts: inventory.counts ?? {},
+      skippedLines: inventory.skippedLines ?? [],
     };
   }
 
@@ -69,26 +90,56 @@ export class Manager {
     if (!body || typeof body.id !== 'string' || !ID.test(body.id)) {
       throw new Invalid('id 只允许小写字母、数字、_、-，最长 32');
     }
-    if (typeof body.url !== 'string') throw new Invalid('缺少 url');
-    const url = checkUrl(body.url);
-    if (!Array.isArray(body.allowHosts) || body.allowHosts.length === 0
-      || body.allowHosts.some((host) => typeof host !== 'string' || !host || host.length > 253)) {
-      throw new Invalid('allowHosts 必须是非空主机名数组');
-    }
     const config = readJson(this.configFile, { subscriptions: [] });
     const index = config.subscriptions.findIndex((item) => item.id === body.id);
     const previous = index >= 0 ? config.subscriptions[index] : {};
+    const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 64) : (previous.name || body.id);
+    const file = this._content(body);
     const entry = {
       id: body.id,
-      name: typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 64) : (previous.name || body.id),
-      url,
-      allowHosts: body.allowHosts,
+      name,
       enabled: body.enabled !== false,
-      lastSyncAt: previous.lastSyncAt || null,
+      lastSyncAt: file ? null : (previous.lastSyncAt || null),
+      lastError: null,
     };
+    if (file) {
+      entry.kind = 'file';
+      entry.fileName = file.fileName;
+      this._writeContent(body.id, file.buffer);
+    } else {
+      if (typeof body.url !== 'string') throw new Invalid('缺少 url');
+      const url = checkUrl(body.url);
+      if (!Array.isArray(body.allowHosts) || body.allowHosts.length === 0
+        || body.allowHosts.some((host) => typeof host !== 'string' || !host || host.length > 253)) {
+        throw new Invalid('allowHosts 必须是非空主机名数组');
+      }
+      entry.kind = 'url';
+      entry.url = url;
+      entry.allowHosts = body.allowHosts;
+    }
     if (index >= 0) config.subscriptions[index] = entry; else config.subscriptions.push(entry);
     writeJson(this.configFile, config);
-    return { id: entry.id, host: new URL(url).hostname };
+    return { id: entry.id, kind: entry.kind };
+  }
+
+  _content(body) {
+    if (typeof body.contentBase64 !== 'string' || !body.contentBase64) return null;
+    const buffer = Buffer.from(body.contentBase64, 'base64');
+    if (!buffer.length) throw new Invalid('本地文件内容为空');
+    if (buffer.length > MAX_CONTENT) throw new Invalid('本地文件超过 4 MiB');
+    const fileName = typeof body.fileName === 'string' && body.fileName.trim()
+      ? body.fileName.trim().replace(/[\\/]/g, '_').slice(0, 120) : 'subscription.yaml';
+    return { buffer, fileName };
+  }
+
+  _contentPath(id) {
+    return path.join(this._dirs(id).state, 'content.bin');
+  }
+
+  _writeContent(id, buffer) {
+    mkdirSync(this._dirs(id).state, { recursive: true });
+    writeFileSync(this._contentPath(id), buffer, { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(this._contentPath(id), 0o600);
   }
 
   patch(id, body) {
@@ -102,11 +153,29 @@ export class Manager {
       sub.name = body.name.trim().slice(0, 64);
     }
     if (body.enabled !== undefined) sub.enabled = body.enabled !== false;
-    if (body.url !== undefined) {
+    const file = this._content(body);
+    if (file) {
+      this._writeContent(sub.id, file.buffer);
+      sub.kind = 'file';
+      sub.fileName = file.fileName;
+      delete sub.url;
+      delete sub.allowHosts;
+      sub.lastSyncAt = null;
+      sub.lastError = null;
+    } else if (body.url !== undefined) {
       const url = checkUrl(body.url);
-      if (url !== sub.url) { sub.url = url; sub.lastSyncAt = null; }
-    }
-    if (body.allowHosts !== undefined) {
+      if (url !== sub.url || sub.kind === 'file') { sub.lastSyncAt = null; sub.lastError = null; }
+      sub.kind = 'url';
+      sub.url = url;
+      delete sub.fileName;
+      if (body.allowHosts !== undefined) {
+        if (!Array.isArray(body.allowHosts) || body.allowHosts.length === 0
+          || body.allowHosts.some((host) => typeof host !== 'string' || !host || host.length > 253)) {
+          throw new Invalid('allowHosts 必须是非空主机名数组');
+        }
+        sub.allowHosts = body.allowHosts;
+      }
+    } else if (body.allowHosts !== undefined) {
       if (!Array.isArray(body.allowHosts) || body.allowHosts.length === 0
         || body.allowHosts.some((host) => typeof host !== 'string' || !host || host.length > 253)) {
         throw new Invalid('allowHosts 必须是非空主机名数组');
@@ -114,7 +183,7 @@ export class Manager {
       sub.allowHosts = body.allowHosts;
     }
     writeJson(this.configFile, config);
-    return { id: sub.id };
+    return { id: sub.id, kind: sub.kind || 'url' };
   }
 
   remove(id) {
@@ -123,6 +192,7 @@ export class Manager {
     const next = config.subscriptions.filter((item) => item.id !== id);
     if (next.length === config.subscriptions.length) return false;
     writeJson(this.configFile, { subscriptions: next });
+    rmSync(this._dirs(id).state, { recursive: true, force: true });
     return true;
   }
 
@@ -134,15 +204,19 @@ export class Manager {
   _spawnSync(sub, dirs) {
     mkdirSync(dirs.state, { recursive: true });
     const stateFile = path.join(dirs.state, 'state.json');
-    writeJson(stateFile, { url: sub.url, allowHosts: sub.allowHosts });
-    // Linux/OpenWrt 通常只有 python3，Windows 的启动器是 python。
+    const isFile = sub.kind === 'file';
+    if (!isFile) writeJson(stateFile, { url: sub.url, allowHosts: sub.allowHosts });
     // 同步器是 Node 实现，直接复用当前可执行文件，目标机不再需要 Python。
-    // add() 已把 http 限制在回环地址；这里补上显式本地开关，
-    // 否则本机测试订阅会被“必须是 https”拒绝（公网地址仍走 https）。
-    const local = ['127.0.0.1', '::1', 'localhost'].includes(new URL(sub.url).hostname);
-    const args = [SYNC, 'fetch', '--state', stateFile, '--out', dirs.state,
-      '--emit-sidecar', dirs.sidecar, '--group', sub.id];
-    if (local) args.push('--allow-local-http');
+    const args = isFile
+      ? [SYNC, 'parse', '--in', this._contentPath(sub.id), '--out', dirs.state,
+        '--emit-sidecar', dirs.sidecar, '--group', sub.id]
+      : [SYNC, 'fetch', '--state', stateFile, '--out', dirs.state,
+        '--emit-sidecar', dirs.sidecar, '--group', sub.id];
+    if (!isFile) {
+      // add() 已把 http 限制在回环地址；这里补上显式本地开关。
+      const local = ['127.0.0.1', '::1', 'localhost'].includes(new URL(sub.url).hostname);
+      if (local) args.push('--allow-local-http');
+    }
     const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 120_000 });
     if (result.status !== 0) {
       const detail = String(result.stderr || '').trim().split(String.fromCharCode(10)).filter(Boolean).pop();
@@ -159,12 +233,30 @@ export class Manager {
     const sub = config.subscriptions.find((item) => item.id === id);
     if (!sub) throw new Invalid('订阅不存在');
     const dirs = this._dirs(id);
-    const result = await this.runSync(sub, dirs);
-    writeJson(dirs.inventory, result.inventory);
-    writeJson(dirs.sidecar, result.sidecar);
-    sub.lastSyncAt = new Date().toISOString();
-    writeJson(this.configFile, config);
-    return { id, counts: result.inventory.counts ?? {}, exported: (result.sidecar.nodes ?? []).length };
+    try {
+      const result = await this.runSync(sub, dirs);
+      writeJson(dirs.inventory, result.inventory);
+      writeJson(dirs.sidecar, result.sidecar);
+      sub.lastSyncAt = new Date().toISOString();
+      delete sub.lastError;
+      writeJson(this.configFile, config);
+      return { id, kind: sub.kind || 'url', counts: result.inventory.counts ?? {}, exported: (result.sidecar.nodes ?? []).length };
+    } catch (error) {
+      sub.lastError = String(error.message || error).slice(0, 300);
+      writeJson(this.configFile, config);
+      throw error;
+    }
+  }
+
+  async syncAll() {
+    const config = readJson(this.configFile, { subscriptions: [] });
+    const results = [];
+    for (const sub of config.subscriptions) {
+      if (sub.enabled === false) continue;
+      try { results.push({ ok: true, ...(await this.sync(sub.id)) }); }
+      catch (error) { results.push({ id: sub.id, ok: false, error: error.message }); }
+    }
+    return results;
   }
 
   apply() {
@@ -227,6 +319,17 @@ export function createServer(manager) {
     if (request.method === 'POST' && url.pathname === '/api/apply') {
       try { return send(200, { ok: true, ...manager.apply() }); }
       catch (error) { return send(400, { ok: false, error: error.message }); }
+    }
+    const nodesMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/nodes$/);
+    if (request.method === 'GET' && nodesMatch) {
+      try { return send(200, { ok: true, ...manager.nodes(nodesMatch[1]) }); }
+      catch (error) { return send(400, { ok: false, error: error.message }); }
+    }
+    if (request.method === 'POST' && url.pathname === '/api/sync') {
+      manager.syncAll()
+        .then((results) => send(200, { ok: true, results }))
+        .catch((error) => send(400, { ok: false, error: error.message }));
+      return;
     }
     const syncMatch = url.pathname.match(/^\/api\/sync\/([a-z0-9_-]{1,32})$/);
     if (request.method === 'POST' && syncMatch) {
