@@ -6,7 +6,7 @@
 // 原始 URI（含密码/UUID）默认不落盘，只有显式 --store-raw 才写 0600 文件；
 // 标准输出永远不含凭据。
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, openSync, writeSync, closeSync, renameSync, rmSync, readFileSync, chmodSync, statSync, readdirSync } from 'node:fs';
+import { mkdirSync, openSync, writeSync, closeSync, renameSync, rmSync, readFileSync, writeFileSync, chmodSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -540,6 +540,10 @@ export async function main(argv = process.argv.slice(2)) {
       body = await fetchBody(state.url, state.allowHosts, !!options.allowLocalHttp);
     }
     const [result, lines] = analyze(body);
+    if (options.rawOut) {
+      writeFileSync(options.rawOut, body, { mode: 0o600 });
+      if (process.platform !== 'win32') chmodSync(options.rawOut, 0o600);
+    }
     const raw = lines.filter((line) => line.includes('://'));
     const payload = emit(result, options.out, raw, !!options.storeRaw, options.emitSidecar || null, options.group || 'subscription');
     process.stdout.write(payload);

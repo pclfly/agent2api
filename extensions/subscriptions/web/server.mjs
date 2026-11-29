@@ -5,6 +5,7 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { Kernel } from '../kernel.mjs';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -38,12 +39,18 @@ function checkUrl(text) {
   return url.toString();
 }
 
+function normalizeKeywords(value) {
+  const list = Array.isArray(value) ? value : String(value || '').split(/[\s,，]+/);
+  return [...new Set(list.map((item) => String(item).trim()).filter(Boolean))].slice(0, 20);
+}
+
 export class Manager {
   constructor({ dataDir, token, runSync }) {
     this.dataDir = dataDir;
     this.token = token;
     this.runSync = runSync ?? ((sub, dirs) => this._spawnSync(sub, dirs));
     this.configFile = path.join(dataDir, 'subscriptions.json');
+    this.kernel = new Kernel({ dataDir, getSubscriptions: () => this.configSubs() });
   }
 
   list() {
@@ -67,6 +74,8 @@ export class Manager {
           counts: inventory?.counts ?? null,
           nodes: Array.isArray(inventory?.nodes) ? inventory.nodes.length : 0,
           schemes,
+          exclude: sub.exclude || [],
+          ports: this.kernel.listenersFor(sub.id).map((item) => ({ name: item.name, port: item.port })),
         };
       }),
     };
@@ -99,6 +108,7 @@ export class Manager {
       id: body.id,
       name,
       enabled: body.enabled !== false,
+      exclude: normalizeKeywords(body.excludeKeywords),
       lastSyncAt: file ? null : (previous.lastSyncAt || null),
       lastError: null,
     };
@@ -120,6 +130,14 @@ export class Manager {
     if (index >= 0) config.subscriptions[index] = entry; else config.subscriptions.push(entry);
     writeJson(this.configFile, config);
     return { id: entry.id, kind: entry.kind };
+  }
+
+  configSubs() {
+    const config = readJson(this.configFile, { subscriptions: [] });
+    return config.subscriptions.map((sub) => ({
+      ...sub,
+      rawFile: path.join(this._dirs(sub.id).state, 'raw.bin'),
+    }));
   }
 
   _content(body) {
@@ -153,6 +171,7 @@ export class Manager {
       sub.name = body.name.trim().slice(0, 64);
     }
     if (body.enabled !== undefined) sub.enabled = body.enabled !== false;
+    if (body.excludeKeywords !== undefined) sub.exclude = normalizeKeywords(body.excludeKeywords);
     const file = this._content(body);
     if (file) {
       this._writeContent(sub.id, file.buffer);
@@ -209,9 +228,9 @@ export class Manager {
     // 同步器是 Node 实现，直接复用当前可执行文件，目标机不再需要 Python。
     const args = isFile
       ? [SYNC, 'parse', '--in', this._contentPath(sub.id), '--out', dirs.state,
-        '--emit-sidecar', dirs.sidecar, '--group', sub.id]
+        '--emit-sidecar', dirs.sidecar, '--group', sub.id, '--raw-out', path.join(dirs.state, 'raw.bin')]
       : [SYNC, 'fetch', '--state', stateFile, '--out', dirs.state,
-        '--emit-sidecar', dirs.sidecar, '--group', sub.id];
+        '--emit-sidecar', dirs.sidecar, '--group', sub.id, '--raw-out', path.join(dirs.state, 'raw.bin')];
     if (!isFile) {
       // add() 已把 http 限制在回环地址；这里补上显式本地开关。
       const local = ['127.0.0.1', '::1', 'localhost'].includes(new URL(sub.url).hostname);
@@ -248,6 +267,22 @@ export class Manager {
     }
   }
 
+  async autoRefresh() {
+    const config = readJson(this.configFile, { subscriptions: [] });
+    let changed = false;
+    for (const sub of config.subscriptions) {
+      if (sub.enabled === false || sub.kind === 'file') continue;
+      const last = sub.lastSyncAt ? Date.parse(sub.lastSyncAt) : 0;
+      if (Date.now() - last < 24 * 60 * 60 * 1000) continue;
+      try { await this.sync(sub.id); changed = true; }
+      catch { /* 下一轮再试，错误已记录 */ }
+    }
+    if (changed && this.kernel.running()) {
+      try { await this.kernel.restart(); } catch { /* 状态里有错误 */ }
+    }
+    return changed;
+  }
+
   async syncAll() {
     const config = readJson(this.configFile, { subscriptions: [] });
     const results = [];
@@ -265,9 +300,22 @@ export class Manager {
     const skipped = [];
     for (const sub of config.subscriptions) {
       if (sub.enabled === false) { skipped.push(sub.id); continue; }
+      const kernelNodes = this.kernel.listenersFor(sub.id).map((item) => ({
+        id: `kernel-${sub.id}-${item.port}`, protocol: 'http', host: '127.0.0.1',
+        port: item.port, tier: 'cold', group: sub.id, username: '', password: '', ready: true,
+      }));
+      if (kernelNodes.length) {
+        for (const node of kernelNodes) nodes.set(node.id, node);
+        continue;
+      }
       const sidecar = readJson(this._dirs(sub.id).sidecar, null);
       if (!sidecar) { skipped.push(sub.id); continue; }
-      for (const node of sidecar.nodes ?? []) if (node?.id) nodes.set(node.id, node);
+      const exclude = sub.exclude || [];
+      for (const node of sidecar.nodes ?? []) {
+        if (!node?.id) continue;
+        if (exclude.some((word) => String(node.name || '').includes(word))) continue;
+        nodes.set(node.id, node);
+      }
     }
     const generated = path.join(this.dataDir, 'generated-nodes.json');
     writeJson(generated, { nodes: [...nodes.values()] });
@@ -322,6 +370,24 @@ export function createServer(manager) {
       try { return send(200, { ok: true, ...manager.apply() }); }
       catch (error) { return send(400, { ok: false, error: error.message }); }
     }
+    if (request.method === 'GET' && url.pathname === '/api/kernel') {
+      return send(200, { ok: true, ...manager.kernel.status() });
+    }
+    if (request.method === 'GET' && url.pathname === '/api/kernel/settings') {
+      return send(200, { ok: true, ...manager.kernel.settings() });
+    }
+    const kernelAction = url.pathname.match(/^\/api\/kernel\/(start|stop|restart|remove|download)$/);
+    if (request.method === 'POST' && kernelAction && kernelAction[1] !== 'download') {
+      const action = kernelAction[1];
+      let work;
+      if (action === 'start') work = manager.kernel.start();
+      else if (action === 'stop') work = Promise.resolve(manager.kernel.stop());
+      else if (action === 'restart') work = manager.kernel.restart();
+      else work = Promise.resolve(manager.kernel.remove());
+      work.then((result) => send(200, { ok: true, ...(result && result.listeners ? result : manager.kernel.status()) }))
+        .catch((error) => send(500, { ok: false, error: error.message }));
+      return;
+    }
     const nodesMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})\/nodes$/);
     if (request.method === 'GET' && nodesMatch) {
       try { return send(200, { ok: true, ...manager.nodes(nodesMatch[1]) }); }
@@ -367,6 +433,16 @@ export function createServer(manager) {
         try { return send(200, { ok: true, ...manager.add(body) }); }
         catch (error) { return send(400, { ok: false, error: error.message }); }
       }
+      if (request.method === 'POST' && url.pathname === '/api/kernel/settings') {
+        try { return send(200, { ok: true, ...manager.kernel.saveSettings(body) }); }
+        catch (error) { return send(400, { ok: false, error: error.message }); }
+      }
+      if (request.method === 'POST' && url.pathname === '/api/kernel/download') {
+        manager.kernel.download(body?.url)
+          .then((result) => send(200, { ok: true, ...result }))
+          .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
       const patchMatch = url.pathname.match(/^\/api\/subscriptions\/([a-z0-9_-]{1,32})$/);
       if (request.method === 'PATCH' && patchMatch) {
         try { return send(200, { ok: true, ...manager.patch(patchMatch[1], body) }); }
@@ -394,5 +470,9 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).
   }
   createServer(manager).listen(port, '127.0.0.1', () => {
     console.log(`subscription manager listening on http://127.0.0.1:${port}`);
+    // 在线订阅每 24 小时自动更新一次；本地文件不刷新。
+    const timer = setInterval(() => { manager.autoRefresh().catch(() => {}); }, 10 * 60 * 1000);
+    timer.unref();
+    manager.autoRefresh().catch(() => {});
   });
 }

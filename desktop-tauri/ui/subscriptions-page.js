@@ -9,7 +9,7 @@
   'use strict';
 
   const PAGE = 'subscriptions';
-  const state = { base: '', token: '', subs: [], busy: false, connected: false, stale: false };
+  const state = { base: '', token: '', subs: [], busy: false, connected: false, stale: false, kernel: null, kernelSettings: false };
   let section = null;
   let grid = null;
   let status = null;
@@ -18,6 +18,7 @@
   let nodesDialog = null;
   let nodesBody = null;
   let nodesTitle = null;
+  let kernelBox = null;
   let editing = null;
   let syncKindFields = null;
   let styled = false;
@@ -70,6 +71,10 @@
   .sub-field input[type=text] { font: inherit; font-size: 13px; padding: 7px 9px; border-radius: 7px; border: 1px solid rgba(127,127,127,.4); background: transparent; color: inherit; }
   .sub-hint { font-size: 11px; opacity: .6; }
   .sub-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  .sub-kernel { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid rgba(127,127,127,.3); border-radius: 10px; background: rgba(127,127,127,.04); }
+  .sub-kernel-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .sub-kernel-state { font-size: 12px; font-weight: 500; color: #2563eb; }
+  .sub-kernel-meta { font-size: 11px; opacity: .6; overflow-wrap: anywhere; }
   .sub-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(127,127,127,.4); opacity: .8; }
   .sub-badge.file { border-color: rgba(220,147,46,.5); color: #b9770e; opacity: 1; }
   .sub-schemes { font-size: 11px; opacity: .6; }
@@ -143,6 +148,99 @@
     const data = await api('/api/config');
     state.subs = data.subscriptions || [];
     render();
+    await refreshKernel();
+  }
+
+  async function refreshKernel() {
+    try { state.kernel = await api('/api/kernel'); } catch { return; }
+    renderKernel();
+  }
+
+  function renderKernel() {
+    if (!kernelBox || !state.kernel) return;
+    const k = state.kernel;
+    const status = k.downloading
+      ? `下载中 ${k.progress?.total ? Math.floor((k.progress.received / k.progress.total) * 100) + '%' : '…'}`
+      : k.running ? `运行中 · ${k.listenerCount} 个节点在监听` : k.installed ? '已安装，未运行' : '未安装';
+    const actions = [
+      el('button', { type: 'button', class: 'sub-btn', text: '内核设置', onclick: () => { state.kernelSettings = !state.kernelSettings; renderKernel(); } }),
+    ];
+    if (!k.downloading && !k.running && !k.installed) {
+      actions.push(el('button', {
+        type: 'button', class: 'sub-btn sub-primary', text: '下载内核',
+        onclick: () => busy(async () => {
+          setStatus('正在下载内核…');
+          const timer = setInterval(() => refreshKernel(), 800);
+          try {
+            const result = await api('/api/kernel/download', { method: 'POST', body: JSON.stringify({ url: k.downloadUrl }) });
+            setStatus(`内核已下载：${result.path}（${result.bytes} 字节）`);
+          } finally { clearInterval(timer); await refreshKernel(); }
+        }),
+      }));
+    }
+    if (k.installed && !k.running) actions.push(el('button', { type: 'button', class: 'sub-btn sub-primary', text: '启动内核', onclick: () => busy(() => kernelAction('start', '内核已启动')) }));
+    if (k.running) actions.push(el('button', { type: 'button', class: 'sub-btn', text: '重启内核', onclick: () => busy(() => kernelAction('restart', '内核已重启')) }));
+    if (k.running) actions.push(el('button', { type: 'button', class: 'sub-btn', text: '停止内核', onclick: () => busy(() => kernelAction('stop', '内核已停止')) }));
+    if (k.installed && !k.running) {
+      actions.push(el('button', {
+        type: 'button', class: 'sub-btn sub-danger', text: '删除内核',
+        onclick: () => busy(async () => {
+          if (!window.confirm('删除内核可执行文件与配置？')) return;
+          await api('/api/kernel/remove', { method: 'POST' });
+          await refreshKernel();
+          setStatus('内核已删除');
+        }),
+      }));
+    }
+
+    const meta = [
+      `版本 ${k.version || '—'}`,
+      `端口区间 ${k.portBase}-${k.portEnd}`,
+      k.pid ? `PID ${k.pid}` : '',
+      k.path ? `路径 ${k.path}` : '',
+    ].filter(Boolean).join(' · ');
+
+    const settingsForm = !state.kernelSettings ? null : el('form', {
+      class: 'sub-form', style: 'padding:0',
+      onsubmit: (event) => {
+        event.preventDefault();
+        const data = new FormData(event.target);
+        busy(async () => {
+          await api('/api/kernel/settings', { method: 'POST', body: JSON.stringify({
+            portBase: Number(data.get('portBase')), portEnd: Number(data.get('portEnd')),
+            path: String(data.get('path') || ''), downloadUrl: String(data.get('downloadUrl') || ''),
+          }) });
+          state.kernelSettings = false;
+          await refreshKernel();
+          setStatus('内核设置已保存；端口区间变更需重启内核生效');
+        });
+      },
+    }, [
+      el('div', { style: 'display:flex; gap:10px; flex-wrap:wrap' }, [
+        el('label', { class: 'sub-field' }, ['起始端口', el('input', { name: 'portBase', type: 'number', min: '1024', max: '65535', value: String(k.portBase), required: 'required' })]),
+        el('label', { class: 'sub-field' }, ['结束端口', el('input', { name: 'portEnd', type: 'number', min: '1024', max: '65535', value: String(k.portEnd), required: 'required' })]),
+      ]),
+      el('label', { class: 'sub-field' }, ['内核可执行文件路径（留空用数据目录 kernel/bin）', el('input', { name: 'path', type: 'text', value: k.path || '', placeholder: '例如 D:\tools\mihomo.exe' })]),
+      el('label', { class: 'sub-field' }, ['下载地址（Linux / Windows 对应 mihomo 包）', el('input', { name: 'downloadUrl', type: 'text', value: k.downloadUrl || '', placeholder: 'https://…' })]),
+      el('div', { class: 'sub-dialog-actions' }, [el('button', { type: 'submit', class: 'sub-btn sub-primary', text: '保存设置' })]),
+    ]);
+
+    kernelBox.replaceChildren(...[
+      el('div', { class: 'sub-kernel-head' }, [
+        el('b', { text: '代理内核' }),
+        el('span', { class: 'sub-kernel-state', text: status }),
+        el('span', { class: 'sub-kernel-meta', text: meta }),
+      ]),
+      k.error ? el('div', { class: 'sub-error-line', text: k.error }) : null,
+      el('div', { class: 'sub-actions' }, actions),
+      settingsForm,
+    ].filter(Boolean));
+  }
+
+  async function kernelAction(action, done) {
+    await api(`/api/kernel/${action}`, { method: 'POST' });
+    await load();
+    setStatus(done);
   }
 
   function fmtTime(iso) {
@@ -187,6 +285,8 @@
         el('span', { text: `同步 ${fmtTime(sub.lastSyncAt)}` }),
       ]),
       (sub.schemes || []).length ? el('div', { class: 'sub-schemes', text: '类型 ' + sub.schemes.join(' / ') }) : null,
+      (sub.ports || []).length ? el('div', { class: 'sub-schemes', text: '监听端口 ' + sub.ports.map((item) => item.port).join(', ') }) : null,
+      (sub.exclude || []).length ? el('div', { class: 'sub-schemes', text: '过滤词 ' + sub.exclude.join(' / ') }) : null,
       sub.lastError ? el('div', { class: 'sub-error-line', text: `上次失败：${sub.lastError}` }) : null,
       el('div', { class: 'sub-actions' }, [
         sub.nodes > 0 ? el('button', { type: 'button', class: 'sub-btn', text: `节点 ${sub.nodes}`, onclick: () => openNodes(sub) }) : null,
@@ -278,6 +378,7 @@
     kindSelect.value = sub?.kind === 'file' ? 'file' : 'url';
     form.querySelector('[name="url"]').value = sub?.url || '';
     form.querySelector('[name="hosts"]').value = (sub?.allowHosts || []).join(',');
+    form.querySelector('[name="exclude"]').value = (sub?.exclude || []).join(' ');
     form.querySelector('[name="file"]').value = '';
     form.querySelector('[data-role="file-hint"]').textContent = sub?.kind === 'file'
       ? `当前文件：${sub.fileName || '本地文件'}；不选新文件则保持不变。` : '选择一个本地 YAML 或节点列表文件。';
@@ -294,6 +395,7 @@
     if (!anchor || !anchor.parentElement) return null;
 
     grid = el('div', { class: 'sub-grid' });
+    kernelBox = el('div', { class: 'sub-kernel' });
     status = el('div', { class: 'sub-status' });
     dialog = el('dialog', { class: 'sub-dialog' });
     nodesTitle = el('h3', { text: '节点' });
@@ -326,7 +428,7 @@
         const enabled = data.get('enabled') === 'on';
         const file = form.querySelector('[name="file"]').files?.[0] || null;
         busy(async () => {
-          const payload = { id, name, enabled };
+          const payload = { id, name, enabled, excludeKeywords: String(data.get('exclude') || '') };
           if (kind === 'file') {
             if (!file && !editing) throw new Error('请选择本地订阅文件');
             if (file) {
@@ -385,6 +487,7 @@
         el('label', { class: 'sub-field' }, ['名称', el('input', { name: 'name', type: 'text', placeholder: '留空则用 ID' })]),
         urlFields,
         fileFields,
+        el('label', { class: 'sub-field' }, ['节点名过滤词（空格或逗号分隔，命中则不交给内核/导出）', el('input', { name: 'exclude', type: 'text', placeholder: '剩余流量 到期 招代理' })]),
         el('label', { class: 'sub-switch' }, [el('input', { name: 'enabled', type: 'checkbox' }), '启用（导出节点时包含）']),
         el('div', { class: 'sub-dialog-actions' }, [
           el('button', { type: 'button', class: 'sub-btn', text: '取消', onclick: () => dialog.close() }),
@@ -436,6 +539,7 @@
           el('button', { type: 'button', class: 'sub-btn', text: '刷新列表', onclick: () => busy(() => load().then(() => setStatus('已刷新'))) }),
         ]),
       ]),
+      kernelBox,
       grid,
       status,
       dialog,

@@ -15,6 +15,20 @@ python -I -B test_sync.py
 `http/https/socks5/socks5h` 节点；`nodes.json` 与标准输出始终只有
 `credentialSha256`。`ss/vmess/trojan/vless` 需要内核转成本地端口，不进入该文件。
 
+## 代理内核（节点监听端口）
+
+订阅页顶部的“代理内核”卡片管理 mihomo：
+
+- **端口区间**：内核设置里填起始/结束端口（默认 `19100`–`19200`）。每个节点分配
+  一个 `127.0.0.1` 的 mixed 监听端口，端口会显示在订阅卡片上；导出时这些端口
+  直接写入 `generated-nodes.json`，route-sidecar 无需再区分节点协议。
+- **内核文件**：可填本机 `mihomo` 可执行文件路径，或填下载地址后点“下载内核”。
+- **启动/停止/重启/删除**：状态、PID、版本、监听节点数都在卡片上。
+- 内核只接受 Clash/mihomo YAML 订阅（原始 `proxies` 块）；纯节点列表没有完整
+  协议字段，无法交给内核，会继续按 http/socks 直连导出。
+- 在线订阅每 24 小时自动刷新；刷新后若内核在运行会自动重启加载新节点。
+- “节点名过滤词”命中的节点不会进入内核，也不会导出。
+
 ## 运行依赖
 
 - **Node.js 18+**：同步器 `sync.mjs`、管理进程 `web/server.mjs` 和 `route-sidecar` 都是 Node，
