@@ -23,6 +23,8 @@
   let syncKindFields = null;
   let styled = false;
 
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
   const el = (tag, props = {}, children = []) => {
     const node = document.createElement(tag);
     for (const [key, value] of Object.entries(props)) {
@@ -515,9 +517,20 @@
               if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`);
               state.connected = false;
               state.stale = false;
-              await connect();
-              await load();
-              setStatus(`sidecar 已重启并重新连接（${state.base}）`);
+              setStatus('sidecar 重启中，等待新进程监听…');
+              let lastError = null;
+              for (let attempt = 0; attempt < 40; attempt += 1) {
+                try {
+                  await connect();
+                  await load();
+                  setStatus(`sidecar 已重启并重新连接（${state.base}）`);
+                  return;
+                } catch (error) {
+                  lastError = error;
+                  await sleep(250);
+                }
+              }
+              throw lastError || new Error('sidecar 重启后未能连接');
             }),
           }),
           el('button', {
