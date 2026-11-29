@@ -170,7 +170,7 @@ export function ProxyForm({
   /** 读一次代理池（表单里两个入口：首次挂载与「重新读取」） */
   const loadPool = React.useCallback((force = false): void => {
     setPoolError('')
-    void proxyPoolOptions({ force })
+    void accountRequest('POST', '/api/subscriptions/sync-pool').catch(() => {}).then(() => proxyPoolOptions({ force }))
       .then(items => setPool(items))
       .catch(error => {
         setPool([])

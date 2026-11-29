@@ -14,10 +14,11 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::collections::HashSet;
 
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::json;
+use serde_json::{json, Value};
 
 struct Inner {
     base: String,
@@ -193,4 +194,73 @@ impl Drop for Manager {
             }
         }
     }
+}
+
+/// 把 sidecar 里已分配端口的订阅节点注册进宿主代理池（manual 条目），
+/// 账号设置里的“已保存的代理”才能选到它们。
+pub async fn sync_pool() -> Response {
+    let Some((base, token)) = MANAGER.get().and_then(|entry| entry.as_ref()).and_then(|manager| manager.info()) else {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "subscriptions_manager_unavailable" }))).into_response();
+    };
+    let client = match reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build() {
+        Ok(client) => client,
+        Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": error.to_string() }))).into_response(),
+    };
+    let pool: Value = match client.get(format!("{base}/api/pool"))
+        .bearer_auth(&token).send().await
+        .and_then(|response| response.error_for_status())
+    {
+        Ok(response) => match response.json().await {
+            Ok(value) => value,
+            Err(error) => return (axum::http::StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": error.to_string() }))).into_response(),
+        },
+        Err(error) => return (axum::http::StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": error.to_string() }))).into_response(),
+    };
+    let rows = pool.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
+    let existing = crate::server::core::proxy_pool::list();
+    let mut keep = HashSet::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    for row in rows {
+        let Some(port) = row.get("port").and_then(Value::as_u64) else { continue };
+        if port == 0 || port > 65535 { continue; }
+        let node = row.get("name").and_then(Value::as_str).unwrap_or("");
+        let sub_name = row.get("subName").and_then(Value::as_str).unwrap_or("");
+        let name = format!("订阅·{sub_name}·{node}");
+        keep.insert(name.clone());
+        let found = existing.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(name.as_str()));
+        let payload = json!({
+            "name": name,
+            "protocol": "http",
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "",
+            "password": "",
+            "enabled": true,
+        });
+        if let Some(item) = found {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if !id.is_empty() {
+                let mut body = payload.clone();
+                body["id"] = Value::String(id);
+                if crate::server::core::proxy_pool::update(&body).is_ok() { updated += 1; }
+            }
+        } else if crate::server::core::proxy_pool::create(&payload).is_ok() {
+            added += 1;
+        }
+    }
+    // 清掉已经不存在/端口被收回的订阅条目（只处理带固定前缀的自动条目）。
+    let mut removed = 0usize;
+    for item in existing {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        if !name.starts_with("订阅·") || keep.contains(name) { continue; }
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            if crate::server::core::proxy_pool::remove(id).is_ok() { removed += 1; }
+        }
+    }
+    Json(json!({ "ok": true, "added": added, "updated": updated, "removed": removed })).into_response()
 }
