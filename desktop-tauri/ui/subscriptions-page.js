@@ -276,7 +276,11 @@
   }
 
   async function activate() {
-    if (!build()) return;
+    const page = build();
+    if (!page) return;
+    // showPage 先切换 .active 再派发 wb:page；本页若在事件里才创建，
+    // 必须自己补上 active，否则 section 因 .page 默认 display:none 而空白。
+    page.classList.add('active');
     if (state.connected) { busy(() => load()); return; }
     busy(async () => {
       try {
@@ -302,8 +306,15 @@
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
   else boot();
+  let seenPage = PAGE;
+  window.addEventListener('wb:page', (event) => {
+    seenPage = event.detail;
+    if (event.detail !== PAGE) return;
+    // 同步补建并立即标 active；异步再挂一次数据，避免脚本晚于首次点击加载。
+    activate();
+  });
   window.addEventListener('wb:page', (event) => {
     if (event.detail !== PAGE) return;
-    setTimeout(() => { build(); activate(); }, 0);
+    setTimeout(() => { if (seenPage === PAGE) activate(); }, 0);
   });
 })();
