@@ -21,6 +21,7 @@
   let kernelBox = null;
   let kernelList = null;
   let listenSub = null;
+  let nodesStatus = null;
   let editing = null;
   let syncKindFields = null;
   let styled = false;
@@ -145,7 +146,7 @@
     state.connected = true;
     try {
       const health = await api('/api/health');
-      state.stale = !Array.isArray(health.features);
+      state.stale = !Array.isArray(health.features) || !health.features.includes('listen');
     } catch {
       state.stale = false;
     }
@@ -263,7 +264,7 @@
     const parsed = Number(c.parsed ?? sub.nodes ?? 0);
     const exported = Number(c.exported ?? 0);
     const skipped = Number(c.skipped ?? 0);
-    return `节点 ${parsed}${exported ? ` · 可导出 ${exported}` : ''}${skipped ? ` · 跳过 ${skipped}` : ''}`;
+    return `直连节点 ${parsed}${exported ? ` · 可导出 ${exported}` : ''}${skipped ? ` · 跳过 ${skipped}` : ''}`;
   }
 
   function card(sub) {
@@ -349,6 +350,8 @@
       nodesBody.replaceChildren(...(rows.length ? rows : [el('tr', {}, [el('td', { colspan: '5', text: '没有解析出的节点' })])]));
 
       const selected = kernel.nodes.filter((node) => node.selected).length;
+      nodesStatus.textContent = '';
+      nodesStatus.className = 'sub-status';
       kernelList.replaceChildren(
         el('div', { class: 'sub-hint', text: `勾选后分配监听端口（已选 ${selected} / 共 ${kernel.nodes.length}）。不勾选不会监听。` }),
         ...(kernel.nodes.length ? kernel.nodes.map((node) => {
@@ -428,6 +431,7 @@
     nodesTitle = el('h3', { text: '节点' });
     nodesBody = el('tbody');
     kernelList = el('div', { class: 'sub-kernel-list' });
+    nodesStatus = el('div', { class: 'sub-status' });
     nodesDialog = el('dialog', { class: 'sub-dialog' }, [
       el('div', { class: 'sub-form' }, [
         nodesTitle,
@@ -442,15 +446,22 @@
         ]),
         el('h3', { text: '内核节点（手动勾选监听）' }),
         kernelList,
+        nodesStatus,
         el('div', { class: 'sub-dialog-actions' }, [
           el('button', {
             type: 'button', class: 'sub-btn sub-primary', text: '保存监听',
             onclick: () => busy(async () => {
               if (!listenSub) return;
               const names = [...kernelList.querySelectorAll('input[type=checkbox]:checked')].map((box) => box.value);
-              await api(`/api/subscriptions/${listenSub.id}/listen`, { method: 'POST', body: JSON.stringify({ names }) });
-              await load();
-              setStatus(`已保存 ${names.length} 个监听节点；内核已按选择重启`);
+              try {
+                await api(`/api/subscriptions/${listenSub.id}/listen`, { method: 'POST', body: JSON.stringify({ names }) });
+                await load();
+                nodesStatus.textContent = `已保存 ${names.length} 个监听节点；内核已按选择重启`;
+                nodesStatus.className = 'sub-status';
+              } catch (error) {
+                nodesStatus.textContent = `保存失败：${error.message}。若提示版本过旧，请先点“重启 sidecar”。`;
+                nodesStatus.className = 'sub-status sub-error';
+              }
             }),
           }),
           el('button', { type: 'button', class: 'sub-btn', text: '关闭', onclick: () => nodesDialog.close() }),

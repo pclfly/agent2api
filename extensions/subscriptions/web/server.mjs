@@ -396,7 +396,7 @@ export function createServer(manager) {
       return send(200, {
         ok: true,
         version: 2,
-        features: ['file', 'nodes', 'syncAll', 'lastError'],
+        features: ['file', 'nodes', 'syncAll', 'lastError', 'listen', 'kernel'],
         subscriptions: subscriptions.length,
         enabled: subscriptions.filter((sub) => sub.enabled).length,
         synced: subscriptions.filter((sub) => sub.lastSyncAt).length,
