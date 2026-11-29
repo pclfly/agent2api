@@ -167,7 +167,9 @@
             setStatus(`正在同步 ${sub.name || sub.id}…`);
             const result = await api(`/api/sync/${sub.id}`, { method: 'POST' });
             await load();
-            setStatus(`${sub.name || sub.id}：解析 ${result.counts?.parsed ?? 0}，导出 ${result.exported}`);
+            const parsed = result.counts?.parsed ?? 0;
+            const hint = result.exported === 0 && parsed > 0 ? '（这些节点不是 http/socks，需要内核转本地端口后才能转发）' : '';
+            setStatus(`${sub.name || sub.id}：解析 ${parsed}，导出 ${result.exported}${hint}`);
           }),
         }),
         el('button', { type: 'button', class: 'sub-btn', text: '编辑', onclick: () => openDialog(sub) }),
