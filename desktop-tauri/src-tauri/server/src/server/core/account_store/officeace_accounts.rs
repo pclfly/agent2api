@@ -55,7 +55,7 @@ impl AccountStore {
     /// `expiresAt`（控制面临时凭据到期时刻，域配置里 `expiry:'expiresAt'` 读它）、
     /// `hasRefreshToken`（面板「刷新 Token」按钮的开关）。
     pub fn to_officeace_public_account(&self, record: &StoredAccount) -> Value {
-        let proxy = crate::server::core::proxies::describe_account_proxy(Some(&record.proxy()));
+        let proxy = crate::server::core::proxies::describe_account_proxy_for(Some(&record.proxy()), Some(record.id()));
         let mut public = Map::new();
         public.insert("id".to_string(), Value::String(record.id().to_string()));
         public.insert("provider".to_string(), Value::String(record.provider()));

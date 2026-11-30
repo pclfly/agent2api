@@ -8,7 +8,7 @@ import {
 } from '@ui'
 import { t } from '../i18n'
 import {
-  errorMessage, esc, poolItemLabel, shared, toast,
+  accountProxyField, errorMessage, esc, poolItemLabel, shared, toast,
   type AccountRecord, type PoolItem,
 } from './accounts-shared'
 import { proxyPoolOptions } from './accounts-data'
@@ -57,7 +57,7 @@ export type ProxyDraft = {
 /** 账号 proxy 字段 → 表单草稿（形态与后端 workbuddy-proxy.mjs 一致） */
 export function draftOfProxy(proxy: AccountRecord['proxy']): ProxyDraft {
   const source = proxy?.config?.source || proxy?.source
-  const config = proxy?.config || null
+  const config = proxy?.config || (proxy as NonNullable<AccountRecord['proxy']>['config']) || null
   const rotate = source === 'rotate'
   return {
     mode: source === 'pool' ? 'pool'
@@ -110,6 +110,34 @@ export function readProxyDraft(draft: ProxyDraft): ProxyPayload {
   }
 }
 
+/** 单跳回填到第一槽；双跳保持 frontProxy（第一跳）→ proxy（第二跳）的顺序。 */
+export function accountRouteDrafts(account: AccountRecord | null | undefined): {
+  first: ProxyDraft
+  second: ProxyDraft
+  secondEnabled: boolean
+} {
+  const secondEnabled = accountProxyField(account) === 'frontProxy'
+  return {
+    first: draftOfProxy(secondEnabled ? account?.frontProxy : account?.proxy),
+    second: draftOfProxy(secondEnabled ? account?.proxy : null),
+    secondEnabled,
+  }
+}
+
+/** 把第一跳与可选第二跳草稿组装为 PATCH / 测试 payload。 */
+export function readAccountProxyPatch(
+  firstDraft: ProxyDraft,
+  secondDraft: ProxyDraft,
+  secondEnabled = false,
+): { proxy: ProxyPayload; frontProxy: ProxyPayload } {
+  const first = readProxyDraft(firstDraft)
+  if (!secondEnabled) return { proxy: first, frontProxy: null }
+  const second = readProxyDraft(secondDraft)
+  if (!first || !second) throw new Error(t('启用第二跳时必须同时配置第一跳和第二跳代理'))
+  if (firstDraft.mode === 'rotate') throw new Error(t('链式代理的第一跳不支持轮询，请选择固定代理'))
+  return { proxy: second, frontProxy: first }
+}
+
 function clashOptionLabel(option: NonNullable<ClashProxySnapshot['options']>[number]): string {
   return `${option.name || option.uid} :${option.port}${option.profileActive === false ? t('（其他订阅，可能未生效）') : ''}${option.enabled === false ? t('（已在 EasyClash 中禁用）') : ''}`
 }
@@ -121,6 +149,8 @@ export function ProxyForm({
   allowRotate = false,
   allowSystemImport = false,
   onSystemImportBusy,
+  showTest = true,
+  ariaLabel = t('代理方式'),
 }: {
   draft: ProxyDraft
   onChange: (next: ProxyDraft) => void
@@ -129,6 +159,9 @@ export function ProxyForm({
   allowRotate?: boolean
   allowSystemImport?: boolean
   onSystemImportBusy?: (busy: boolean) => void
+  /** 双跳模式下由外层统一提供「测试当前链路」，避免只测单跳造成误判。 */
+  showTest?: boolean
+  ariaLabel?: string
 }) {
   const [testing, setTesting] = React.useState(false)
   const [readingSystem, setReadingSystem] = React.useState(false)
@@ -148,9 +181,13 @@ export function ProxyForm({
   /** 池列表：「已保存的代理」与「轮询」两档共用的选项（模块级缓存，见 accounts-data） */
   const [pool, setPool] = React.useState<PoolItem[] | null>(null)
   const [poolError, setPoolError] = React.useState('')
+  const [listenStatus, setListenStatus] = React.useState<{ ok?: boolean; text: string } | null>(null)
+  const listenRequest = React.useRef(0)
   const [clash, setClash] = React.useState<ClashProxySnapshot | null>(null)
   const [clashError, setClashError] = React.useState('')
   const options = clash?.options || []
+  const enabledOptions = options.filter(option => option.uid && option.enabled !== false)
+  const enabledPool = (pool ?? []).filter(item => item.enabled !== false)
   const selection = JSON.stringify(draft)
   const [testedSelection, setTestedSelection] = React.useState('')
   const set = (patch: Partial<ProxyDraft>): void => onChange({ ...draft, ...patch })
@@ -170,13 +207,43 @@ export function ProxyForm({
   /** 读一次代理池（表单里两个入口：首次挂载与「重新读取」） */
   const loadPool = React.useCallback((force = false): void => {
     setPoolError('')
-    void accountRequest('POST', '/api/subscriptions/sync-pool').catch(() => {}).then(() => proxyPoolOptions({ force }))
+    void proxyPoolOptions({ force })
       .then(items => setPool(items))
       .catch(error => {
         setPool([])
         setPoolError(errorMessage(error))
       })
   }, [])
+
+  /** 选中未监听的订阅节点时自动开启监听，并回刷端口 */
+  const handlePickPool = React.useCallback((nextId: string): void => {
+    set({ proxyId: nextId })
+    setListenStatus(null)
+    const picked = (pool ?? []).find(item => item.id === nextId)
+    if (!picked || picked.source !== 'subscription' || picked.port) return
+    const req = ++listenRequest.current
+    setListenStatus({ text: t('正在为「{name}」开启监听…', { name: picked.name || nextId }) })
+    void accountRequest('POST', '/api/subscriptions/ensure-listen', { proxyId: nextId })
+      .then(async (data) => {
+        if (req !== listenRequest.current) return
+        const res = data as { port?: number; alreadyListening?: boolean } | null
+        const items = await proxyPoolOptions({ force: true })
+        if (req !== listenRequest.current) return
+        setPool(items)
+        if (res?.port) {
+          setListenStatus({
+            ok: true,
+            text: t('已自动开启监听：127.0.0.1:{port}', { port: res.port }),
+          })
+        } else {
+          setListenStatus(null)
+        }
+      })
+      .catch(error => {
+        if (req !== listenRequest.current) return
+        setListenStatus({ ok: false, text: t('开启监听失败：{error}', { error: errorMessage(error) }) })
+      })
+  }, [pool, set])
   // 只有选中（或初始就是）引用池的那两档时才真正去读 —— 其余档的用户不必为一次
   // 多余的请求买单；读完缓存住，切到这一档不会再打网络
   React.useEffect(() => {
@@ -324,7 +391,7 @@ export function ProxyForm({
       {/* 出网方式：档位一行。走组件库的分段控件（与添加账号弹窗同一档尺寸）——
           这里原先拿 RadioGroup 拼了一套自己的观感，跟别处的分段对不上。 */}
       <SegmentedControl<ProxyDraft['mode']>
-        aria-label={t('代理方式')}
+        aria-label={ariaLabel}
         className={DIALOG_SEG_CLASS}
         value={draft.mode}
         onValueChange={value => set({ mode: value })}
@@ -358,21 +425,18 @@ export function ProxyForm({
             <FieldLabel htmlFor={`${idPrefix}-pool-exit`}>{t('代理')}</FieldLabel>
             {/* value 恒为字符串（空串 = 还没选）：受控值从 undefined 切到字符串会被 Base UI
                 当成「非受控 → 受控」的切换，所以不给 undefined */}
-            <Select value={draft.proxyId} disabled={!pool?.length}
-              onValueChange={value => set({ proxyId: String(value) })}>
+            <Select value={draft.proxyId} disabled={!enabledPool.length}
+              onValueChange={value => handlePickPool(String(value))}>
               <SelectTrigger id={`${idPrefix}-pool-exit`} className='min-w-[220px]'>
                 <SelectValue>
                   {pool?.find(item => item.id === draft.proxyId)
                     ? poolItemLabel(pool.find(item => item.id === draft.proxyId)!)
-                    : draft.proxyId ? t('当前代理不可用，请重新选择') : (pool === null ? t('正在读取…') : pool.length ? t('请选择代理') : t('还没有保存的代理'))}
+                    : draft.proxyId ? t('当前代理不可用，请重新选择') : (pool === null ? t('正在读取…') : enabledPool.length ? t('请选择代理') : t('还没有可用的代理'))}
                 </SelectValue>
               </SelectTrigger>
               <SelectContent>
-                {(pool ?? []).map(item => (
-                  // 已禁用的条目置灰不可选：选它保存后解析必然失败，
-                  // 用户只会看到「代理已禁用」。要启用请去「网络代理」页。
-                  // 当前值恰好是禁用项时仍正常显示（触发器读的是同一份 label）
-                  <SelectItem key={item.id} value={item.id} disabled={item.enabled === false}>
+                {enabledPool.map(item => (
+                  <SelectItem key={item.id} value={item.id}>
                     {poolItemLabel(item)}
                   </SelectItem>
                 ))}
@@ -380,14 +444,19 @@ export function ProxyForm({
             </Select>
             <Button variant='outline' size='sm' onClick={() => loadPool(true)}>{t('重新读取')}</Button>
           </Field>
+          {listenStatus ? (
+            <div className={listenStatus.ok === false ? 'mt-1.5 text-xs text-destructive' : listenStatus.ok ? 'mt-1.5 text-xs text-success' : 'mt-1.5 text-xs text-muted-foreground'}>
+              {listenStatus.text}
+            </div>
+          ) : null}
           <div className='detail mt-1.5'>
             {poolError
               ? t('读取失败：{error}', { error: poolError })
               : pool === null
                 ? t('正在读取代理列表…')
-                : pool.length
+                : enabledPool.length
                   ? t('地址与端口由「网络代理」页管理：那边改一次、测一次，所有引用它的账号一起生效')
-                  : t('「网络代理」页还没有出口 —— 去那里添加手动地址或同步 EasyClash 的端点')}
+                  : t('「网络代理」页还没有可用出口 —— 去那里启用或添加代理')}
           </div>
         </div>
       ) : null}
@@ -417,12 +486,9 @@ export function ProxyForm({
               <MultiSelect id={`${idPrefix}-rotate-exits`}
                 value={draft.rotateIds}
                 onValueChange={values => set({ rotateIds: values.map(String) })}
-                // 禁用项置灰：后端轮询取用时会跳过它们（`candidate_ids` 只留启用项），
-                // 列出来能选等于让用户白挑一条永不生效的出口
-                options={(pool ?? []).map(item => ({
+                options={enabledPool.map(item => ({
                   value: item.id,
                   label: poolItemLabel(item),
-                  disabled: item.enabled === false,
                 }))}
                 placeholder={t('选择要轮询的代理（可多选）')}
                 aria-label={t('轮询的代理')} />
@@ -444,13 +510,13 @@ export function ProxyForm({
       {draft.mode === 'clash' ? <div className='mt-3'>
         <Field orientation='horizontal' className='field-row'>
           <FieldLabel htmlFor={`${idPrefix}-clash-exit`}>{t('出口')}</FieldLabel>
-          <Select value={draft.listenerUid} disabled={!options.length} onValueChange={value => set({ listenerUid: String(value) })}>
+          <Select value={draft.listenerUid} disabled={!enabledOptions.length} onValueChange={value => set({ listenerUid: String(value) })}>
             <SelectTrigger id={`${idPrefix}-clash-exit`} className='min-w-[220px]'>
               <SelectValue>{options.find(option => option.uid === draft.listenerUid)
                 ? clashOptionLabel(options.find(option => option.uid === draft.listenerUid)!)
                 : draft.listenerUid ? t('当前代理不可用，请重新选择') : t('请选择出口')}</SelectValue>
             </SelectTrigger>
-            <SelectContent>{options.filter(option => option.uid).map(option => <SelectItem key={option.uid} value={String(option.uid)} disabled={option.enabled === false}>
+            <SelectContent>{enabledOptions.map(option => <SelectItem key={option.uid} value={String(option.uid)}>
               {clashOptionLabel(option)}
             </SelectItem>)}</SelectContent>
           </Select>
@@ -508,12 +574,12 @@ export function ProxyForm({
         </div>
       ) : null}
 
-      <FieldGroup orientation='horizontal' className='field-row mt-3'>
+      {showTest ? <FieldGroup orientation='horizontal' className='field-row mt-3'>
         <Button variant='outline' size='sm' disabled={testing} onClick={() => void test()}>
           {testing ? t('测试中…') : t('测试出口')}
         </Button>
         <span className='detail'>{testedSelection === selection ? testResult : null}</span>
-      </FieldGroup>
+      </FieldGroup> : null}
     </div>
   )
 }

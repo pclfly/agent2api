@@ -28,7 +28,7 @@ pub(crate) const KUKU_PROVIDER_ID: &str = kind_id(ProviderKind::Kuku);
 impl AccountStore {
     /// 账号的公开形态（前端账号列表 / 会话摘要用；**不含凭证**）。
     pub fn to_kuku_public_account(&self, record: &StoredAccount) -> Value {
-        let proxy = crate::server::core::proxies::describe_account_proxy(Some(&record.proxy()));
+        let proxy = crate::server::core::proxies::describe_account_proxy_for(Some(&record.proxy()), Some(record.id()));
         let mut public = Map::new();
         public.insert("id".to_string(), Value::String(record.id().to_string()));
         public.insert("provider".to_string(), Value::String(record.provider()));

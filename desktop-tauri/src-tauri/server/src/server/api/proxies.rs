@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::server::core::egress;
 use crate::server::core::proxies::normalize_account_proxy;
-use crate::server::core::{proxy_pool, proxy_settings};
+use crate::server::core::{proxy_pool, proxy_rotate, proxy_settings};
 use crate::server::errors::management_error;
 use crate::server::http::{ok_json, parse_body};
 use crate::server::logging;
@@ -60,18 +60,40 @@ pub async fn test_proxy(state: &ServerState, body: &Bytes) -> Response {
             Ok(resolved) => proxy = resolved,
             Err(reason) => return management_error(400, reason),
         }
-    } else if let Some(config_value) = payload.get("proxy") {
-        let config = match normalize_account_proxy(config_value) {
-            Ok(value) => value,
-            Err(error) => return proxy_error(error),
+    } else if payload.get("proxy").is_some() || payload.get("frontProxy").is_some() {
+        let config = match payload.get("proxy") {
+            Some(value) => match normalize_account_proxy(value) {
+                Ok(value) => value,
+                Err(error) => return proxy_error(error),
+            },
+            None => None,
         };
-        if let Some(config) = config {
-            if let Some(resolution) = crate::server::core::proxies::resolve_account_proxy(Some(&config)) {
-                if let Some(error) = resolution.error() {
-                    return management_error(400, error);
-                }
-                proxy = resolution.resolved().cloned();
+        let front_config = match payload.get("frontProxy") {
+            Some(value) => match normalize_account_proxy(value) {
+                Ok(value) => value,
+                Err(error) => return proxy_error(error),
+            },
+            None => None,
+        };
+        if let Some(cfg) = config.as_ref() {
+            if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(Some(cfg)).await {
+                return management_error(400, error);
             }
+        }
+        if let Some(cfg) = front_config.as_ref() {
+            if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(Some(cfg)).await {
+                return management_error(400, error);
+            }
+        }
+        if let Some(resolution) = crate::server::core::proxies::resolve_account_route(
+            config.as_ref(),
+            front_config.as_ref(),
+            None,
+        ) {
+            if let Some(error) = resolution.error() {
+                return management_error(400, error);
+            }
+            proxy = resolution.resolved().cloned();
         }
     }
     let result = egress::test_proxy(proxy.as_ref()).await;
@@ -91,20 +113,25 @@ fn pool_references(state: &ServerState) -> std::collections::HashMap<String, Vec
         return references;
     };
     for account in accounts {
-        let Some(config) = account.get("proxy").and_then(|proxy| proxy.get("config")) else { continue };
-        let ids: Vec<String> = if crate::server::core::proxies::is_rotate_config(config) {
-            crate::server::core::proxy_rotate::candidate_ids(config)
-        } else {
-            proxy_pool::usage::pool_reference_id(config).map(|id| vec![id.to_string()]).unwrap_or_default()
-        };
         let entry = json!({
             "id": account.get("id"),
             "name": account.get("displayName").filter(|value| value.as_str().is_some_and(|text| !text.is_empty()))
                 .or_else(|| account.get("name")),
             "enabled": account.get("enabled").cloned().unwrap_or(Value::Bool(true)),
         });
-        for id in ids {
-            references.entry(id).or_default().push(entry.clone());
+        let mut seen = std::collections::HashSet::new();
+        for key in ["proxy", "frontProxy"] {
+            let Some(config) = account.get(key).and_then(|proxy| proxy.get("config")) else { continue };
+            let ids: Vec<String> = if crate::server::core::proxies::is_rotate_config(config) {
+                crate::server::core::proxy_rotate::candidate_ids(config)
+            } else {
+                proxy_pool::usage::pool_reference_id(config).map(|id| vec![id.to_string()]).unwrap_or_default()
+            };
+            for id in ids {
+                if seen.insert(id.clone()) {
+                    references.entry(id).or_default().push(entry.clone());
+                }
+            }
         }
     }
     references
@@ -127,11 +154,11 @@ fn pool_payload(state: &ServerState) -> Value {
 
 pub async fn pool_list(state: &ServerState) -> Response {
     let _ = proxy_pool::sync_clash(false);
+    crate::server::subscriptions_manager::sync_pool_quiet().await;
     ok_json(pool_payload(state))
 }
 
-pub async fn pool_sync_clash(state: &ServerState) -> Response {
-    let report = proxy_pool::sync_clash(true);
+pub async fn pool_sync_clash(state: &ServerState) -> Response {    let report = proxy_pool::sync_clash(true);
     let mut data = pool_payload(state);
     data["changes"] = json!(report.changes);
     data["syncError"] = json!(report.error);
@@ -207,6 +234,19 @@ pub async fn pool_remove(state: &ServerState, body: &Bytes) -> Response {
         }
         Err(message) => management_error(if exists { 400 } else { 404 }, message),
     }
+}
+
+/// 清除全部本地轮询候选冷却（管理动作，不带动条目启用/禁用）。
+///
+/// 语义与旧版一致：只清冷却表，不启用已禁用节点、不清账号限额、不打断在途请求。
+pub async fn pool_clear_cooldowns() -> Response {
+    let cleared = proxy_rotate::clear_cooldowns();
+    if cleared == 0 {
+        logging::log("[Proxies]", "轮询候选冷却：没有需要清除的记录");
+    } else {
+        logging::log("[Proxies]", &format!("已清除 {cleared} 条轮询候选冷却记录"));
+    }
+    ok_json(json!({ "cleared": cleared }))
 }
 
 pub async fn pool_enable(state: &ServerState, body: &Bytes) -> Response {

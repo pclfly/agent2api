@@ -304,6 +304,15 @@ export class Kernel {
 
   _blockFor(rawFile) {
     if (!rawFile || !existsSync(rawFile)) return null;
+    // URI 订阅的原始正文不是 Clash 配置：同步时会把它转成同目录的 clash.yaml，
+    // 这里优先读转换结果（转换失败/不存在时才回落到解析原始正文）。
+    const converted = join(dirname(rawFile), 'clash.yaml');
+    if (existsSync(converted)) {
+      try {
+        const block = proxiesBlock(readFileSync(converted, 'utf8'));
+        if (block && block.length > 1) return block;
+      } catch { /* 读不出来就回落到原始正文 */ }
+    }
     let text = readFileSync(rawFile, 'utf8');
     let block = proxiesBlock(text);
     if (!block && /^[A-Za-z0-9+/=\s]+$/.test(text)) {
@@ -320,11 +329,22 @@ export class Kernel {
     const block = this._blockFor(sub.rawFile);
     if (!block) return [];
     const exclude = sub.exclude || [];
+    const disabled = new Set(sub.disabled || []);
     const selected = new Set(sub.listen || []);
-    const saved = readJson(this.portsFile, {});
+    const active = new Map(this.listenersFor(sub.id).map((item) => [item.name, item.port]));
     return proxyNames(block)
       .filter((name) => !exclude.some((word) => name.includes(word)))
-      .map((name) => ({ name, selected: selected.has(name), port: saved[`${sub.id}::${name}`] || null }));
+      .map((name) => {
+        const enabled = !disabled.has(name);
+        const listening = enabled && selected.has(name);
+        return {
+          name,
+          enabled,
+          listening,
+          selected: listening,
+          port: listening ? (active.get(name) || null) : null,
+        };
+      });
   }
 
   _providers(subs) {
@@ -336,12 +356,19 @@ export class Kernel {
       const block = this._blockFor(sub.rawFile);
       if (!block) continue;
       const exclude = sub.exclude || [];
+      const disabled = new Set(sub.disabled || []);
       const selected = new Set(sub.listen || []);
       const names = proxyNames(block).filter((name) => !exclude.some((word) => name.includes(word)));
       if (!names.length) continue;
       const file = join(providerDir, `p_${sub.id}.yaml`);
       writeFileSync(file, block.join(String.fromCharCode(10)) + String.fromCharCode(10), { mode: 0o600 });
-      providers.push({ sub, key: `p_${sub.id}`, file, names, selected: names.filter((name) => selected.has(name)) });
+      providers.push({
+        sub,
+        key: `p_${sub.id}`,
+        file,
+        names,
+        selected: names.filter((name) => selected.has(name) && !disabled.has(name)),
+      });
     }
     return providers;
   }

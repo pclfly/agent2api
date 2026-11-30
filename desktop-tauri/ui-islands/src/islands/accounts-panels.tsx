@@ -41,7 +41,7 @@ import {
   TooltipTrigger,
   cn,
   TableRow, TableCell, TableHeader, TableHead as UiTableHead } from '@ui'
-import { formatTime, numberText, poolItemLabel, POOL_VALUE_PREFIX, shared, type AccountRecord, type LimiterRule, type TokenReading, type UsageEntry } from './accounts-shared'
+import { accountProxyField, formatTime, numberText, poolItemLabel, POOL_VALUE_PREFIX, shared, type AccountRecord, type LimiterRule, type TokenReading, type UsageEntry } from './accounts-shared'
 import {
   accountTags, activeLimits, balanceBlockedOf,
   displayNameOf, expiryMillis, formatIntervalSeconds, formatResetText,
@@ -64,7 +64,7 @@ import { upstreamCooldownOf, upstreamSuspendedReasonOf } from '../../../ui-share
 import { LimiterStatus } from './accounts-limiter-status'
 import { limiterHit } from './accounts-limiter-model'
 import {
-  PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, applyProxyPick,
+  PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, PROXY_ROTATE_ALL, applyProxyPick,
   connectionsOf, getStore, subscribe, subscribeProxyPool, groupSortRules, maskName, openBatchDialog, openGroupDialog, openSettingsDialog,
   poolError, proxyPoolSnapshot, queryUsageOnce, setAccountEnabled, setGroupEnabled,
   tokenUsageOf, toggleGroupCollapsed, toggleNamesHidden, usageEntryOf, usageFailureOf, usageFailureStatusOf, usageUpdatedAtOf,
@@ -211,7 +211,7 @@ export function GroupBandRow({ group, collapsed, colSpan, pageCount, virtualInde
   // 逐字重复）；而**加哪些账号**看的是当前口径。两者不能合成一个判据：按筛选口径下
   // 筛出唯一一行时，合计正是用户要的那个数（100），不能因为「可见只剩一行」就藏掉。
   const worthSumming = group.members.length > 1 && members.length > 0
-  const balance = group.summary?.balance ? { ...group.summary.balance, ratio: group.summary.balance.ratio ? {
+  const balance = group.summary?.balance ? { ...group.summary.balance, sharedPool: group.summary.balance.sharedPool ?? 0, ratio: group.summary.balance.ratio ? {
     ...group.summary.balance.ratio,
     windows: group.summary.balance.ratio.windows.map(row => ({ ...row, label: row.label.split(' · ').map(part =>
       part === 'daily' ? t('每日') : part === 'weekly' ? t('每周') : part === 'monthly' ? t('每月') : part === '5h' ? t('{n} 小时', { n: 5 }) : part).join(' · ') })),
@@ -1329,7 +1329,7 @@ export function AccountCell({ account, namesHidden }: { account: AccountRecord; 
   ].filter(Boolean)
 
   const showEmail = email && email !== name
-  const proxyError = account.proxy?.error
+  const proxyError = account.frontProxy?.error || account.proxy?.error
   // 原生 title 的出现时机由浏览器/系统定（悬停约一秒才出，改不了），换成组件库
   // Tooltip：Provider delay=0 悬停即现；Portal 渲染不被表格滚动容器裁剪；
   // 内容一行一个 div（用户要的「一行一个信息」）。
@@ -1370,88 +1370,130 @@ export function AccountCell({ account, namesHidden }: { account: AccountRecord; 
 
 export function ProxyCell({ account }: { account: AccountRecord }) {
   React.useSyncExternalStore(subscribeProxyPool, () => JSON.stringify([proxyPoolSnapshot(), poolError()]))
-  const proxy = account.proxy
+  const field = accountProxyField(account)
+  const chained = field === 'frontProxy'
+  const proxy = account[field]
   const source = proxy?.config?.source || proxy?.source
   const label = proxy?.label || (source === 'custom' ? t('自定义代理') : t('已设置'))
-  const broken = proxy?.error
+  const broken = proxy?.error || (chained ? account.proxy?.error : undefined)
   const pool = proxyPoolSnapshot()
   const poolItems = Array.isArray(pool) ? pool : []
+  const enabledPoolItems = poolItems.filter(item => item.enabled !== false)
 
   // 当前值映射回下拉的值域：池条目用 `pool:<id>`、其余（Clash 直引 / custom /
   // 轮询 / 坏形状）落到补位项 —— 绝不能回落成「直连」：那会把「配置坏了」显示成「没配」
   let current = ''
   if (source === 'pool' && proxy?.config?.proxyId) current = `${POOL_VALUE_PREFIX}${proxy.config.proxyId}`
+  else if (source === 'rotate' && proxy?.config?.all !== false) current = PROXY_ROTATE_ALL
   else if (proxy) current = PROXY_CUSTOM_CURRENT
 
-  const items: Array<{ value: string; label: string; disabled?: boolean }> = [{ value: '', label: t('直连') }]
-  for (const item of poolItems) {
-    // 文案是「名字（协议 主机:端口）」—— 名字是用户在「网络代理」页起的，
-    // 地址是后端解析出来的实时值（见 poolItemLabel）。同一格里多条目同名时
-    // 地址是唯一能分辨它们的读数，不能只写名字。
-    //
-    // 禁用项置灰不可选，避免保存后才因代理解析失败中断请求。
-    // 要启用请去「网络代理」页。
-    // （当前值恰好是禁用项时照常显示 —— 触发器读的是这一项的 label，含「已禁用」）
+  const items: Array<{ value: string; label: string; disabled?: boolean }> = [
+    { value: '', label: chained ? t('移除第一跳（仅用第二跳）') : t('直连') },
+  ]
+  for (const item of enabledPoolItems) {
     items.push({
       value: `${POOL_VALUE_PREFIX}${item.id}`,
       label: poolItemLabel(item),
-      disabled: item.enabled === false,
     })
   }
   if (pool === null) {
-    // 还没读到（首帧 / 自愈 effect 尚未跑完）：给一句「读取中」而不是
-    // 「还没有代理」—— 后者会让用户以为池是空的
     items.push({ value: '__hint_pool__', label: t('正在读取代理列表…'), disabled: true })
-  } else if (!poolItems.length) {
-    // 池为空 / 读取失败各说明一句：后者是故障（页面侧在节流重试），前者是
-    // 「还没配」—— 两种都不该静默成「只有直连」
+  } else if (!enabledPoolItems.length) {
     items.push({
       value: '__hint_pool__',
-      label: poolError() ? t('代理列表读取失败（重试中）') : t('还没有代理（去「网络代理」页添加）'),
+      label: poolError() ? t('代理列表读取失败（重试中）') : t('还没有可用代理（去「网络代理」页启用或添加）'),
       disabled: true,
     })
   }
   if (current === PROXY_CUSTOM_CURRENT) {
-    // 补位项：不带动任何写操作（PROXY_CUSTOM_CURRENT 在 applyProxyPick 里被忽略），
-    // 只是把当前值原样显示出来。轮询档不加前缀 —— 后端给的 label 本身就是
-    // 「轮询全部代理（N 个出口）」这种完整一句话（见 describe_account_proxy）
     const prefix = source === 'clash' ? t('EasyClash 出口：') : source === 'custom' ? t('自定义：') : ''
     items.push({ value: PROXY_CUSTOM_CURRENT, label: `${prefix}${label}${broken ? t('（不可用）') : ''}` })
-  } else if (source === 'pool' && !poolItems.some(item => `${POOL_VALUE_PREFIX}${item.id}` === current)) {
-    // 池引用但条目已不在池里（被删 / EasyClash 侧删了出口）：补位显示当前值
-    items.push({ value: current, label: `${label}${broken ? t('（不可用）') : ''}` })
+  }
+  // 「轮询（故障切换）」快捷档：照官方行内入口只给「全部启用候选 + 智能切换」
+  // 这一档（指定范围、切换策略在「自定义代理…」的完整表单里）。链式代理的第一跳
+  // 必须是固定出口（后端会拒），所以双跳账号不出现这一项。
+  if (!chained) {
+    items.push({
+      value: PROXY_ROTATE_ALL,
+      label: `${t('轮询（故障切换）')}${source === 'rotate' && broken ? t('（不可用）') : ''}`,
+      disabled: pool !== null && !enabledPoolItems.length,
+    })
   }
   items.push({ value: PROXY_CUSTOM_EDIT, label: t('自定义代理…') })
 
   const title = broken
     ? t('代理不可用：{error}（不会自动改为直连）；选「自定义代理…」去修改', { error: broken })
-    : source === 'rotate'
-      ? t('当前：{label}（每条请求换一个出口）；「自定义代理…」打开完整设置', { label })
-      : source === 'clash'
-        ? t('当前：{label}（EasyClash 直接引用）；可在「网络代理」页同步端点后改选', { label })
-        : source === 'custom'
-          ? t('当前：{label}（未经过代理池 —— 可在「网络代理」页添加相同地址后来这里改选）', { label })
-          : t('当前：{label}；选项来自「网络代理」页；「自定义代理…」打开完整设置', {
-          label: proxy ? label : t('直连'),
-        })
-  const selected = items.find(item => item.value === current)
+    : chained
+      ? t('第一跳：{first} → 第二跳：{second}；此处改选只修改第一跳，第二跳保持不变', {
+        first: label,
+        second: account.proxy?.label || t('第二跳'),
+      })
+      : source === 'rotate'
+        ? t('当前：{label}（每条请求换一个出口）；「自定义代理…」打开完整设置', { label })
+        : source === 'clash'
+          ? t('当前：{label}（EasyClash 直接引用）；可在「网络代理」页同步端点后改选', { label })
+          : source === 'custom'
+            ? t('当前：{label}（未经过代理池 —— 可在「网络代理」页添加相同地址后来这里改选）', { label })
+            : t('当前：{label}；选项来自「网络代理」页；「自定义代理…」打开完整设置', {
+            label: proxy ? label : t('直连'),
+          })
+  const selectedItem = items.find(item => item.value === current)
+  const fallbackPoolItem = !selectedItem && source === 'pool' && proxy?.config?.proxyId
+    ? poolItems.find(item => item.id === proxy.config?.proxyId)
+    : undefined
+  const selectedLabel = selectedItem?.label
+    || (fallbackPoolItem ? poolItemLabel(fallbackPoolItem) : '')
+    || (current ? `${label}${broken ? t('（不可用）') : ''}` : t('直连'))
 
   return (
-    <Select value={current} onValueChange={value => void applyProxyPick(account.id, value, current)}>
-      {/* 代理解析失败时整格标红：旧实现靠 `.cell-proxy.err .select-trigger` 那条 CSS，
-          换成组件库的 Select 之后触发器没有 .select-trigger 这个类名（它走 data-slot），
-          所以把描边色直接写在工具类上（见最终报告里变死的 CSS） */}
-      <SelectTrigger className={cn('w-full', broken && 'border-destructive-bd')}
-        title={title} aria-label={t('出网代理')}>
-        <SelectValue>{selected?.label || t('直连')}</SelectValue>
-      </SelectTrigger>
-      <SelectContent>
-        {items.map(item => (
-          <SelectItem key={item.value} value={item.value} disabled={item.disabled}>{item.label}</SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+    <div className='min-w-0'>
+      <Select value={current} onValueChange={value => void applyProxyPick(account.id, value, current)}>
+        <SelectTrigger className={cn('w-full', broken && 'border-destructive-bd')}
+          title={title} aria-label={chained ? t('第一跳代理') : t('出网代理')}>
+          <SelectValue>{selectedLabel}</SelectValue>
+        </SelectTrigger>
+        <SelectContent>
+          {items.map(item => (
+            <SelectItem key={item.value} value={item.value} disabled={item.disabled}>{item.label}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {chained ? (
+        <span
+          className='mt-1 block min-w-0 max-w-full truncate text-xs text-muted-foreground'
+          title={t('第二跳：{label}', { label: account.proxy?.label || t('已设置') })}
+        >
+          → {account.proxy?.label || t('第二跳')}
+        </span>
+      ) : null}
+      {source === 'rotate' ? <RotateNodes proxy={proxy} /> : null}
+    </div>
   )
+}
+
+/** 轮询档的「主用 / 备用」读数：与旧版代理池页的显示同一口径。
+ *
+ * 只展示后端 `peek` 给出的候选名（不启动监听、不推进游标）；一场都不可用时
+ * 不画这一行 —— 上方格子的红色提示已经说明了原因。 */
+function RotateNodes({ proxy }: { proxy: AccountRecord['proxy'] }) {
+  const rotate = proxy?.rotate
+  const current = rotate?.current?.name || rotate?.current?.id || ''
+  const standby = rotate?.standby?.name || rotate?.standby?.id || ''
+  const cooled = Number(rotate?.cooled) || 0
+  if (!current && !standby) return null
+  return <span
+    className='mt-1 block min-w-0 max-w-full truncate text-xs text-muted-foreground'
+    title={[
+      current ? t('主用：{name}', { name: current }) : '',
+      standby ? t('备用：{name}', { name: standby }) : '',
+      cooled ? t('{n} 条候选在冷却中', { n: cooled }) : '',
+      t('端口就绪不代表上游健康；可在「网络代理」页清除轮询候选冷却'),
+    ].filter(Boolean).join('\n')}
+  >
+    {current ? <>{t('主用')} {current}</> : null}
+    {standby ? <span className='opacity-60'> / {t('备用')} {standby}</span> : null}
+    {cooled ? <span className='opacity-60'> · {t('冷却 {n}', { n: cooled })}</span> : null}
+  </span>
 }
 
 /* ─── 操作列 ────────────────────────────────── */

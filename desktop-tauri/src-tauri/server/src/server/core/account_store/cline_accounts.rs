@@ -147,7 +147,7 @@ fn cline_public_account(record: &StoredAccount) -> Value {
         }
         out.insert(
             "proxy".to_string(),
-            crate::server::core::proxies::describe_account_proxy(Some(&record.proxy())),
+            crate::server::core::proxies::describe_account_proxy_for(Some(&record.proxy()), Some(record.id())),
         );
     Value::Object(out)
 }

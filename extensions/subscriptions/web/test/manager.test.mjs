@@ -25,6 +25,10 @@ test('add validates id, url and allowlist', () => {
   assert.throws(() => manager.add({ id: 'a', url: 'http://a.example', allowHosts: ['a.example'] }));
   assert.throws(() => manager.add({ id: 'a', url: 'https://a.example', allowHosts: [] }));
   assert.throws(() => manager.add({ id: 'a', url: 'https://u:p@a.example', allowHosts: ['a.example'] }));
+  // 机场订阅链接普遍带查询串：必须放行（内嵌账号密码仍然拒绝）
+  const withQuery = manager.add({ id: 'q', url: 'https://a.example/sub?token=abc&flag=clash', allowHosts: ['a.example'] });
+  assert.deepEqual(withQuery, { id: 'q', kind: 'url' });
+  assert.equal(manager.remove('q'), true);
   const added = manager.add({ id: 'a', url: 'https://a.example/sub', allowHosts: ['a.example'] });
   assert.deepEqual(added, { id: 'a', kind: 'url' });
   assert.equal(manager.list().subscriptions.length, 1);
@@ -186,6 +190,60 @@ test('disconnect aborts in-flight single and batch probes and no remaining work 
       await new Promise((resolve) => server.close(resolve));
     }
   }
+});
+
+test('pool nodes default enabled, persist test latency, and separate enable from listen', async () => {
+  const base = dir();
+  const manager = new Manager({ dataDir: base, token: 't' });
+  const yaml = 'proxies:\n  - name: alpha\n    type: http\n    server: 127.0.0.1\n    port: 8080\n  - name: beta\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n';
+  manager.add({ id: 'p1', name: 'P1', fileName: 'p1.yaml', contentBase64: Buffer.from(yaml).toString('base64') });
+  await manager.sync('p1');
+
+  // Nodes default enabled=true, listening=false, lastTest=null
+  let rows = manager.pool().rows;
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].enabled, true);
+  assert.equal(rows[0].listening, false);
+  assert.equal(rows[0].lastTest, null);
+
+  // Persist test result and verify a fresh Manager reads it back
+  manager.kernel.testByName = async (_subId, name) => (
+    name === 'alpha' ? { ok: true, ms: 42 } : { ok: false, ms: 0, error: '节点测速超时' }
+  );
+  const tested = await manager.testNode('p1', 'alpha');
+  assert.equal(tested.ok, true);
+  assert.equal(tested.ms, 42);
+  assert.ok(typeof tested.at === 'number' && tested.at > 0);
+  await manager.testNode('p1', 'beta');
+
+  const reloaded = new Manager({ dataDir: base, token: 't' });
+  rows = reloaded.pool().rows;
+  assert.equal(rows.find((r) => r.name === 'alpha').lastTest.ms, 42);
+  assert.equal(rows.find((r) => r.name === 'alpha').lastTest.ok, true);
+  assert.equal(rows.find((r) => r.name === 'beta').lastTest.ok, false);
+  assert.equal(rows.find((r) => r.name === 'beta').lastTest.error, '节点测速超时');
+
+  // Disable alpha: enabled=false, listening=false; beta stays enabled=true
+  await reloaded.setNodeEnabled('p1', 'alpha', false);
+  rows = reloaded.pool().rows;
+  assert.equal(rows.find((r) => r.name === 'alpha').enabled, false);
+  assert.equal(rows.find((r) => r.name === 'beta').enabled, true);
+
+  // Listen alpha: auto-enables alpha and marks listening=true
+  await reloaded.setNodeListen('p1', 'alpha', true);
+  rows = reloaded.pool().rows;
+  assert.equal(rows.find((r) => r.name === 'alpha').enabled, true);
+  assert.equal(rows.find((r) => r.name === 'alpha').listening, true);
+
+  // Batch disable clears listening as well
+  await reloaded.batchAction([{ subId: 'p1', name: 'alpha' }, { subId: 'p1', name: 'beta' }], 'disable');
+  rows = reloaded.pool().rows;
+  assert.equal(rows.every((r) => !r.enabled && !r.listening), true);
+
+  // Removing subscription cleans up persisted test results
+  assert.equal(reloaded.remove('p1'), true);
+  const testsFile = JSON.parse(readFileSync(path.join(base, 'pool-tests.json'), 'utf8'));
+  assert.deepEqual(testsFile, {});
 });
 
 test('local file subscriptions parse without network', async () => {

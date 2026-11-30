@@ -89,10 +89,13 @@ pub(super) fn of(record: &StoredAccount) -> QueryConfig {
     let reading = reading(record);
     let reading_key = digest(&reading);
     let proxy = record.proxy();
+    let front_proxy = record.front_proxy();
     let fingerprint = digest(&json!({
         "reading": reading,
         "proxy": connection(&proxy),
         "proxyConfig": proxy.as_object().map(|fields| select(fields, &["source", "proxyId", "proxyIds", "all", "listenerUid"])),
+        "frontProxy": connection(&front_proxy),
+        "frontProxyConfig": front_proxy.as_object().map(|fields| select(fields, &["source", "proxyId", "listenerUid"])),
         "userAgent": crate::server::core::user_agent::override_value(
             &record.provider(), record.get("userAgent").and_then(Value::as_str).unwrap_or(""),
         ),

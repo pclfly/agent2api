@@ -55,7 +55,7 @@ use crate::server::core::account_store::state::{mark_name_custom, StoredAccount}
 use crate::server::core::account_store::store::{AccountStore, AccountStoreError};
 use crate::server::core::account_store::store_util::{token_tail_of, truncate_chars};
 use crate::server::core::custom_providers;
-use crate::server::core::proxies::{resolve_account_proxy_rotating, ResolvedProxy};
+use crate::server::core::proxies::ResolvedProxy;
 use crate::server::logging;
 
 /// 账号 id 前缀。**与 provider id 的 `custom-` 不同形**（理由见模块头）。
@@ -172,11 +172,7 @@ impl AccountStore {
                 .map(|config| config.unwrap_or_else(|| serde_json::json!({ "source": "direct" })))
                 .map_err(|error| AccountStoreError::new(error.message, error.status_code))
         }).transpose()?;
-        if proxy.as_ref().is_some_and(crate::server::core::proxies::is_rotate_config)
-            && !custom_providers::is_opencode_zen_account(provider_id, base_url_override.as_deref())
-        {
-            return Err(AccountStoreError::bad_request("轮询出网只对 OpenCode Zen 账号开放，请选择一条代理"));
-        }
+        // 轮询档对所有自定义账号开放（与 `core::proxy_rotate` 的通用语义一致）
 
         let _guard = self.guard();
         let existing = self.with_conn(&_guard, |conn| identity::existing(conn, provider_id, &api_key))?;
@@ -857,9 +853,9 @@ fn balance_query_of_record(record: &StoredAccount) -> CustomBalanceQuery {
 
 /// 方案可配置的字段（顺序即报错文案与界面顺序）。
 ///
-/// 五个字段横跨三种方案（NewAPI 用前两个、商汤用中间两个、智谱用最后一个），
-/// 合成一张表而不是按方案分开：写入侧不认识方案（它只认字段），按方案建表会
-/// 让「同一字段属于谁」在两处各写一遍。
+/// 五个字段横跨四种方案（NewAPI / OpenRouter 用 `accessToken`、商汤用账号密码、
+/// 智谱用 `token`），合成一张表而不是按方案分开：写入侧不认识方案（它只认字段），
+/// 按方案建表会让「同一字段属于谁」在两处各写一遍。
 pub const BALANCE_QUERY_FIELDS: &[&str] = &["userId", "accessToken", "username", "password", "token"];
 
 /// 字段的界面/日志名（变更说明与错误文案用；键名对用户没有意义）
@@ -978,9 +974,14 @@ fn credential_of_record(record: &StoredAccount) -> CustomCredential {
     // 轮询档取下一个出口：凭证快照的消费方（余额查询、拉清单）都是**真实出网**，
     // 与转发同一条口径；展示那一路（公开形态）走 `describe_account_proxy`，
     // 它不动游标（见 `core::proxies` 的两个解析入口）。
-    let (proxy, proxy_error) = match resolve_account_proxy_rotating(Some(&record.proxy()), record.id()) {
+    let (proxy, proxy_error) = match crate::server::core::proxies::resolve_account_route(
+        Some(&record.proxy()),
+        Some(&record.front_proxy()),
+        Some(record.id()),
+    ) {
         Some(crate::server::core::proxies::ProxyResolution::Resolved(proxy))
             if !proxy.host.trim().is_empty() && proxy.port.is_some_and(|port| port > 0) => (Some(proxy), None),
+        Some(crate::server::core::proxies::ProxyResolution::Failed(err)) => (None, Some(err)),
         Some(_) => (None, Some("账号代理不可用，请检查账号设置；本次操作未改走直连".to_string())),
         None => (None, None),
     };

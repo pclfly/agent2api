@@ -133,6 +133,8 @@ type PoolState = {
   batchBusy: boolean
   /** 批量测试的进度 `{done, total}`；null = 没在跑 */
   batchProgress: { done: number; total: number } | null
+  /** 「清除轮询候选冷却」在途（那颗按钮的文案与去重闸） */
+  clearingCooldowns: boolean
   /** 勾选的条目 id（只作用于当前勾选，不随列表刷新自动增减 —— 消失的会被剔除） */
   selected: ReadonlySet<string>
 }
@@ -146,6 +148,7 @@ let state: PoolState = {
   pending: new Set<string>(),
   batchBusy: false,
   batchProgress: null,
+  clearingCooldowns: false,
   selected: new Set<string>(),
 }
 
@@ -165,9 +168,22 @@ function patch(partial: Partial<PoolState>): void {
   listeners.forEach(listener => listener())
 }
 
-/** 当前列表（`[]` = 还没读到或一条都没有，用 `state.data` 区分） */
+/**
+ * 「网络代理」页的条目：只含手动地址与 EasyClash 端点。
+ *
+ * 订阅节点虽然共享同一个后端池（账号下拉、轮询、双跳都读 `/api/proxies/pool`），
+ * 但它们的名称、端口、启用与监听都跟随订阅与内核，归本页的「订阅」页签管 ——
+ * 两处都列一遍只会让人以为了两份配置。
+ *
+ * （`[]` = 还没读到或一条都没有，用 `state.data` 区分）
+ */
 export function items(): ProxyPoolItem[] {
-  return state.data?.items ?? []
+  return (state.data?.items ?? []).filter(item => item.source !== 'subscription')
+}
+
+/** 池里被本页隐去、只在「订阅」页签呈现的订阅节点条数 */
+export function hiddenSubscriptionCount(): number {
+  return (state.data?.items ?? []).filter(item => item.source === 'subscription').length
 }
 
 /** 「全选」的作用域：当前列表里的全部条目 id（顺序与表格一致） */
@@ -203,9 +219,12 @@ export function clearSelection(): void {
 
 export function accept(payload: ProxyPoolPayload | null | undefined): void {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) return
-  const alive = new Set(payload.items.map(item => item.id))
-  const selected = new Set([...state.selected].filter(id => alive.has(id)))
+  // 勾选范围只跟本页可见条目（手动 / EasyClash）：订阅节点在「订阅」页签里选，
+  // 否则在这里勾中的条目被隐去后还会跟着「批量测试 / 批量删除」跑。
+  const visible = new Set(payload.items.filter(item => item.source !== 'subscription').map(item => item.id))
+  const selected = new Set([...state.selected].filter(id => visible.has(id)))
   patch({ data: { ...state.data, ...payload }, error: '', selected })
+  // 缓存仍收整份池（含订阅节点）：账号下拉、轮询与双跳都用那一份。
   acceptProxyPool(payload.items)
 }
 
@@ -473,4 +492,37 @@ export async function saveSettings(payload: {
     throw new Error(t('代理设置响应异常'))
   }
   return data
+}
+
+/* ─── 轮询候选冷却 ───────────────────────────── */
+
+/**
+ * 清除全部本地轮询候选冷却（管理动作）。
+ *
+ * 只清冷却表：不启用已禁用节点、不清账号限额、不打断在途请求。与旧版
+ * 「网络代理」页那颗按钮同一语义 —— 轮询换出口时刚失败过的候选会冷却
+ * 一段时间，这里是把那些冷却提前放掉。
+ */
+export async function clearRotateCooldowns(): Promise<void> {
+  if (state.batchBusy || state.testing || state.clearingCooldowns) return
+  patch({ clearingCooldowns: true })
+  try {
+    const response = await fetch('/api/proxies/pool/clear-cooldowns', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+    const data = await response.json().catch(() => null) as { cleared?: number; error?: string } | null
+    if (!response.ok) throw new Error(data?.error || t('清除轮询候选冷却响应异常'))
+    if (typeof data?.cleared !== 'number') throw new Error(t('清除轮询候选冷却响应异常'))
+    toast(data.cleared
+      ? t('已清除 {n} 条轮询候选冷却记录', { n: data.cleared })
+      : t('没有需要清除的轮询候选冷却记录'), data.cleared ? 'ok' : undefined)
+    // 顺带刷新一次账号列表里「主用 / 备用」的读数
+    void loadPanel(true)
+  } catch (error) {
+    toast(t('清除轮询候选冷却失败：{reason}', { reason: errorMessage(error) }), 'err')
+  } finally {
+    patch({ clearingCooldowns: false })
+  }
 }

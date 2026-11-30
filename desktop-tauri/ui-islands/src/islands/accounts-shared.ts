@@ -38,7 +38,14 @@ export type ProxyConfig = {
    * 轮询档（`source === 'rotate'`，只对 OpenCode Zen 开放）的展示读数：
    * 候选条数与其中可用的条数（后端 `proxy_rotate::summary`）。
    */
-  rotate?: { all?: boolean; total?: number; usable?: number } | null
+  rotate?: {
+    all?: boolean; total?: number; usable?: number
+    /** 展示用的主用 / 备用候选（只读读数，不推进游标） */
+    current?: { id?: string; name?: string } | null
+    standby?: { id?: string; name?: string } | null
+    /** 本地轮询候选冷却中的条数（429 换出口后的临时排后） */
+    cooled?: number
+  } | null
   config?: {
     source?: string
     listenerUid?: string
@@ -263,12 +270,21 @@ export type AccountRecord = {
   expiresAt?: number
   source?: string
   proxy?: ProxyConfig | null
+  /** 双跳链路为 frontProxy（第一跳）→ proxy（第二跳）；单跳只使用 proxy。 */
+  frontProxy?: ProxyConfig | null
   rateLimits?: Record<string, RateLimitInfo>
   routingCooldowns?: Record<string, RateLimitInfo>
   providerCooldown?: RateLimitInfo
   upstreamCooldownUntil?: number | null
   upstreamBlockedReason?: string
   [key: string]: unknown
+}
+
+/** 快捷代理列只编辑当前第一跳，不覆盖双跳的第二跳出口。 */
+export function accountProxyField(account: AccountRecord | null | undefined): 'proxy' | 'frontProxy' {
+  const front = account?.frontProxy
+  const source = front?.config?.source || front?.source
+  return source && source !== 'direct' ? 'frontProxy' : 'proxy'
 }
 
 export type { HiddenAccountReason, HiddenAccountProvider, HiddenAccountsSummary } from '../../../ui-shared/plugins'
@@ -392,7 +408,7 @@ export type AccountsBridge = {
     durationMs?: unknown
     error?: string
   } | null | undefined>
-  testProxy(payload: { proxy: unknown }): Promise<{
+  testProxy(payload: { proxy: unknown; frontProxy?: unknown }): Promise<{
     success?: boolean
     status?: unknown
     ip?: string
@@ -415,6 +431,9 @@ export type PoolItem = ProxyUsage & {
   id: string
   name?: string
   source?: string
+  subId?: string
+  subNode?: string
+  listening?: boolean
   enabled?: boolean
   protocol?: string
   host?: string
@@ -435,7 +454,17 @@ export function poolItemAddress(item: PoolItem): string {
 
 export function poolItemLabel(item: PoolItem): string {
   const name = item.name || item.id
-  const parts = [item.source === 'clash' ? 'EasyClash' : '', item.resolveError ? t('解析失败') : poolItemAddress(item), item.enabled === false ? t('已禁用') : ''].filter(Boolean)
+  const unlisteningSub = item.source === 'subscription' && !item.resolved && !item.port
+  const addrPart = unlisteningSub
+    ? t('未监听·选中自动开启')
+    : item.resolveError
+      ? t('解析失败')
+      : poolItemAddress(item)
+  const parts = [
+    item.source === 'clash' ? 'EasyClash' : '',
+    addrPart,
+    item.enabled === false ? t('已禁用') : '',
+  ].filter(Boolean)
   return parts.length ? t('{name}（{parts}）', { name, parts: parts.join(' · ') }) : name
 }
 

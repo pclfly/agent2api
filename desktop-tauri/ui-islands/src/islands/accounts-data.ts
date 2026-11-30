@@ -2,7 +2,7 @@ import { confirmDialog } from '@ui'
 import { invalidateUsageTasks } from './accounts-usage-tasks'
 import { ensureAccountDetails, ensureAccountsDetails, pruneAccountDetails } from './accounts-list-api'
 import {
-  errorMessage, POOL_VALUE_PREFIX, shared, toast,
+  accountProxyField, errorMessage, POOL_VALUE_PREFIX, shared, toast,
   type AccountRecord,
   type UsageEntry,
 } from './accounts-shared'
@@ -253,10 +253,16 @@ export async function applyProxyPick(id: string, value: string | null, fallback:
   // 当前自定义配置的显示项：选它自己不是一次修改
   if (value === PROXY_CUSTOM_CURRENT) return
   if (value === fallback) return
+  const account = findAccount(id)
+  const field = accountProxyField(account)
+  if (value === PROXY_ROTATE_ALL && field === 'frontProxy') {
+    toast(t('链式代理的第一跳不支持轮询，请选择固定代理'), 'err')
+    return
+  }
   const poolId = value.startsWith(POOL_VALUE_PREFIX)
     ? value.slice(POOL_VALUE_PREFIX.length).trim()
     : ''
-  if (value !== '' && !poolId) return
+  if (value !== '' && value !== PROXY_ROTATE_ALL && !poolId) return
   if (poolId) {
     const item = (proxyPoolSnapshot() || []).find(entry => entry.id === poolId)
     if (item && item.enabled === false) {
@@ -265,10 +271,16 @@ export async function applyProxyPick(id: string, value: string | null, fallback:
       }), 'err')
       return
     }
+    if (item && item.source === 'subscription' && !item.port) {
+      toast(t('正在为「{name}」开启监听…', { name: item.name || poolId }))
+    }
   }
   try {
-    const proxy = poolId ? { source: 'pool', proxyId: poolId } : null
-    await updateAccountConfirmed(id, { proxy })
+    const proxy = value === PROXY_ROTATE_ALL
+      ? { source: 'rotate', all: true }
+      : poolId ? { source: 'pool', proxyId: poolId } : null
+    await updateAccountConfirmed(id, { [field]: proxy } as Record<string, unknown>)
+    if (poolId) void refreshProxyPool().catch(() => {})
     toast(`✅ ${t('代理已更新')}`)
   } catch (error) {
     toast(t('保存失败：{message}', { message: errorMessage(error) }), 'err')
@@ -282,6 +294,8 @@ export async function applyProxyPick(id: string, value: string | null, fallback:
 /** 代理下拉里两个「不是出口 uid」的特殊值：代表当前自定义配置的显示项、打开设置弹窗的动作项 */
 export const PROXY_CUSTOM_CURRENT = '__proxy_custom__'
 export const PROXY_CUSTOM_EDIT = '__proxy_custom_edit__'
+/** 行内下拉的「轮询（故障切换）」档：全部启用候选 + 智能切换 */
+export const PROXY_ROTATE_ALL = '__proxy_rotate_all__'
 
 /**
  * CodeArts 的「领福利」入口已整体迁到「签到中心」的活动福利卡（checkin-page.tsx

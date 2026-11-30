@@ -300,6 +300,18 @@ impl RpcAdapter {
         mut params: Value,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Value, GatewayError> {
+        // 管理动作（签到 / 余额与积分查询 / 刷新凭证 / 目录刷新）跑在没有请求
+        // scope 的后台任务里，`account_egress::apply` 拿不到 scope 就什么都不写，
+        // 账号上配的节点对这些动作于是完全不生效。这里统一兜底：没有选路结果时
+        // 按账号配置静态解析一次（轮询档取第一条可用，不推进游标）。
+        if params.get("proxy").is_none() {
+            let account = params.get("account").and_then(Value::as_str).unwrap_or("").to_string();
+            if !account.is_empty() {
+                if let Some(store) = crate::server::core::account_store::plugin_accounts::shared() {
+                    Self::apply_management_egress(&store, &account, &mut params)?;
+                }
+            }
+        }
         if self.id == "codearts" && self.metadata().host.options.wasm.is_some()
             && method == proto::methods::gateway::MODELS_REFRESH {
             let store = crate::server::core::account_store::plugin_accounts::shared()
@@ -447,6 +459,57 @@ impl RpcAdapter {
     }
 
     /// 带 account 的参数。
+    /// 管理动作的出网出口（余额 / 积分查询、签到、刷新凭证、目录刷新）。
+    ///
+    /// ── 为什么需要这一层 ────────────────────────────────────
+    /// 转发链路靠 `account_egress` 的 task-local 选路自动注入 `proxy`；而签到、
+    /// 查余额、刷 token 这些动作跑在**没有请求 scope** 的后台任务里，
+    /// `account_egress::apply` 拿不到 scope 就什么都不写 —— 插件于是按自己的
+    /// 默认动作出网（通常是直连），账号上配的节点对这些动作完全不生效。
+    ///
+    /// 这里显式按账号配置解析一次，口径与转发一致，但是**静态**的：轮询档取
+    /// 「第一条可用」，不推进游标（一次余额查询不该改变下一条请求的出口）。
+    ///
+    /// 账号**完全没配**代理时不写这两个键：插件按自己的 `system_proxy_when_unset`
+    /// 决定，与「没配就是没配」的语义一致。显式配了直连则写 `proxy: null` +
+    /// `proxy_override: true`，让插件不要擅自借系统代理。
+    fn apply_management_egress(store: &AccountStore, account: &str, params: &mut Value) -> Result<(), GatewayError> {
+        if account.is_empty() {
+            return Ok(());
+        }
+        let Some((back, front)) = store.account_route_config(account) else {
+            return Ok(());
+        };
+        let has_front = !front.is_null()
+            && front.get("source").and_then(Value::as_str) != Some("direct");
+        let explicit_direct = back.get("source").and_then(Value::as_str) == Some("direct");
+        if back.is_null() && !has_front {
+            return Ok(());
+        }
+        let resolved = match crate::server::core::proxies::resolve_account_route(
+            Some(&back),
+            Some(&front),
+            None,
+        ) {
+            Some(crate::server::core::proxies::ProxyResolution::Resolved(proxy)) => Some(proxy),
+            Some(crate::server::core::proxies::ProxyResolution::Failed(message)) => {
+                return Err(GatewayError::with_status(502, message));
+            }
+            None => None,
+        };
+        let wire = match resolved.as_ref() {
+            Some(proxy) => crate::server::core::proxies::chain::wire_json(proxy)
+                .map_err(|message| GatewayError::with_status(502, message))?,
+            None => Value::Null,
+        };
+        if let Some(fields) = params.as_object_mut() {
+            fields.insert("proxy".to_string(), wire);
+            fields.insert("proxy_override".to_string(), Value::Bool(true));
+        }
+        let _ = explicit_direct;
+        Ok(())
+    }
+
     fn with_account(&self, account: &str) -> Value {
         let mut map = self.base();
         map.insert("account".into(), Value::String(account.to_string()));
@@ -1195,12 +1258,13 @@ impl ProviderAdapter for RpcAdapter {
 
     fn refresh_access_token<'a>(
         &'a self,
-        _store: &'a AccountStore,
+        store: &'a AccountStore,
         account_id: &'a str,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, GatewayError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let _ = store;
             let value = self
                 .network(proto::methods::gateway::TOKEN_REFRESH, self.with_account(account_id))
                 .await?;
@@ -1250,8 +1314,9 @@ impl ProviderAdapter for RpcAdapter {
             let mut params = self.base();
             params.insert("account".into(), Value::String(account_id.to_string()));
             params.insert("force".into(), Value::Bool(force));
+            let mut params = Value::Object(params);
             match execution
-                .network(proto::methods::gateway::MODELS_REFRESH, Value::Object(params))
+                .network(proto::methods::gateway::MODELS_REFRESH, params)
                 .await
             {
                 Ok(value) => match serde_json::from_value::<proto::RefreshOutcome>(value.clone()) {
@@ -1327,11 +1392,12 @@ impl ProviderAdapter for RpcAdapter {
 
     fn query_usage<'a>(
         &'a self,
-        _store: &'a AccountStore,
+        store: &'a AccountStore,
         account_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, GatewayError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let _ = store;
             self.network(proto::methods::gateway::USAGE_QUERY, self.with_account(account_id))
                 .await
         })

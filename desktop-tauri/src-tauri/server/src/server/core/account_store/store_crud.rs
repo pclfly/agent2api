@@ -889,36 +889,9 @@ impl AccountStore {
             // serde_json 的序列化键序由插入序决定，与 JS 的对象字面量序一致。
             let before = value_or_nullish(record.get("proxy"), Value::Null);
             if next != before {
-                // ── 「轮询」档的唯一准入闸门（写入侧收口）────────────────
-                // 它只对 OpenCode Zen 有意义：那个免费档不用 API Key、**按 IP
-                // 限流**（某个 IP 的额度用完就对这个 IP 一律 429），轮换出口正是
-                // 解法；别的家按 Key / 订阅额度计费，轮换出口只会让上游看到一串
-                // 互不相关的 IP，属于误用。判据放在这里而不是归一里：归一不认识
-                // 记录，而「这条账号是谁家的」只有记录知道（`is_opencode_zen_account`
-                // 同时排除同域不同档的 OpenCode Go）。
-                //
-                // 闸门在**值真的变化**时才判（不是每次提交都判）：设置弹窗每次
-                // 保存都会把 proxy 原样发回来，而导入进来的记录可能本来就带着
-                // 轮询档（导入刻意不过这道闸，见下）—— 那种账号改个备注名不该
-                // 被一条与本次改动无关的规则挡下。批量改代理同样走本函数
-                // （store_batch 逐账号调 apply_patch），混选里那几条非 Zen 账号
-                // 会各自记入 failed，其余照常生效。
-                //
-                // **导入（account_transfer）刻意不过这道闸**：导出文件要能原样
-                // 搬回来，而导入那一刻本机可能还没有那家提供商（判据会假阴性，
-                // 把一条合法记录挡在门外）；那种情况下轮询取用会按「池里没有
-                // 候选」如实报错，用户看得见原因也能修。
-                if crate::server::core::proxies::is_rotate_config(&next)
-                    && !crate::server::core::custom_providers::is_opencode_zen_account(
-                        &record.provider(),
-                        record.get("baseUrl").and_then(Value::as_str),
-                    )
-                {
-                    return Err(AccountStoreError::bad_request(
-                        "轮询出网只对 OpenCode Zen 账号开放：该上游按 IP 限流，\
-                         轮换出口可以绕开单个 IP 的 429；别的提供商请用「已保存的代理」",
-                    ));
-                }
+                // 轮询档对所有账号开放（与 `core::proxy_rotate` 的通用语义一致）：
+                // 后端只认 `{source:"rotate"}` 这个形状，按账号 id 存游标，与提供商无关。
+                // 早期为「免费档按 IP 限流」收紧过口径，但那属于使用建议，不该是写入闸门。
                 record.set_proxy(next.clone());
                 let label = if next.is_null() {
                     "代理 → 无代理（直连）".to_string()
@@ -931,6 +904,51 @@ impl AccountStore {
                     format!("代理 → {label}")
                 };
                 changes.push(label);
+            }
+        }
+
+        if let Some(value) = patch.get("frontProxy") {
+            let next = crate::server::core::proxies::normalize_account_proxy(value)
+                .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
+                .unwrap_or(Value::Null);
+            let next = if next.get("source").and_then(Value::as_str) == Some("direct") {
+                Value::Null
+            } else {
+                next
+            };
+            if crate::server::core::proxies::is_rotate_config(&next) {
+                return Err(AccountStoreError::bad_request(
+                    "链式代理的第一跳请选择固定代理，不能使用轮询",
+                ));
+            }
+            let before = value_or_nullish(record.get("frontProxy"), Value::Null);
+            if next != before {
+                record.set_front_proxy(next.clone());
+                let label = if next.is_null() {
+                    "第一跳代理 → 关闭".to_string()
+                } else {
+                    let described = describe_account_proxy(Some(&next));
+                    let label = described
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("已设置");
+                    format!("第一跳代理 → {label}")
+                };
+                changes.push(label);
+            }
+        }
+
+        if patch.contains_key("proxy") || patch.contains_key("frontProxy") {
+            let front = record.front_proxy();
+            let back = record.proxy();
+            let has_front = !front.is_null()
+                && front.get("source").and_then(Value::as_str) != Some("direct");
+            let has_back = !back.is_null()
+                && back.get("source").and_then(Value::as_str) != Some("direct");
+            if has_front && !has_back {
+                return Err(AccountStoreError::bad_request(
+                    "启用第二跳时必须同时配置第一跳和第二跳代理",
+                ));
             }
         }
 

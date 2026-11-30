@@ -589,6 +589,56 @@ pub fn resolve_account_proxy_rotating(
     resolve_account_proxy(Some(config))
 }
 
+/// 账号完整出网链路解析：
+/// - `front_proxy` 未配置或为 `direct` 时，按单跳 `proxy` 解析；
+/// - `front_proxy` 已配置时，严格按 `front_proxy`（第一跳）→ `proxy`（第二跳）建链，
+///   任一跳缺失或不可用都显式失败，绝不回退单跳或直连。
+pub fn resolve_account_route(
+    proxy: Option<&Value>,
+    front_proxy: Option<&Value>,
+    rotate_key: Option<&str>,
+) -> Option<ProxyResolution> {
+    let front_cfg = front_proxy.filter(|value| {
+        !value.is_null() && value.get("source").and_then(Value::as_str) != Some("direct")
+    });
+    let resolve_back = || match rotate_key {
+        Some(key) => resolve_account_proxy_rotating(proxy, key),
+        None => resolve_account_proxy(proxy),
+    };
+    let Some(front_cfg) = front_cfg else {
+        return resolve_back();
+    };
+    if is_rotate_config(front_cfg) {
+        return Some(ProxyResolution::Failed(
+            "链式代理的第一跳请选择固定代理，不能使用轮询".to_string(),
+        ));
+    }
+    let front_resolved = match resolve_account_proxy(Some(front_cfg)) {
+        Some(ProxyResolution::Resolved(resolved)) => resolved,
+        Some(ProxyResolution::Failed(err)) => {
+            return Some(ProxyResolution::Failed(format!("第一跳代理不可用：{err}")));
+        }
+        None => {
+            return Some(ProxyResolution::Failed("第一跳代理未解析出有效出口".to_string()));
+        }
+    };
+    let back_resolved = match resolve_back() {
+        Some(ProxyResolution::Resolved(resolved)) => resolved,
+        Some(ProxyResolution::Failed(err)) => {
+            return Some(ProxyResolution::Failed(format!("第二跳代理不可用：{err}")));
+        }
+        None => {
+            return Some(ProxyResolution::Failed(
+                "已配置第一跳代理，但缺少第二跳代理；未回退单跳".to_string(),
+            ));
+        }
+    };
+    match chain::chain_pair(&front_resolved, &back_resolved) {
+        Ok(chained) => Some(ProxyResolution::Resolved(chained)),
+        Err(err) => Some(ProxyResolution::Failed(err)),
+    }
+}
+
 /// 账号代理的展示描述（公开形态，不带单独字段的密码 —— 与 Node 版一致，
 /// 密码只在 config 里原样带回）。
 ///
@@ -598,6 +648,12 @@ pub fn resolve_account_proxy_rotating(
 /// 轮询档单独一支（见下）：它的「当前出口」是个随机进度的概念，展示要回答的是
 /// 「轮询了几条、都可用吗」，不能借用某一次解析的 label 冒充「当前出口」。
 pub fn describe_account_proxy(config: Option<&Value>) -> Value {
+    describe_account_proxy_for(config, None)
+}
+
+/// 带账号身份的展示描述：轮询档的「主用 / 备用」按该账号自己的游标起点算，
+/// 于是多个账号的主用节点自然错开（见 `proxy_rotate::peek_for`）。
+pub fn describe_account_proxy_for(config: Option<&Value>, key: Option<&str>) -> Value {
     let Some(config) = config.filter(|value| !value.is_null()) else {
         return Value::Null;
     };
@@ -610,7 +666,7 @@ pub fn describe_account_proxy(config: Option<&Value>) -> Value {
         });
     }
     if is_rotate_config(config) {
-        return describe_rotate_proxy(config);
+        return describe_rotate_proxy(config, key);
     }
     let Some(resolution) = resolve_account_proxy(Some(config)) else {
         return Value::Null;
@@ -654,8 +710,15 @@ pub fn describe_account_proxy(config: Option<&Value>) -> Value {
 /// `label` 是账号列表代理格与弹窗直接显示的文案；`error` 只在**一条候选都用
 /// 不了**时给出 —— 那时转发会回退直连，账号列表按既有口径标红提示
 /// （与单条引用档「代理不可用」同一形制）。
-fn describe_rotate_proxy(config: &Value) -> Value {
+fn describe_rotate_proxy(config: &Value, key: Option<&str>) -> Value {
     let summary = crate::server::core::proxy_rotate::summary(config);
+    // 主用 / 备用只是读数：不推进游标、不发网络（真取用仍走 `proxy_rotate::next`）。
+    // 起点按账号错开，冷却中的候选排在轮转顺序之后。
+    let peek = crate::server::core::proxy_rotate::peek_for(config, key);
+    let node = |pair: Option<(String, String)>| match pair {
+        Some((id, name)) => json!({ "id": id, "name": name }),
+        None => Value::Null,
+    };
     let label = if summary.all {
         format!("轮询全部代理（{} 个出口）", summary.total)
     } else {
@@ -670,6 +733,106 @@ fn describe_rotate_proxy(config: &Value) -> Value {
             "all": summary.all,
             "total": summary.total,
             "usable": summary.usable,
+            "current": node(peek.current),
+            "standby": node(peek.standby),
+            "cooled": crate::server::core::proxy_rotate::cooled_count(),
         },
     })
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn route_rejects_rotate_front_and_missing_second_hop() {
+        let rotate = json!({ "source": "rotate", "all": true });
+        let custom = json!({ "source": "custom", "protocol": "http", "host": "127.0.0.1", "port": 18080 });
+        let res = resolve_account_route(Some(&custom), Some(&rotate), None);
+        assert!(res.and_then(|r| r.error().map(str::to_string)).is_some_and(|e| e.contains("第一跳")));
+
+        let res_missing = resolve_account_route(None, Some(&custom), None);
+        assert!(res_missing.and_then(|r| r.error().map(str::to_string)).is_some_and(|e| e.contains("缺少第二跳")));
+
+        let res_same = resolve_account_route(Some(&custom), Some(&custom), None);
+        assert!(res_same.and_then(|r| r.error().map(str::to_string)).is_some_and(|e| e.contains("同一个地址和端口")));
+    }
+
+    #[tokio::test]
+    async fn route_chains_two_http_connect_hops_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Target HTTP server
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = target_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nTWO_HOP_!").await;
+            }
+        });
+
+        // Minimal HTTP CONNECT proxy spawner that records hop count
+        async fn spawn_connect_proxy(hits: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut client, _)) = listener.accept().await {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let mut b = [0u8; 1];
+                        if client.read_exact(&mut b).await.is_err() { return; }
+                        req.push(b[0]);
+                    }
+                    let line = String::from_utf8_lossy(&req);
+                    let dest = line.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(&dest).await {
+                        let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                }
+            });
+            port
+        }
+
+        let hop1_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hop2_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hop1_port = spawn_connect_proxy(hop1_hits.clone()).await;
+        let hop2_port = spawn_connect_proxy(hop2_hits.clone()).await;
+
+        let front = json!({ "source": "custom", "protocol": "http", "host": "127.0.0.1", "port": hop1_port });
+        let back = json!({ "source": "custom", "protocol": "http", "host": "127.0.0.1", "port": hop2_port });
+        let resolved = match resolve_account_route(Some(&back), Some(&front), None) {
+            Some(ProxyResolution::Resolved(proxy)) => proxy,
+            other => panic!("expected resolved chained proxy, got {other:?}"),
+        };
+        assert_eq!(resolved.source, "chain");
+        assert!(resolved.label.contains('→'));
+
+        let proxy_url = format!(
+            "http://{}:{}@{}:{}",
+            resolved.username,
+            resolved.password,
+            resolved.host,
+            resolved.port.unwrap()
+        );
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+            .build()
+            .unwrap();
+        let body = client
+            .get(format!("http://127.0.0.1:{target_port}/ping"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "TWO_HOP_!");
+        assert_eq!(hop1_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hop2_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

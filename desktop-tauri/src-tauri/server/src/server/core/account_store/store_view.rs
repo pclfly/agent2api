@@ -25,7 +25,7 @@ use crate::server::core::account_store::store::{forwards_requests, AccountStore}
 use crate::server::core::account_store::store_util::{js_truthy, max_concurrent_public_for, value_or, value_or_nullish};
 use crate::server::core::custom_providers;
 use crate::server::core::endpoints::{resolve_edition, EditionInfo};
-use crate::server::core::proxies::describe_account_proxy;
+use crate::server::core::proxies::{describe_account_proxy, describe_account_proxy_for};
 use super::usage_settings::usage_query_public;
 
 /// 这条账号所属的家，此刻是否出现在管理界面上。
@@ -159,7 +159,10 @@ impl AccountStore {
         public.insert("updatedAt".to_string(), Value::from(record.updated_at()));
         public.insert(
             "proxy".to_string(),
-            describe_account_proxy(Some(&value_or(fields.get("proxy"), Value::Null))),
+            describe_account_proxy_for(
+                Some(&value_or(fields.get("proxy"), Value::Null)),
+                Some(record.id()),
+            ),
         );
         // Node 是 `record.rateLimits || {}`：任何真值都原样透出
         // （手工写成数组/字符串时也照透，前端按对象读会得到 undefined，
@@ -242,23 +245,24 @@ impl AccountStore {
         let state = self.read_state();
         let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for record in &state.accounts {
-            let proxy = record.proxy();
-            // 原始形态优先；带 `config` 包装的（老版本落库的展示形态）取里层
-            let config = proxy
-                .get("config")
-                .filter(|value| value.is_object())
-                .unwrap_or(&proxy);
-            if config.get("source").and_then(Value::as_str) == Some("pool") {
-                if let Some(id) = config
-                    .get("proxyId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                {
-                    ids.insert(id.to_string());
+            for proxy in [record.proxy(), record.front_proxy()] {
+                // 原始形态优先；带 `config` 包装的（老版本落库的展示形态）取里层
+                let config = proxy
+                    .get("config")
+                    .filter(|value| value.is_object())
+                    .unwrap_or(&proxy);
+                if config.get("source").and_then(Value::as_str) == Some("pool") {
+                    if let Some(id) = config
+                        .get("proxyId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        ids.insert(id.to_string());
+                    }
                 }
-            }
-            if crate::server::core::proxies::is_rotate_config(config) {
-                ids.extend(crate::server::core::proxy_rotate::candidate_ids(config));
+                if crate::server::core::proxies::is_rotate_config(config) {
+                    ids.extend(crate::server::core::proxy_rotate::candidate_ids(config));
+                }
             }
         }
         ids
@@ -611,6 +615,11 @@ impl AccountStore {
                     "allowRouteSkip".to_string(),
                     Value::Bool(record.get("allowRouteSkip").and_then(Value::as_bool).unwrap_or(true)),
                 );
+                let front_proxy = record.front_proxy();
+                fields.insert(
+                    "frontProxy".to_string(),
+                    describe_account_proxy_for(Some(&front_proxy), Some(record.id())),
+                );
                 // 用户显式设置过备注名（update_account 真正改到 name 时打的标，
                 // 见 apply_patch）。恒为布尔而不是缺键：界面据此决定「备注名赢过
                 // 邮箱 / 昵称等默认口径」还是「维持原展示行为」，两种形态都不必
@@ -813,7 +822,7 @@ impl AccountStore {
         public.insert("enabled".to_string(), Value::Bool(record.enabled()));
         public.insert("addedAt".to_string(), Value::from(record.added_at()));
         public.insert("updatedAt".to_string(), Value::from(record.updated_at()));
-        public.insert("proxy".to_string(), describe_account_proxy(Some(&record.proxy())));
+        public.insert("proxy".to_string(), describe_account_proxy_for(Some(&record.proxy()), Some(record.id())));
         // 「可用」= 凭证完整（与各家同一语义，见 `accounts-shared` 的 available 说明）。
         // 自定义账号这一项以前恒 true，于是「没填 Key 也没勾无需鉴权」的账号照样出现在
         // 「模型来源」下拉里（界面按 `available !== false` 过滤，见 models-fetch-modal）

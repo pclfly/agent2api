@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  Invalid, Unsupported, analyze, checkUrl, emit, main, publicResult, sidecarNodes, verifyArtifact,
+  Invalid, Unsupported, analyze, checkUrl, clashYaml, emit, main, publicResult, sidecarNodes, verifyArtifact,
 } from '../sync.mjs';
 
 const YAML = `mixed-port: 7890
@@ -25,9 +25,14 @@ proxies:
     port: 443
     cipher: aes-256-gcm
     password: secret
-  - name: unsupported
+  - name: hy2
     type: hysteria2
     server: 8.8.8.8
+    port: 443
+    password: hy2-secret
+  - name: unsupported
+    type: tuic
+    server: 8.8.4.4
     port: 443
 proxy-groups:
   - name: auto
@@ -46,14 +51,66 @@ test('parses plain and base64 node lists', () => {
 
 test('parses Clash proxies, skips unsupported types', () => {
   const [result] = analyze(Buffer.from(YAML));
-  assert.deepEqual(result.counts, { parsed: 3, skipped: 1, duplicates: 0 });
-  assert.deepEqual(result.nodes.map((node) => node.scheme), ['http', 'socks5', 'ss']);
+  assert.deepEqual(result.counts, { parsed: 4, skipped: 1, duplicates: 0 });
+  assert.deepEqual(result.nodes.map((node) => node.scheme), ['http', 'hysteria2', 'socks5', 'ss']);
   assert.equal(result.nodes[0].name, '香港 01');
+});
+
+test('parses anytls and hysteria2 links (hy2 alias included)', () => {
+  const list = [
+    'anytls://secret@any.example:8443?sni=any.example&insecure=1#anytls-1',
+    'hysteria2://hy2pass@hy2.example:443?sni=hy2.example#hy2-1',
+    'hy2://hy2pass2@hy2.example:8443#hy2-2',
+  ].join('\n');
+  const [result] = analyze(Buffer.from(list));
+  assert.deepEqual(result.counts, { parsed: 3, skipped: 0, duplicates: 0 });
+  assert.deepEqual(result.nodes.map((node) => node.scheme), ['anytls', 'hysteria2', 'hysteria2']);
+  // 凭据不进公开清单（只有哈希）
+  const publicNodes = publicResult(result).nodes;
+  assert.ok(publicNodes.every((node) => JSON.stringify(node).includes('credentialSha256')));
+  assert.ok(!JSON.stringify(publicNodes).includes('hy2pass'));
 });
 
 test('parses base64-wrapped Clash YAML', () => {
   const [result] = analyze(Buffer.from(Buffer.from(YAML).toString('base64')));
-  assert.equal(result.counts.parsed, 3);
+  assert.equal(result.counts.parsed, 4);
+});
+
+test('URI subscriptions convert into a Clash proxies file for the kernel', () => {
+  const list = [
+    'ss://YWVzLTI1Ni1nY206c2VjcmV0@ss.example.com:8388#ss-1',
+    'vless://uuid-1@vl.example.com:443?security=reality&pbk=pubkey&sid=abcd&fp=chrome&sni=front.example.com&flow=xtls-rprx-vision&type=tcp#vl-1',
+    'anytls://at-pass@any.example.com:8443?sni=any.example.com&insecure=1&alpn=h2,http/1.1#anytls-1',
+    'hysteria2://hy2-pass@hy2.example.com:443?sni=hy2.example.com&obfs=salamander&obfs-password=ob&up=30&down=200#hy2-1',
+    'trojan://tj-pass@tj.example.com:443?sni=tj.example.com&type=ws&path=%2Fws&host=cdn.example.com#tj-1',
+  ].join('\n');
+  const [result] = analyze(Buffer.from(list));
+  assert.equal(result.counts.parsed, 5);
+  const yaml = clashYaml(result);
+  assert.ok(yaml.startsWith('proxies:'));
+  for (const type of ['ss', 'vless', 'anytls', 'hysteria2', 'trojan']) {
+    assert.ok(yaml.includes(`type: "${type}"`), `${type} 应出现在转换结果里`);
+  }
+  assert.ok(yaml.includes('public-key: "pubkey"'));
+  assert.ok(yaml.includes('short-id: "abcd"'));
+  assert.ok(yaml.includes('obfs-password: "ob"'));
+  assert.ok(yaml.includes('network: "ws"'));
+  // 凭据只落在配置里（内核要用），公开清单仍只有哈希
+  const publicText = JSON.stringify(publicResult(result));
+  for (const secret of ['hy2-pass', 'at-pass', 'tj-pass', 'uuid-1']) {
+    assert.ok(!publicText.includes(secret), `${secret} 不应出现在公开清单`);
+  }
+});
+
+test('emit writes clash.yaml next to the inventory', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'sub-emit-'));
+  const list = 'anytls://pw@a.example.com:8443?sni=a.example.com#n1\n';
+  const [result, lines] = analyze(Buffer.from(list));
+  emit(result, dir, lines, false);
+  const yaml = readFileSync(path.join(dir, 'clash.yaml'), 'utf8');
+  assert.ok(yaml.includes('proxies:'));
+  assert.ok(yaml.includes('type: "anytls"'));
+  assert.ok(yaml.includes('"a.example.com"'));
 });
 
 test('rejects empty proxies and unknown bodies', () => {
@@ -72,6 +129,11 @@ test('requires https unless loopback http is explicitly allowed', () => {
   assert.throws(() => checkUrl('http://example.com/sub', ['example.com'], false), Unsupported);
   checkUrl('http://127.0.0.1:8080/sub', ['127.0.0.1'], true);
   assert.throws(() => checkUrl('https://u:p@example.com/sub', ['example.com'], false), Invalid);
+  // 查询串与片段照常保留：机场订阅链接就长这样
+  assert.equal(
+    checkUrl('https://sub.example.com/sub?token=abc&flag=clash#x', ['example.com'], false),
+    'https://sub.example.com/sub?token=abc&flag=clash#x',
+  );
 });
 
 test('emit writes redacted inventory and credential sidecar', () => {

@@ -171,6 +171,18 @@ pub(super) fn normalize_imported(
     } else if before.is_none() {
         record.insert("proxy".to_string(), Value::Null);
     }
+    if item.contains_key("frontProxy") {
+        let normalized = crate::server::core::proxies::normalize_account_proxy(
+            item.get("frontProxy").unwrap_or(&Value::Null),
+        )
+        .map_err(|error| error.message)?
+        .unwrap_or(Value::Null);
+        if normalized.is_null() || normalized.get("source").and_then(Value::as_str) == Some("direct") {
+            record.remove("frontProxy");
+        } else {
+            record.insert("frontProxy".to_string(), normalized);
+        }
+    }
 
     // 判据是「workbuddy 系」而不是单个 id：国内版与国际版共用同一套账号 schema
     // （uid 身份 + edition/endpoint/prefixPath/platform），写成单 id 会让国际版

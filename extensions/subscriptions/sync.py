@@ -413,8 +413,9 @@ def check_url(url, allow_hosts, allow_local_http):
         port = parts.port
     except ValueError:
         raise Invalid('订阅地址不是合法 URL。')
-    if parts.username or parts.password or parts.query or parts.fragment:
-        raise Invalid('订阅地址不得内嵌凭据、查询串或片段。')
+    # 允许查询串与片段：机场订阅链接普遍带 ?token=…；只拒 user:pass@ 内嵌凭据
+    if parts.username or parts.password:
+        raise Invalid('订阅地址不得内嵌账号密码（不要在地址里写 user:pass@）。')
     host = (parts.hostname or '').lower()
     if parts.scheme == 'https':
         pass

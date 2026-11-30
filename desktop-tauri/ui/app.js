@@ -139,7 +139,7 @@ function applyZoom(percent) {
 // ─── 页面导航 ────────────────────────────────
 
 const PAGE_KEY = 'workbuddy-desktop-page';
-const PAGES = ['assistant', 'overview', 'accounts', 'checkin', 'routing', 'gateway', 'agent', 'tools', 'proxies', 'subscriptions', 'keys', 'docs', 'logs', 'scheduled', 'tasks', 'requests', 'plugins', 'settings'];
+const PAGES = ['assistant', 'overview', 'accounts', 'checkin', 'routing', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs', 'logs', 'scheduled', 'tasks', 'requests', 'plugins', 'settings'];
 /** 页签中文名：顶栏面包屑用。overview 的用户可见名是「报表」、gateway 的是「模型管理」
  *  （内部标识保持不变：localStorage 记忆、showPage 与 CSS 的 [data-page] 选择器都依赖它）
  *
@@ -154,7 +154,6 @@ const PAGE_LABELS = {
   agent: wbI18n.t('Agent 配置'),
   tools: wbI18n.t('MCP & Skills'),
   proxies: wbI18n.t('网络代理'),
-  subscriptions: wbI18n.t('订阅管理'),
   keys: wbI18n.t('网关 Key'),
   docs: wbI18n.t('文档'),
   logs: wbI18n.t('日志'),
@@ -557,9 +556,6 @@ function showPage(name, { persist = true, checkUpdate = false } = {}) {
   if (page === 'requests') {
     clearRequestsBadge();
     window.wbRequestsPanel?.load?.();
-  }
-  if (page === 'subscriptions') {
-    window.wbSubscriptionsPage?.activate?.();
   }
   if (page === 'scheduled') {
     window.wbScheduledPage?.load?.();

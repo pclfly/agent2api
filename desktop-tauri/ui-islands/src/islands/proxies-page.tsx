@@ -10,9 +10,8 @@ import {
   TableHead, TableHeader, TableRow, cn,
 } from '@ui'
 import { poolItemAddress } from './accounts-shared'
-import {
-  batchTest, canRemoveItem, clearSelection, durationText, executeBatchRemove,
-  executeRemoveItem, formatTime, getSnapshot, isPicked, items, loadPanel,
+import { batchTest, canRemoveItem, clearRotateCooldowns, clearSelection, durationText, executeBatchRemove,
+  executeRemoveItem, formatTime, getSnapshot, hiddenSubscriptionCount, isPicked, items, loadPanel,
   prepareBatchRemove, setAllPicked, subscribe, syncClash, testItem, toggleItem,
   togglePick, wb, type ProxyPoolItem,
 } from './proxies-state'
@@ -23,6 +22,7 @@ import { t } from '../i18n'
 import { proxyServiceLabels } from '../../../ui-shared/proxy-usage'
 import { shouldShowProxyRetirement } from '../../../ui-shared/proxy-retirement'
 import { ProxyRetirementDialog } from '../../../ui-shared/proxy-retirement-dialog'
+import SubscriptionPoolPanel from './subscriptions-page'
 
 let noticeRevision = 0
 const noticeListeners = new Set<() => void>()
@@ -34,6 +34,9 @@ function enteredPage(): void {
 
 function ProxiesPage() {
   const snapshot = React.useSyncExternalStore(subscribe, getSnapshot)
+  const [tab, setTab] = React.useState<'exits' | 'subscriptions'>('exits')
+  // 订阅页签只挂一次：切回来时不重新拉一遍内核与节点列表（那个面板自己带刷新）
+  const [subscriptionsMounted, setSubscriptionsMounted] = React.useState(false)
   const notice = React.useSyncExternalStore(listener => {
     noticeListeners.add(listener)
     return () => { noticeListeners.delete(listener) }
@@ -51,12 +54,14 @@ function ProxiesPage() {
   const copyTimer = React.useRef<number | null>(null)
   const [, forceTick] = React.useReducer((tick: number) => tick + 1, 0)
   const rows = items()
+  const subscriptionCount = hiddenSubscriptionCount()
   const activeCount = rows.filter(item => item.enabled !== false && !item.resolveError).length
   const invalidCount = rows.filter(item => item.enabled !== false && Boolean(item.resolveError)).length
   const ready = snapshot.data !== null
   const selectedCount = snapshot.selected.size
   const progress = snapshot.batchProgress
-  const locked = snapshot.syncing || snapshot.batchBusy || snapshot.testing !== null || snapshot.pending.size > 0
+  const locked = snapshot.syncing || snapshot.batchBusy || snapshot.testing !== null
+    || snapshot.pending.size > 0 || snapshot.clearingCooldowns
   const columns = visibleColumns()
   const query = keyword.trim().toLowerCase()
   const shown = rows.filter(item => (protocol === 'all' || (item.resolved?.protocol || item.protocol) === protocol)
@@ -122,7 +127,12 @@ function ProxiesPage() {
                   <span className='opacity-45' aria-hidden='true'>·</span>
                   <span className='shrink-0 text-destructive'>{t('已失效')}</span>
                 </span>
-              : <span className='truncate'>{t('手动添加')}</span>}
+              : item.source === 'subscription'
+                ? <span className='inline-flex min-w-0 items-center gap-1' title={t('只读：在「订阅管理」页调整')}>
+                  <LockIcon />
+                  <span className='truncate'>{t('订阅节点')}</span>
+                </span>
+                : <span className='truncate'>{t('手动添加')}</span>}
             {item.nonDirect ? <>
               <span className='opacity-45' aria-hidden='true'>·</span>
               <span className='shrink-0' title={t('先经过系统代理，再连接到此代理')}>{t('非直连')}</span>
@@ -136,6 +146,11 @@ function ProxiesPage() {
       }
       case 'addr': {
         const address = poolItemAddress(item)
+        if (!address && item.source === 'subscription' && !item.port) {
+          return <div className='flex min-w-0 items-center gap-1.5'>
+            <span className='min-w-0 truncate text-xs leading-[1.5] text-muted-foreground'>{t('未监听（账号选中后自动开启）')}</span>
+          </div>
+        }
         if (!address && item.resolveError) {
           return <div className='flex min-w-0 items-center gap-1.5'>
             <span className='min-w-0 truncate text-xs leading-[1.5] text-destructive' title={item.resolveError}>
@@ -232,7 +247,7 @@ function ProxiesPage() {
         /* 「测试」压在最右边：整列右对齐，于是它永远贴着表格右缘 ——
            编辑 / 删除留在它左边，统一等高带框，默认清晰可辨 */
         return <div className='row-actions'>
-          {item.source !== 'clash' ? (
+          {item.source !== 'clash' && item.source !== 'subscription' ? (
             <Button size='icon-sm' variant='outline' className='size-7 rounded-sm' disabled={locked}
               title={t('编辑')} aria-label={t('编辑')} onClick={() => setModal({ item })}><EditIcon /></Button>
           ) : null}
@@ -250,6 +265,24 @@ function ProxiesPage() {
   }
 
   return <>
+    {/* 代理池与订阅源是同一件事的两层：入口、节点、启用/监听与测速都在本页，
+        不再单独占一个侧边栏页面（否则同一批节点会在两页各列一遍）。 */}
+    <div className='mb-3 flex flex-wrap items-center gap-2.5'>
+      <SegmentedControl<'exits' | 'subscriptions'>
+        className='w-[240px]' value={tab} aria-label={t('网络代理')}
+        options={[
+          { value: 'exits', label: t('代理池') },
+          { value: 'subscriptions', label: subscriptionCount ? t('订阅管理（{n}）', { n: subscriptionCount }) : t('订阅管理') },
+        ]}
+        onValueChange={value => {
+          setTab(value)
+          if (value === 'subscriptions') setSubscriptionsMounted(true)
+        }} />
+    </div>
+    {subscriptionsMounted ? <div className={tab === 'subscriptions' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+      <SubscriptionPoolPanel />
+    </div> : null}
+    {tab === 'subscriptions' ? null : <>
     <Card render={<section />} className='panel'>
       <CardHeader className='panel-head'>
         <h2>{t('代理列表')}</h2><Badge variant='secondary' shape='tag'>{rows.length}</Badge>
@@ -266,6 +299,9 @@ function ProxiesPage() {
             <SyncIcon spinning={snapshot.syncing} />{snapshot.syncing ? t('同步中…') : t('同步 EasyClash')}
           </Button>
           <span className='mx-0.5 hidden h-4 w-px bg-border min-[1024px]:block' aria-hidden='true' />
+          <Button variant='outline' disabled={locked} onClick={() => void clearRotateCooldowns()}>
+            {snapshot.clearingCooldowns ? t('清除中…') : t('清除轮询候选冷却')}
+          </Button>
           <Button variant='outline' disabled={locked} onClick={() => setSettingsOpen(true)}>
             <SlidersIcon />{t('测试设置')}
           </Button>
@@ -337,6 +373,7 @@ function ProxiesPage() {
         }
       }} /> : null}
     <ProxyRetirementDialog open={noticeOpen} onClose={() => setNoticeOpen(false)} t={t} />
+    </>}
   </>
 }
 

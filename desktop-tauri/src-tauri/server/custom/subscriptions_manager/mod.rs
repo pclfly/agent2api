@@ -14,8 +14,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::collections::HashSet;
 
+use axum::body::Bytes;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -196,71 +197,162 @@ impl Drop for Manager {
     }
 }
 
-/// 把 sidecar 里已分配端口的订阅节点注册进宿主代理池（manual 条目），
-/// 账号设置里的“已保存的代理”才能选到它们。
-pub async fn sync_pool() -> Response {
-    let Some((base, token)) = MANAGER.get().and_then(|entry| entry.as_ref()).and_then(|manager| manager.info()) else {
-        return (axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "ok": false, "error": "subscriptions_manager_unavailable" }))).into_response();
+fn sidecar_info() -> Option<(String, String)> {
+    MANAGER.get().and_then(|entry| entry.as_ref()).and_then(|manager| manager.info())
+}
+
+async fn sync_pool_inner(timeout_secs: u64) -> Result<(usize, usize, usize), (StatusCode, String)> {
+    let Some((base, token)) = sidecar_info() else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "subscriptions_manager_unavailable".to_string()));
     };
-    let client = match reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build() {
-        Ok(client) => client,
-        Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": error.to_string() }))).into_response(),
-    };
-    let pool: Value = match client.get(format!("{base}/api/pool"))
-        .bearer_auth(&token).send().await
-        .and_then(|response| response.error_for_status())
-    {
-        Ok(response) => match response.json().await {
-            Ok(value) => value,
-            Err(error) => return (axum::http::StatusCode::BAD_GATEWAY,
-                Json(json!({ "ok": false, "error": error.to_string() }))).into_response(),
-        },
-        Err(error) => return (axum::http::StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": error.to_string() }))).into_response(),
-    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let response = client
+        .get(format!("{base}/api/pool"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .and_then(|res| res.error_for_status())
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let pool: Value = response
+        .json()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let rows = pool.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
-    let existing = crate::server::core::proxy_pool::list();
-    let mut keep = HashSet::new();
-    let mut added = 0usize;
-    let mut updated = 0usize;
-    for row in rows {
-        let Some(port) = row.get("port").and_then(Value::as_u64) else { continue };
-        if port == 0 || port > 65535 { continue; }
-        let node = row.get("name").and_then(Value::as_str).unwrap_or("");
-        let sub_name = row.get("subName").and_then(Value::as_str).unwrap_or("");
-        let name = format!("订阅·{sub_name}·{node}");
-        keep.insert(name.clone());
-        let found = existing.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(name.as_str()));
-        let payload = json!({
-            "name": name,
-            "protocol": "http",
-            "host": "127.0.0.1",
+    crate::server::core::proxy_pool::sync_subscription_items(&rows)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))
+}
+
+/// 静默把 sidecar 全部订阅节点同步进宿主代理池，供 `GET /api/proxies/pool` 调用。
+pub async fn sync_pool_quiet() {
+    let _ = sync_pool_inner(3).await;
+}
+
+/// 把 sidecar 里的全部订阅节点（含未监听节点）镜像进宿主代理池。
+pub async fn sync_pool() -> Response {
+    match sync_pool_inner(10).await {
+        Ok((added, updated, removed)) => Json(json!({
+            "ok": true,
+            "added": added,
+            "updated": updated,
+            "removed": removed,
+        })).into_response(),
+        Err((status, error)) => (status, Json(json!({ "ok": false, "error": error }))).into_response(),
+    }
+}
+
+async fn ensure_listen_node(sub_id: &str, name: &str) -> Result<(u16, bool), String> {
+    let Some((base, token)) = sidecar_info() else {
+        return Err("订阅管理服务不可用，请重启服务或检查 Node.js".to_string());
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(format!("{base}/api/pool/ensure-listen"))
+        .bearer_auth(&token)
+        .json(&json!({ "subId": sub_id, "name": name }))
+        .send()
+        .await
+        .map_err(|error| format!("开启节点监听失败: {error}"))?;
+    let status = response.status();
+    let payload: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("解析监听响应失败: {error}"))?;
+    if !status.is_success() || !payload.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let message = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("开启节点监听失败");
+        return Err(message.to_string());
+    }
+    let port = payload
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "内核未返回有效监听端口".to_string())?;
+    let already = payload.get("alreadyListening").and_then(Value::as_bool).unwrap_or(false);
+    let _ = sync_pool_inner(10).await;
+    Ok((port, already))
+}
+
+/// 若给定 `proxyId` 指向一个未开启监听的订阅节点，自动开启监听并同步端口回宿主池。
+pub async fn ensure_listen_for_proxy(proxy_id: &str) -> Result<Option<(u16, bool)>, String> {
+    let mut found = crate::server::core::proxy_pool::find_subscription_ref(proxy_id);
+    if found.is_none() {
+        let _ = sync_pool_inner(3).await;
+        found = crate::server::core::proxy_pool::find_subscription_ref(proxy_id);
+    }
+    let Some((sub_id, node_name, _port)) = found else {
+        return Ok(None);
+    };
+    ensure_listen_node(&sub_id, &node_name).await.map(Some)
+}
+
+/// 从账号 `proxy` 字段中识别 `{ source: "pool", proxyId }` 并按需开启订阅监听。
+pub async fn ensure_listen_for_proxy_value(proxy: Option<&Value>) -> Result<Option<(u16, bool)>, String> {
+    let Some(object) = proxy.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if object.get("source").and_then(Value::as_str) != Some("pool") {
+        return Ok(None);
+    }
+    let Some(proxy_id) = object.get("proxyId").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    ensure_listen_for_proxy(proxy_id.trim()).await
+}
+
+/// `POST /api/subscriptions/ensure-listen`：按 `proxyId` 或 `{ subId, name }` 按需开启节点监听。
+pub async fn ensure_listen(body: Bytes) -> Response {
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "请求体不是有效 JSON" })),
+            )
+                .into_response();
+        }
+    };
+    let result = if let Some(proxy_id) = payload.get("proxyId").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        match ensure_listen_for_proxy(proxy_id.trim()).await {
+            Ok(Some(res)) => Ok(res),
+            Ok(None) => return Json(json!({ "ok": true, "subscription": false })).into_response(),
+            Err(error) => Err(error),
+        }
+    } else {
+        let sub_id = payload.get("subId").and_then(Value::as_str).unwrap_or("").trim();
+        let name = payload.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if sub_id.is_empty() || name.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "请提供 proxyId 或 subId 与 name" })),
+            )
+                .into_response();
+        }
+        ensure_listen_node(sub_id, name).await
+    };
+    match result {
+        Ok((port, already)) => Json(json!({
+            "ok": true,
+            "subscription": true,
             "port": port,
-            "username": "",
-            "password": "",
-            "enabled": true,
-        });
-        if let Some(item) = found {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            if !id.is_empty() {
-                let mut body = payload.clone();
-                body["id"] = Value::String(id);
-                if crate::server::core::proxy_pool::update(&body).is_ok() { updated += 1; }
-            }
-        } else if crate::server::core::proxy_pool::create(&payload).is_ok() {
-            added += 1;
-        }
+            "alreadyListening": already,
+            "items": crate::server::core::proxy_pool::list(),
+        }))
+        .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
     }
-    // 清掉已经不存在/端口被收回的订阅条目（只处理带固定前缀的自动条目）。
-    let mut removed = 0usize;
-    for item in existing {
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        if !name.starts_with("订阅·") || keep.contains(name) { continue; }
-        if let Some(id) = item.get("id").and_then(Value::as_str) {
-            if crate::server::core::proxy_pool::remove(id).is_ok() { removed += 1; }
-        }
-    }
-    Json(json!({ "ok": true, "added": added, "updated": updated, "removed": removed })).into_response()
 }

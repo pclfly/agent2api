@@ -99,8 +99,20 @@ impl AccountStore {
 
 pub(crate) fn refresh_public_account(account: &Value) -> Value {
     let mut value = account.clone();
+    // 轮询档的「主用 / 备用」按账号自己的游标起点算：不传 id 的话每条账号
+    // 都会显示同一对节点（账号错开正是靠这一个参数）。
+    let key = account.get("id").and_then(Value::as_str);
     if let Some(proxy) = account.get("proxy") {
-        value["proxy"] = crate::server::core::proxies::describe_account_proxy(Some(proxy.get("config").unwrap_or(proxy)));
+        value["proxy"] = crate::server::core::proxies::describe_account_proxy_for(
+            Some(proxy.get("config").unwrap_or(proxy)),
+            key,
+        );
+    }
+    if let Some(front) = account.get("frontProxy") {
+        value["frontProxy"] = crate::server::core::proxies::describe_account_proxy_for(
+            Some(front.get("config").unwrap_or(front)),
+            key,
+        );
     }
     value
 }

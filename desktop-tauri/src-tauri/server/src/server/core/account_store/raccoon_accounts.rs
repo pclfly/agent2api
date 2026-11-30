@@ -187,9 +187,10 @@ impl AccountStore {
     ///
     /// `tokenExpiresAt` 兼容旧数据直接搬过来的 `tokenExpiresAt` 键名。
     pub fn to_raccoon_public_account(&self, record: &StoredAccount) -> Value {
-        let proxy = crate::server::core::proxies::describe_account_proxy(Some(
-            &record.proxy(),
-        ));
+        let proxy = crate::server::core::proxies::describe_account_proxy_for(
+            Some(&record.proxy()),
+            Some(record.id()),
+        );
         let stored_tail = record
             .get("tokenTail")
             .and_then(Value::as_str)

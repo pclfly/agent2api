@@ -43,7 +43,7 @@ use crate::server::core::account_store::state::{
 use crate::server::core::endpoints::resolve_edition;
 use crate::server::core::providers::DEFAULT_PROVIDER_ID;
 use crate::server::core::proxies::{
-    resolve_account_proxy, resolve_account_proxy_rotating, ProxyResolution, ResolvedProxy,
+    resolve_account_proxy, ProxyResolution, ResolvedProxy,
 };
 use crate::server::db::Db;
 
@@ -527,7 +527,11 @@ impl AccountStore {
             .map(|region| region.edition())
             .unwrap_or_else(|| resolve_edition(None)),
         };
-        let resolution = resolve_account_proxy(Some(&record.proxy()));
+        let resolution = crate::server::core::proxies::resolve_account_route(
+            Some(&record.proxy()),
+            Some(&record.front_proxy()),
+            None,
+        );
         let (proxy, proxy_error) = split_resolution(resolution);
         let proxy_error_value = proxy_error
             .clone()
@@ -661,7 +665,11 @@ impl AccountStore {
         let edition = resolve_edition(record.edition().as_deref());
         // 轮询档取**下一个**出口（游标属于「这条账号的出网进度」）：凭证读数是
         // 一次真实的出网准备，与展示口径分开，见 `resolve_account_proxy_rotating`。
-        let resolution = resolve_account_proxy_rotating(Some(&record.proxy()), record.id());
+        let resolution = crate::server::core::proxies::resolve_account_route(
+            Some(&record.proxy()),
+            Some(&record.front_proxy()),
+            Some(record.id()),
+        );
         let (proxy, proxy_error) = split_resolution(resolution);
         Some(CredentialsById {
             id: record.id().to_string(),
@@ -690,7 +698,11 @@ impl AccountStore {
         if !record.has_credentials() {
             return None;
         }
-        let resolution = resolve_account_proxy_rotating(Some(&record.proxy()), record.id());
+        let resolution = crate::server::core::proxies::resolve_account_route(
+            Some(&record.proxy()),
+            Some(&record.front_proxy()),
+            Some(record.id()),
+        );
         let (proxy, proxy_error) = split_resolution(resolution);
         Some(SessionById {
             id: record.id().to_string(),
@@ -698,6 +710,16 @@ impl AccountStore {
             proxy,
             proxy_error,
         })
+    }
+
+    /// 账号的原始出网配置：`(proxy, frontProxy)`（都可能是 `Value::Null`）。
+    ///
+    /// 给「需要自己拿主意怎么解析」的调用方用 —— 目前是管理动作（余额/积分查询、
+    /// 签到、刷新凭证、目录刷新）：它们要按**静态**口径解析（不推进轮询游标），
+    /// 而 `get_credentials_by_id` 那条是按转发口径取的（会推进游标）。
+    pub fn account_route_config(&self, id: &str) -> Option<(Value, Value)> {
+        let record = self.read_record(id)?;
+        Some((record.proxy(), record.front_proxy()))
     }
 
     /// 轮询档的**下一个**出口（不带会话、只按配置取一条）。
@@ -716,9 +738,41 @@ impl AccountStore {
         if !crate::server::core::proxies::is_rotate_config(&config) {
             return Ok(None);
         }
-        crate::server::core::proxy_rotate::next(&config, record.id())
-            .map(Some)
-            .map_err(|reason| reason)
+        self.take_rotate_proxy(&record, &config)
+    }
+
+    /// 429 原地换出口前先**冷却上一次用过的那条候选**，再取下一条。
+    ///
+    /// 与 `next_rotate_proxy` 分开是为了把「失败归因」留在这一层：只有真正的
+    /// 换出口重试才该让旧候选进冷却，单纯多取一次（展示 / 预取）不该罚它。
+    pub fn retry_rotate_proxy(&self, id: &str) -> Result<Option<ResolvedProxy>, String> {
+        let Some(record) = self.read_record(id) else {
+            return Ok(None);
+        };
+        let config = record.proxy();
+        if !crate::server::core::proxies::is_rotate_config(&config) {
+            return Ok(None);
+        }
+        crate::server::core::proxy_rotate::cool_last(record.id());
+        self.take_rotate_proxy(&record, &config)
+    }
+
+    fn take_rotate_proxy(
+        &self,
+        record: &crate::server::core::account_store::state::StoredAccount,
+        config: &Value,
+    ) -> Result<Option<ResolvedProxy>, String> {
+        let next = crate::server::core::proxy_rotate::next(config, record.id())?;
+        let front = record.front_proxy();
+        if !front.is_null() && front.get("source").and_then(Value::as_str) != Some("direct") {
+            let front_resolved = match resolve_account_proxy(Some(&front)) {
+                Some(ProxyResolution::Resolved(resolved)) => resolved,
+                Some(ProxyResolution::Failed(err)) => return Err(format!("第一跳代理不可用：{err}")),
+                None => return Err("第一跳代理未解析出有效出口".to_string()),
+            };
+            return crate::server::core::proxies::chain::chain_pair(&front_resolved, &next).map(Some);
+        }
+        Ok(Some(next))
     }
 }
 

@@ -168,9 +168,9 @@ pub const CLIENT_EMULATION_OPENCODE: &str = "opencode";
 ///
 /// 上游**自家**有没有余额接口、怎么查，各家写法完全不同（金额型 / 百分比窗口
 /// / 账号密码换 JWT / 控制台令牌 / API Key 签名），因此这条事实必须跟着记录走，
-/// 不能按 baseUrl 猜。七个取值的实现见 `providers::custom::balance`
-/// （移植来源：OmniProxy 的六种 `BalanceScheme`，取值逐字相同，便于两仓对照；
-/// 国际站 `zhipu_zai` 是本项目自研补充）。
+/// 不能按 baseUrl 猜。八个取值的实现见 `providers::custom::balance`
+/// （其中六种移植自 OmniProxy 的 `BalanceScheme`，取值逐字相同，便于两仓对照；
+/// 国际站 `zhipu_zai` 与 OpenRouter 是本项目自研补充）。
 ///
 /// ── 谁写这个键 ──────────────────────────────────────────────
 /// **预置 API 卡片**（`ui/preset-providers.js` 的 `balance.scheme`）：用户从
@@ -181,7 +181,8 @@ pub const CLIENT_EMULATION_OPENCODE: &str = "opencode";
 /// ── 为什么读侧还要按 baseUrl 兜底识别 ────────────────────────
 /// 这个键是本轮新加的：存量记录（同一次升级前从预置卡建的）没有它，而它们的
 /// baseUrl 恰好是官方固定域名的那几家（DeepSeek / OpenCode Go / 智谱 /
-/// 商汤）**可以可靠认出**，于是读侧按域名补一次，让它们升级后直接能用。
+/// 商汤 / OpenRouter）**可以可靠认出**，于是读侧按域名补一次，让它们升级后
+/// 直接能用。
 /// 自建上游（sub2api / NewAPI 的域名千奇百怪）没有兜底，必须重建一次或手改
 /// 记录 —— 这两个方案的凭证本来就要用户自己填，多填一次不算门槛。
 pub const BALANCE_SCHEME_SUB2API: &str = "sub2api";
@@ -195,6 +196,9 @@ pub const BALANCE_SCHEME_ZHIPU: &str = "zhipu";
 /// `zhipu` 的一个参数 —— 方案决定「打哪里、用什么凭证」，凭证差异大到
 /// 界面的「查询设置」字段表都不一样（国内站要控制台令牌，国际站不用填）。
 pub const BALANCE_SCHEME_ZHIPU_ZAI: &str = "zhipu_zai";
+/// OpenRouter：Key 额度（`/key`）用账号 API Key 即可读；账户额度（`/credits`，
+/// 所有 Key 共用）需要**可选**的 Management Key。两者都读到取较小值。币种美元。
+pub const BALANCE_SCHEME_OPENROUTER: &str = "openrouter";
 
 /// 全部合法方案（校验与读侧归一共用；顺序不影响行为）
 pub const BALANCE_SCHEMES: &[&str] = &[
@@ -205,6 +209,7 @@ pub const BALANCE_SCHEMES: &[&str] = &[
     BALANCE_SCHEME_SENSENOVA,
     BALANCE_SCHEME_ZHIPU,
     BALANCE_SCHEME_ZHIPU_ZAI,
+    BALANCE_SCHEME_OPENROUTER,
 ];
 
 /// 拉取上游模型清单的总超时（毫秒）。清单接口是一次性的管理动作，
@@ -310,7 +315,7 @@ fn item_of(object: &Map<String, Value>) -> Value {
     item
 }
 
-/// 读侧归一：余额查询方案。优先用记录里的键（只认七个合法值），
+/// 读侧归一：余额查询方案。优先用记录里的键（只认八个合法值），
 /// 缺键 / 值和 baseUrl 一样都是坏值时按 [`infer_balance_scheme`] 兜底。
 ///
 /// 认不出的值按「无方案」处理而不是报错：读取路径的职责是「能显示、能使用」，
@@ -381,6 +386,11 @@ fn infer_balance_scheme(base_url: &str) -> Option<&'static str> {
     }
     if matches("sensenova.cn") {
         return Some(BALANCE_SCHEME_SENSENOVA);
+    }
+    // OpenRouter 的余额接口在推理前缀 `/api/v1` 之下：`/credits` 是账户级
+    // 共享额度，`/key` 是当前 Key 的限额。两处都认官方域，代理域名认不出。
+    if matches("openrouter.ai") {
+        return Some(BALANCE_SCHEME_OPENROUTER);
     }
     None
 }
@@ -1600,7 +1610,7 @@ fn validate_client_emulation(value: Option<&Value>) -> Result<String, String> {
     ))
 }
 
-/// 余额查询方案：空 = 这一家不查余额（手工新建的家）；非空必须是六个合法值
+/// 余额查询方案：空 = 这一家不查余额（手工新建的家）；非空必须是八个合法值
 /// 之一（见 [`BALANCE_SCHEMES`]）。其余值一律拒绝 —— 与 `validate_tool_type`
 /// 同一理由：方案决定**打哪个上游接口、带哪份凭证**，拼错的值等于把余额查到
 /// 别的接口上去。
@@ -1620,4 +1630,31 @@ fn validate_balance_scheme(value: Option<&Value>) -> Result<String, String> {
         "balanceScheme 只支持 {}（留空表示不查询余额）",
         BALANCE_SCHEMES.join(" / ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scheme_of(base_url: &str) -> String {
+        let record = json!({ "baseUrl": base_url });
+        balance_scheme_of_record(record.as_object().expect("record object"))
+    }
+
+    #[test]
+    fn infers_openrouter_balance_scheme_from_official_host() {
+        assert_eq!(scheme_of("https://openrouter.ai/api/v1"), BALANCE_SCHEME_OPENROUTER);
+        assert_eq!(scheme_of("https://openrouter.ai"), BALANCE_SCHEME_OPENROUTER);
+        // 代理域认不出：不猜，避免把别的上游当成 OpenRouter。
+        assert_eq!(scheme_of("https://proxy.example/v1"), "");
+    }
+
+    #[test]
+    fn accepts_openrouter_balance_scheme() {
+        assert_eq!(
+            validate_balance_scheme(Some(&json!("openrouter"))),
+            Ok("openrouter".to_string())
+        );
+    }
 }

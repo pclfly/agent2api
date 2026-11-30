@@ -2,7 +2,7 @@
 import { t } from '../i18n'
 
 export type PoolNode = { subId: string; name: string }
-export type PoolTest = { ok: boolean; ms: number; error?: string }
+export type PoolTest = { ok: boolean; ms: number; at?: number; error?: string }
 type Connection = { base: string; token: string }
 class RequestTimeout extends Error {}
 export const poolKey = ({ subId, name }: PoolNode): string => `${subId}::${name}`
@@ -53,7 +53,11 @@ async function poolRequest(conn: Connection, path: string, data: unknown, signal
   }, signal, ms)
 }
 
-export async function changePool(path: '/api/pool/batch' | '/api/pool/toggle', data: unknown, signal: AbortSignal) {
+export async function changePool(
+  path: '/api/pool/batch' | '/api/pool/toggle' | '/api/pool/enable' | '/api/pool/listen',
+  data: unknown,
+  signal: AbortSignal,
+) {
   const conn = await poolConnection(signal)
   const { status, body } = await poolRequest(conn, path, data, signal, 30_000)
   checkService(status, body)
@@ -94,7 +98,12 @@ export async function runPoolTests(items: PoolNode[], run: AbortController, reco
         if (status !== 200 || typeof body.ok !== 'boolean') checkService(status, body)
         if (body.ok && (!Number.isFinite(body.ms) || body.ms < 0)) throw new Error(t('测速接口未返回有效延迟'))
         const error = body.error === 'timeout' ? t('测速超时') : body.error || (body.status ? `HTTP ${body.status}` : t('测速失败'))
-        record(poolKey(item), { ok: body.ok, ms: Number(body.ms) || 0, ...(body.ok ? {} : { error: String(error) }) })
+        record(poolKey(item), {
+          ok: body.ok,
+          ms: Number(body.ms) || 0,
+          at: typeof body.at === 'number' ? body.at : Date.now(),
+          ...(body.ok ? {} : { error: String(error) }),
+        })
       }
     }
   }

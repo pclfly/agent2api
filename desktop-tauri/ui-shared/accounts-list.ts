@@ -40,6 +40,8 @@ export type AccountGroupBalance = {
   partial: number
   scope: 'group' | 'filtered'
   additive: boolean
+  /** 共享额度账号数（同一上游账户下的多把 Key 共用余额，分组不累加） */
+  sharedPool?: number
   ratio: {
     percent: number
     hasShortWindow: boolean

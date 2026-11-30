@@ -7,11 +7,11 @@ use crate::server::core::custom_providers;
 use crate::server::core::key_scope::{self, KeyScope};
 use crate::server::core::models::{list_item, model_id};
 
-/// 余额查询：七种方案（sub2api / NewAPI / DeepSeek / OpenCode Go / 商汤日日新 /
-/// 智谱 / 智谱 z.ai 国际）的编排。方案由提供商记录的 `balanceScheme` 决定
+/// 余额查询：八种方案（sub2api / NewAPI / DeepSeek / OpenCode Go / 商汤日日新 /
+/// 智谱 / 智谱 z.ai 国际 / OpenRouter）的编排。方案由提供商记录的 `balanceScheme` 决定
 /// （预置卡写入），查询凭证按账号存（`balanceQuery`）—— 详见各文件模块头。
 pub mod balance;
-/// 七种方案的上游响应解析（纯函数；与 `balance` 的请求链路分开，
+/// 八种方案的上游响应解析（纯函数；与 `balance` 的请求链路分开，
 /// 便于对照移植来源逐字段读）
 pub mod balance_parse;
 /// NewAPI 账户余额、站点显示口径与订阅额度的解析和汇总

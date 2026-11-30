@@ -31,7 +31,7 @@ impl AccountStore {
     /// 只对**没有** `pluginSecret` 的存量记录生效（判据在
     /// `store_view::public_account`，插件记录先走插件那份投影）。
     pub fn to_orcaterm_public_account(&self, record: &StoredAccount) -> Value {
-        let proxy = crate::server::core::proxies::describe_account_proxy(Some(&record.proxy()));
+        let proxy = crate::server::core::proxies::describe_account_proxy_for(Some(&record.proxy()), Some(record.id()));
         let mut public = Map::new();
         public.insert("id".to_string(), Value::String(record.id().to_string()));
         public.insert("provider".to_string(), Value::String(record.provider()));

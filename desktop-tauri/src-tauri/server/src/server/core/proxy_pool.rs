@@ -18,6 +18,7 @@ pub const RETIRED_HINT: &str = "代理订阅与内置代理内核功能已下线
 
 const CLASH_READONLY_HINT: &str = "该代理来自 EasyClash 同步，请到 EasyClash 中修改名称或端口；本页可启停和测试";
 const CLASH_SYNCING_REMOVE_HINT: &str = "该代理正在与 EasyClash 同步，不能删除（请到 EasyClash 里删；也可在本页关闭启用）";
+const SUBSCRIPTION_READONLY_HINT: &str = "该节点来自订阅，请在「订阅管理」页操作";
 
 const MAX_NAME_LENGTH: usize = 60;
 const MAX_LABEL_LENGTH: usize = 100;
@@ -63,8 +64,12 @@ fn is_clash(item: &Value) -> bool {
     item.get("source").and_then(Value::as_str) == Some("clash")
 }
 
+fn is_subscription(item: &Value) -> bool {
+    item.get("source").and_then(Value::as_str) == Some("subscription")
+}
+
 fn is_supported(item: &Value) -> bool {
-    is_manual(item) || is_clash(item)
+    is_manual(item) || is_clash(item) || is_subscription(item)
 }
 
 pub(crate) fn raw_items() -> Vec<Value> {
@@ -193,6 +198,20 @@ pub fn resolve_item(item: &Value) -> Option<ProxyResolution> {
             "listenerUid": text_of(item, "listenerUid"),
         })));
     }
+    if is_subscription(item) {
+        let Some(port) = valid_port(item.get("port")) else {
+            return Some(ProxyResolution::Failed("订阅节点尚未开启监听".to_string()));
+        };
+        return resolve_account_proxy(Some(&json!({
+            "source": "custom",
+            "protocol": "http",
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "",
+            "password": "",
+            "nonDirect": false,
+        })));
+    }
     if !is_manual(item) {
         return Some(ProxyResolution::Failed(RETIRED_HINT.to_string()));
     }
@@ -249,7 +268,7 @@ fn is_deletable_with(
     item: &Value,
     snapshot: &crate::server::core::clash::ClashSnapshot,
 ) -> bool {
-    !is_clash(item) || !snapshot.contains_listener(&text_of(item, "listenerUid"))
+    !is_subscription(item) && (!is_clash(item) || !snapshot.contains_listener(&text_of(item, "listenerUid")))
 }
 
 fn describe_item_with(
@@ -264,10 +283,20 @@ fn describe_item_with(
         Some(ProxyResolution::Failed(reason)) => (Value::Null, Value::String(reason)),
         None => (Value::Null, Value::String("配置不完整".to_string())),
     };
+    let source = if is_clash(item) {
+        "clash"
+    } else if is_subscription(item) {
+        "subscription"
+    } else {
+        "manual"
+    };
     json!({
         "id": text_of(item, "id"),
         "name": text_of(item, "name"),
-        "source": if is_clash(item) { "clash" } else { "manual" },
+        "source": source,
+        "subId": text_of(item, "subId"),
+        "subNode": text_of(item, "subNode"),
+        "listening": is_subscription(item) && valid_port(item.get("port")).is_some(),
         "enabled": is_enabled(item),
         "sourceEnabled": !matches!(item.get("enabled"), Some(Value::Bool(false))),
         "localDisabled": matches!(item.get("localDisabled"), Some(Value::Bool(true))),
@@ -340,6 +369,9 @@ fn writable_index(items: &[Value], id: &str) -> Result<usize, String> {
     if is_clash(&items[index]) {
         return Err(CLASH_READONLY_HINT.to_string());
     }
+    if is_subscription(&items[index]) {
+        return Err(SUBSCRIPTION_READONLY_HINT.to_string());
+    }
     Ok(index)
 }
 
@@ -391,6 +423,9 @@ fn removable_index_with(
     snapshot: &crate::server::core::clash::ClashSnapshot,
 ) -> Result<usize, String> {
     let index = supported_index(items, id)?;
+    if is_subscription(&items[index]) {
+        return Err(SUBSCRIPTION_READONLY_HINT.to_string());
+    }
     if is_clash(&items[index]) && !is_deletable_with(&items[index], snapshot) {
         return Err(CLASH_SYNCING_REMOVE_HINT.to_string());
     }
@@ -505,6 +540,160 @@ pub fn record_test(id: &str, result: &TestOutcome) -> Result<(), String> {
     }));
     write_items(&items)?;
     Ok(())
+}
+
+/// 稳定的订阅节点池 ID（同订阅 + 同节点名跨重启/开关监听不变）。
+pub fn subscription_item_id(sub_id: &str, node_name: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in sub_id.as_bytes().iter().chain([0xff_u8].iter()).chain(node_name.as_bytes()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("sub_{sub_id}_{hash:016x}")
+}
+
+/// 查询一条订阅镜像的 `(subId, nodeName, port)`；非订阅条目返回 `None`。
+pub fn find_subscription_ref(id: &str) -> Option<(String, String, Option<u16>)> {
+    let item = read_items()
+        .into_iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))?;
+    if !is_subscription(&item) {
+        return None;
+    }
+    let sub_id = text_of(&item, "subId");
+    let sub_node = text_of(&item, "subNode");
+    if sub_id.is_empty() || sub_node.is_empty() {
+        return None;
+    }
+    Some((sub_id, sub_node, valid_port(item.get("port"))))
+}
+
+fn map_sidecar_test(raw: Option<&Value>) -> Value {
+    let Some(object) = raw.and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let Some(at) = object.get("at").and_then(Value::as_i64) else {
+        return Value::Null;
+    };
+    let ok = object.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ms = object.get("ms").and_then(Value::as_i64).unwrap_or(0);
+    let error = object.get("error").and_then(Value::as_str).map(|s| Value::String(s.to_string())).unwrap_or(Value::Null);
+    json!({
+        "success": ok,
+        "ip": "",
+        "durationMs": ms,
+        "at": at,
+        "error": error,
+    })
+}
+
+/// 将 sidecar `/api/pool` 的全部订阅节点镜像进宿主代理池（含未监听节点）。
+/// 账号下拉可看见所有启用节点，选中未监听节点时再按需开启监听。
+pub fn sync_subscription_items(rows: &[Value]) -> Result<(usize, usize, usize), String> {
+    let _guard = mutation_lock();
+    let mut items = read_items();
+    let now = logging::now_ms();
+    let mut keep = std::collections::HashSet::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut changed = false;
+
+    for row in rows {
+        if matches!(row.get("subEnabled"), Some(Value::Bool(false))) {
+            continue;
+        }
+        let sub_id = text_of(row, "subId");
+        let node = text_of(row, "name");
+        if sub_id.is_empty() || node.is_empty() {
+            continue;
+        }
+        let sub_name = text_of(row, "subName");
+        let display_sub = if sub_name.is_empty() { sub_id.as_str() } else { sub_name.as_str() };
+        let id = subscription_item_id(&sub_id, &node);
+        let name = format!("订阅·{display_sub}·{node}");
+        let enabled = !matches!(row.get("enabled"), Some(Value::Bool(false)));
+        let port = valid_port(row.get("port")).map(Value::from).unwrap_or(Value::Null);
+        let mapped_test = map_sidecar_test(row.get("lastTest"));
+        keep.insert(id.clone());
+
+        if let Some(index) = items.iter().position(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            let current = &items[index];
+            let next_test = if mapped_test.is_null() {
+                current.get("lastTest").cloned().unwrap_or(Value::Null)
+            } else {
+                mapped_test
+            };
+            let same = text_of(current, "name") == name
+                && is_subscription(current)
+                && !matches!(current.get("enabled"), Some(Value::Bool(false))) == enabled
+                && current.get("port").cloned().unwrap_or(Value::Null) == port
+                && text_of(current, "subId") == sub_id
+                && text_of(current, "subNode") == node
+                && current.get("lastTest").cloned().unwrap_or(Value::Null) == next_test;
+            if !same {
+                let created_at = current.get("createdAt").and_then(Value::as_i64).unwrap_or(now);
+                items[index] = json!({
+                    "id": id,
+                    "name": name,
+                    "source": "subscription",
+                    "subId": sub_id,
+                    "subNode": node,
+                    "enabled": enabled,
+                    "protocol": "http",
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "username": "",
+                    "password": "",
+                    "nonDirect": false,
+                    "createdAt": created_at,
+                    "updatedAt": now,
+                    "lastTest": next_test,
+                });
+                updated += 1;
+                changed = true;
+            }
+        } else {
+            items.push(json!({
+                "id": id,
+                "name": name,
+                "source": "subscription",
+                "subId": sub_id,
+                "subNode": node,
+                "enabled": enabled,
+                "protocol": "http",
+                "host": "127.0.0.1",
+                "port": port,
+                "username": "",
+                "password": "",
+                "nonDirect": false,
+                "createdAt": now,
+                "updatedAt": now,
+                "lastTest": mapped_test,
+            }));
+            added += 1;
+            changed = true;
+        }
+    }
+
+    // 清理已消失的订阅镜像，以及旧版本以 manual 方式创建的重复 `订阅·` 条目。
+    let before = items.len();
+    items.retain(|item| {
+        if is_subscription(item) {
+            return item.get("id").and_then(Value::as_str).is_some_and(|id| keep.contains(id));
+        }
+        if is_manual(item) && text_of(item, "name").starts_with("订阅·") {
+            return false;
+        }
+        true
+    });
+    let removed = before - items.len();
+    if removed > 0 {
+        changed = true;
+    }
+    if changed {
+        write_items(&items)?;
+    }
+    Ok((added, updated, removed))
 }
 
 #[cfg(test)]

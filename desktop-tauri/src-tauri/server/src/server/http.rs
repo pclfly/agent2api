@@ -242,6 +242,7 @@ pub fn panel_router(state: ServerState) -> Router {
         .route("/api/subscriptions/manage", get(super::subscriptions_manager::info))
         .route("/api/subscriptions/restart", axum::routing::post(super::subscriptions_manager::restart))
         .route("/api/subscriptions/sync-pool", axum::routing::post(super::subscriptions_manager::sync_pool))
+        .route("/api/subscriptions/ensure-listen", axum::routing::post(super::subscriptions_manager::ensure_listen))
         .route("/api/logs/stats", get(api::logs_api::stats_logs))
         .route("/api/logs/download", get(api::logs_api::download_logs))
         // Node 版对 /api/logs* 的未知子路径（含 `/api/logs/` 上的非 GET/DELETE）
@@ -514,6 +515,7 @@ pub fn panel_router(state: ServerState) -> Router {
         .route("/api/proxies/pool", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/update", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/enable", any(api::accounts::proxies_entry))
+        .route("/api/proxies/pool/clear-cooldowns", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/remove", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/test", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/sync-clash", any(api::accounts::proxies_entry))

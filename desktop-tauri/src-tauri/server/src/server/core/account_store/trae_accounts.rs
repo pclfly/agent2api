@@ -59,7 +59,7 @@ fn trae_public_account(record: &StoredAccount) -> Value {
     public.insert("updatedAt".to_string(), Value::from(record.updated_at()));
     public.insert(
         "proxy".to_string(),
-        crate::server::core::proxies::describe_account_proxy(Some(&record.proxy())),
+        crate::server::core::proxies::describe_account_proxy_for(Some(&record.proxy()), Some(record.id())),
     );
     public.insert(
         "rateLimits".to_string(),

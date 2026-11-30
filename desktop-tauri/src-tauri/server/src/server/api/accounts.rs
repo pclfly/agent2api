@@ -114,6 +114,9 @@ async fn add_plugin_account(
             if crate::server::core::proxies::is_rotate_config(config) {
                 return management_error(400, "添加标准账号不支持轮询代理，请选择直连或一条代理");
             }
+            if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(Some(config)).await {
+                return management_error(400, error);
+            }
             let Some(resolution) = resolve_account_proxy(Some(config)) else {
                 return management_error(400, "账号代理未能解析，未回退直连");
             };
@@ -360,6 +363,7 @@ pub async fn proxies_entry(State(state): State<ServerState>, request: axum::extr
         ("POST", "pool") => super::proxies::pool_create(&state, &body).await,
         ("POST", "pool/update") => super::proxies::pool_update(&state, &body).await,
         ("POST", "pool/enable") => super::proxies::pool_enable(&state, &body).await,
+        ("POST", "pool/clear-cooldowns") => super::proxies::pool_clear_cooldowns().await,
         ("POST", "pool/remove") => super::proxies::pool_remove(&state, &body).await,
         ("POST", "pool/test") => super::proxies::pool_test(&state, &body).await,
         ("POST", "pool/sync-clash") => super::proxies::pool_sync_clash(&state).await,
@@ -1576,6 +1580,12 @@ pub async fn patch_account(state: &ServerState, id: &str, body: &Bytes) -> Respo
             Ok(changes) => balance_changes.extend(changes),
             Err(error) => return store_error(error),
         }
+    }
+    if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(patch.get("proxy")).await {
+        return management_error(400, error);
+    }
+    if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(patch.get("frontProxy")).await {
+        return management_error(400, error);
     }
     match state.store().update_account(&id, &patch) {
         Ok((account, mut changes)) => {

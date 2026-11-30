@@ -2195,7 +2195,7 @@ async fn attempt_custom(
                     if let Some(account_id) = target.account_id.as_deref() {
                         let store = service.store.clone();
                         let account_id = account_id.to_string();
-                        let next = crate::server::core::blocking::run(move || store.next_rotate_proxy(&account_id)).await;
+                        let next = crate::server::core::blocking::run(move || store.retry_rotate_proxy(&account_id)).await;
                         if ctx.telemetry.replay_guard().blocked() {
                             ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
                             return Err(error);

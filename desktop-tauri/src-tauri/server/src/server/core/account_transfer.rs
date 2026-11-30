@@ -138,6 +138,10 @@ fn to_export_record(record: &StoredAccount) -> Value {
     item.insert("accessToken".to_string(), Value::String(access_token));
     item.insert("refreshToken".to_string(), Value::String(refresh_token));
     item.insert("proxy".to_string(), record.proxy());
+    let front_proxy = record.front_proxy();
+    if !front_proxy.is_null() {
+        item.insert("frontProxy".to_string(), front_proxy);
+    }
     // provider 是匹配身份的一部分：显式写出，且以记录的实际归属为准
     // （字段缺失的历史记录按 provider() 的兜底口径写出 WorkBuddy）
     item.insert("provider".to_string(), Value::String(record.provider()));

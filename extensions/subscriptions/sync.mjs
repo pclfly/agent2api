@@ -16,7 +16,9 @@ const MAX_NAME = 120;
 const MAX_ARTIFACT = 256 * 1024 * 1024;
 const TIMEOUT_MS = 15_000;
 const REDIRECTS = 3;
-const SCHEMES = new Set(['ss', 'vmess', 'trojan', 'vless', 'http', 'https', 'socks5', 'socks5h']);
+// anytls / hysteria2 是主流机场现在的主力协议（hy2 是常见别名），内核能直接跑它们，
+// 只是清单解析要认得这两类链接与 Clash 类型，否则一次订阅会被跳过一大半。
+const SCHEMES = new Set(['ss', 'vmess', 'trojan', 'vless', 'anytls', 'hysteria2', 'hy2', 'http', 'https', 'socks5', 'socks5h']);
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 const HEX64 = /^[0-9a-f]{64}$/;
 const BAD_HOST = new Set('<>"\\/|?#@ \t\r\n'.split(''));
@@ -117,7 +119,7 @@ function parseVmess(rest, where) {
   if (typeof data.id !== 'string' || !data.id) throw new Invalid(`${where} 的 vmess 缺少 id。`);
   const label = typeof data.ps === 'string' ? data.ps : '';
   const cleaned = [...(label || name)].filter((ch) => ch.codePointAt(0) >= 32 && ch.codePointAt(0) !== 127).join('').slice(0, MAX_NAME);
-  return { host, port, credential: data.id, name: cleaned };
+  return { host, port, credential: data.id, name: cleaned, vmess: data };
 }
 
 function parseUrlLike(scheme, rest, where) {
@@ -138,7 +140,10 @@ function parseUrlLike(scheme, rest, where) {
   } else if (!credential) {
     throw new Invalid(`${where} 的 ${scheme} 链接缺少凭据。`);
   }
-  return { host: checkHost(parts.hostname, where), port: checkPort(parts.port, where), credential, name, username, password };
+  return {
+    host: checkHost(parts.hostname, where), port: checkPort(parts.port, where), credential, name,
+    username, password, query: parts.searchParams,
+  };
 }
 
 export function makeNode(scheme, host, port, credential, name, username = '', password = '') {
@@ -155,9 +160,11 @@ export function makeNode(scheme, host, port, credential, name, username = '', pa
 function parseLine(line, where) {
   const index = line.indexOf('://');
   if (index < 0) throw new Invalid(`${where} 不是受支持的节点链接。`);
-  const scheme = line.slice(0, index);
+  let scheme = line.slice(0, index).toLowerCase();
   const rest = line.slice(index + 3);
   if (!SCHEMES.has(scheme)) throw new Invalid(`${where} 不是受支持的节点链接。`);
+  // 别名收敛到规范名：内核按规范名合成监听与健康检查
+  if (scheme === 'hy2') scheme = 'hysteria2';
   let username = '';
   let password = '';
   let parsed;
@@ -174,8 +181,12 @@ function parseLine(line, where) {
     parsed = parseUrlLike(scheme, rest, where);
     username = parsed.username || '';
     password = parsed.password || '';
+    parsed.query = parsed.query || new URLSearchParams();
   }
-  return makeNode(scheme, parsed.host, parsed.port, parsed.credential, parsed.name, username, password);
+  const node = makeNode(scheme, parsed.host, parsed.port, parsed.credential, parsed.name, username, password);
+  // 内核只吃 Clash 形状：URI 订阅在这里就转成一条代理描述（`_` 前缀，不进公开清单）
+  node._clash = clashFromUri(scheme, parsed, node);
+  return node;
 }
 
 function yamlScalar(raw) {
@@ -284,7 +295,26 @@ function clashNode(proxy, where) {
     if (!uuid) throw new Invalid(`${where} 的 vless 缺少 uuid。`);
     return makeNode('vless', server, port, uuid, name);
   }
+  // anytls / hysteria2：Clash YAML 里都是 password 字段，内核原生支持这两类
+  if (type === 'anytls' || type === 'hysteria2') {
+    if (!password) throw new Invalid(`${where} 的 ${type} 缺少 password。`);
+    return makeNode(type, server, port, password, name);
+  }
   throw new Invalid(`${where} 的 Clash 类型 ${type || '未知'} 不支持。`);
+}
+
+/** Clash 输入：把原始 proxy 条目规范化成内核可读的一条（name/type/server/port 以解析结果为准）。 */
+function normalizedClashProxy(proxy, node) {
+  const out = {};
+  for (const [key, value] of Object.entries(proxy)) {
+    if (value === undefined || value === null || value === '') continue;
+    out[key] = value;
+  }
+  out.name = node.name;
+  out.type = node.scheme;
+  out.server = node.host;
+  out.port = node.port;
+  return out;
 }
 
 function analyzeClash(text) {
@@ -297,7 +327,7 @@ function analyzeClash(text) {
   let skipped = 0;
   proxies.forEach((proxy, index) => {
     let node;
-    try { node = clashNode(proxy, `第 ${index + 1} 个代理`); } catch (error) {
+    try { node = clashNode(proxy, `第 ${index + 1} 个代理`); node._clash = normalizedClashProxy(proxy, node); } catch (error) {
       if (error instanceof Invalid) { skipped += 1; return; }
       throw error;
     }
@@ -399,10 +429,197 @@ function writeAtomic(directory, name, data, mode = 0o644) {
   }
 }
 
+/**
+ * URI 链接 → Clash 代理描述。
+ *
+ * 订阅链接给的是 URI（ss://、vless://、hysteria2:// …），内核只认 Clash 的
+ * `proxies:` 形状。这里把两者共有的字段翻过去：主机、端口、凭据，加上
+ * sni / insecure / alpn / ws / grpc / reality 这些会影响能不能连通的可选项。
+ * 认不出的参数直接丢掉（内核不认识它们），但**不编造**默认值 —— 少写一项
+ * 最多是连不上，写错一项会更难查。
+ */
+function clashFromUri(scheme, parsed, node) {
+  const query = parsed.query || new URLSearchParams();
+  const q = (key) => String(query.get(key) ?? '').trim();
+  const flag = (key) => {
+    const value = q(key).toLowerCase();
+    return value === '1' || value === 'true' || value === 'yes';
+  };
+  const sni = q('sni') || q('peer') || q('servername');
+  const insecure = flag('insecure') || flag('allowinsecure') || flag('skip-cert-verify');
+  const alpn = q('alpn') ? q('alpn').split(',').map((item) => item.trim()).filter(Boolean) : [];
+  const proxy = { name: node.name, type: scheme, server: node.host, port: node.port };
+
+  if (scheme === 'http' || scheme === 'https') {
+    proxy.type = 'http';
+    if (scheme === 'https') proxy.tls = true;
+    if (parsed.username) proxy.username = parsed.username;
+    if (parsed.password) proxy.password = parsed.password;
+    return proxy;
+  }
+  if (scheme === 'socks5' || scheme === 'socks5h') {
+    proxy.type = 'socks5';
+    if (parsed.username) proxy.username = parsed.username;
+    if (parsed.password) proxy.password = parsed.password;
+    return proxy;
+  }
+  if (scheme === 'ss') {
+    const index = String(parsed.credential).indexOf(':');
+    if (index <= 0) return null;
+    proxy.cipher = String(parsed.credential).slice(0, index);
+    proxy.password = String(parsed.credential).slice(index + 1);
+    proxy.udp = true;
+    return proxy;
+  }
+  if (scheme === 'vmess') {
+    const data = parsed.vmess || {};
+    proxy.uuid = String(data.id || parsed.credential);
+    proxy.alterId = Number(data.aid || 0) || 0;
+    proxy.cipher = String(data.scy || 'auto');
+    proxy.udp = true;
+    const net = String(data.net || 'tcp').toLowerCase();
+    if (net === 'ws') {
+      proxy.network = 'ws';
+      proxy['ws-opts'] = { path: String(data.path || '/'), headers: data.host ? { Host: String(data.host) } : {} };
+    } else if (net === 'grpc') {
+      proxy.network = 'grpc';
+      proxy['grpc-opts'] = { 'grpc-service-name': String(data.path || '') };
+    }
+    if (String(data.tls || '').toLowerCase() === 'tls') {
+      proxy.tls = true;
+      if (data.sni) proxy.servername = String(data.sni);
+    }
+    if (data.alpn) {
+      proxy.alpn = String(data.alpn).split(',').map((item) => item.trim()).filter(Boolean);
+    }
+    return proxy;
+  }
+  if (scheme === 'trojan') {
+    proxy.password = String(parsed.credential);
+    proxy.udp = true;
+    if (sni) proxy.sni = sni;
+    if (insecure) proxy['skip-cert-verify'] = true;
+    if (alpn.length) proxy.alpn = alpn;
+    networkOptions(q, proxy);
+    return proxy;
+  }
+  if (scheme === 'vless') {
+    proxy.uuid = String(parsed.credential);
+    proxy.udp = true;
+    const security = q('security').toLowerCase();
+    if (security === 'reality') {
+      proxy.tls = true;
+      if (sni) proxy.servername = sni;
+      const publicKey = q('pbk');
+      if (publicKey) {
+        proxy['reality-opts'] = { 'public-key': publicKey };
+        const shortId = q('sid');
+        if (shortId) proxy['reality-opts']['short-id'] = shortId;
+      }
+      const fingerprint = q('fp');
+      if (fingerprint) proxy['client-fingerprint'] = fingerprint;
+    } else if (security === 'tls') {
+      proxy.tls = true;
+      if (sni) proxy.servername = sni;
+      if (insecure) proxy['skip-cert-verify'] = true;
+    }
+    const flow = q('flow');
+    if (flow) proxy.flow = flow;
+    networkOptions(q, proxy);
+    return proxy;
+  }
+  if (scheme === 'anytls') {
+    proxy.password = String(parsed.credential);
+    proxy.udp = true;
+    if (sni) proxy.sni = sni;
+    if (insecure) proxy['skip-cert-verify'] = true;
+    if (alpn.length) proxy.alpn = alpn;
+    return proxy;
+  }
+  if (scheme === 'hysteria2') {
+    proxy.password = String(parsed.credential);
+    if (sni) proxy.sni = sni;
+    if (insecure) proxy['skip-cert-verify'] = true;
+    if (alpn.length) proxy.alpn = alpn;
+    const obfs = q('obfs');
+    if (obfs) {
+      proxy.obfs = obfs;
+      const obfsPassword = q('obfs-password') || q('obfsParam');
+      if (obfsPassword) proxy['obfs-password'] = obfsPassword;
+    }
+    const up = q('up');
+    const down = q('down');
+    if (up) proxy.up = up;
+    if (down) proxy.down = down;
+    return proxy;
+  }
+  return null;
+}
+
+/** ws / grpc 这类传输层选项：URI 里用 `type=`（trojan/vless）表达。 */
+function networkOptions(q, proxy) {
+  const type = (q('type') || q('network') || '').toLowerCase();
+  if (type === 'ws') {
+    proxy.network = 'ws';
+    const path = q('path') || '/';
+    const host = q('host');
+    proxy['ws-opts'] = { path, headers: host ? { Host: host } : {} };
+  } else if (type === 'grpc') {
+    proxy.network = 'grpc';
+    proxy['grpc-opts'] = { 'grpc-service-name': q('serviceName') || q('path') || '' };
+  }
+}
+
+function yamlOutScalar(value) {
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') return String(value);
+  return JSON.stringify(String(value));
+}
+
+function yamlOutLines(value, indent) {
+  const pad = ' '.repeat(indent);
+  const lines = [];
+  for (const [key, item] of Object.entries(value)) {
+    if (item === undefined || item === null) continue;
+    if (Array.isArray(item)) {
+      lines.push(`${pad}${key}: [${item.map((entry) => yamlOutScalar(entry)).join(', ')}]`);
+    } else if (typeof item === 'object') {
+      if (!Object.keys(item).length) continue;
+      lines.push(`${pad}${key}:`);
+      lines.push(...yamlOutLines(item, indent + 2));
+    } else {
+      lines.push(`${pad}${key}: ${yamlOutScalar(item)}`);
+    }
+  }
+  return lines;
+}
+
+/**
+ * 把解析结果里的 Clash 描述写成内核可读的 `proxies:` 配置。
+ *
+ * 一条都写不出来时返回 null（调用方据此不落盘，内核回落到读原始正文）。
+ */
+export function clashYaml(result) {
+  const items = (result.nodes || []).map((node) => node._clash).filter(Boolean);
+  if (!items.length) return null;
+  const lines = ['proxies:'];
+  for (const item of items) {
+    // 列表项：键相对 `- ` 再缩进两格；嵌套映射（ws-opts / reality-opts）继续 +2
+    const [first, ...rest] = yamlOutLines(item, 0);
+    lines.push(`  - ${first}`);
+    for (const line of rest) lines.push(`    ${line}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
 export function emit(result, directory, rawLines, storeRaw, sidecarPath = null, group = 'subscription') {
   const payload = JSON.stringify(publicResult(result), null, 2) + '\n';
   if (storeRaw) writeAtomic(directory, 'nodes.secret.txt', rawLines.join('\n') + '\n', 0o600);
   writeAtomic(directory, 'nodes.json', Buffer.from(payload, 'utf8'));
+  // 内核只吃 Clash 的 `proxies:`：URI 订阅必须落一份转换后的配置，
+  // 否则这批节点只能看到、没法起监听端口（见 kernel.mjs 的 `_blockFor`）。
+  const yaml = clashYaml(result);
+  if (yaml) writeAtomic(directory, 'clash.yaml', Buffer.from(yaml, 'utf8'), 0o600);
   if (sidecarPath) {
     const body = JSON.stringify(sidecarNodes(result, group), null, 2) + '\n';
     const parent = dirname(resolve(sidecarPath));
@@ -451,7 +668,9 @@ function origin(url) {
 export function checkUrl(text, allowHosts, allowLocalHttp) {
   let url;
   try { url = new URL(text); } catch { throw new Invalid('订阅地址不是合法 URL。'); }
-  if (url.username || url.password || url.search || url.hash) throw new Invalid('订阅地址不得内嵌凭据、查询串或片段。');
+  // 允许查询串与片段：机场订阅链接普遍带 ?token=…（凭据仍在 URL 里，但那是这类
+  // 服务的既有形态，拦了等于不让用）；只拒 user:pass@ 这种内嵌凭据。
+  if (url.username || url.password) throw new Invalid('订阅地址不得内嵌账号密码（不要在地址里写 user:pass@）。');
   const host = url.hostname.toLowerCase();
   if (url.protocol === 'https:') {
     // ok

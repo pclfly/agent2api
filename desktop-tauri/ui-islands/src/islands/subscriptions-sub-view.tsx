@@ -24,8 +24,8 @@ import {
 import { t } from '../i18n'
 import {
   addLocalSubscription, addSubscription, cancelKernelDownload, decodeSubscriptionQr, downloadKernel, downloadPercent,
-  getKernelNodes, getSnapshot, kernelPhase, loadSubscriptions, refreshSubscription, removeKernel,
-  removeSubscription, restartKernel, saveKernelListen, saveSubscription, setSubscriptionEnabled,
+  getSnapshot, kernelPhase, loadSubscriptions, refreshSubscription, removeKernel,
+  removeSubscription, restartKernel, saveSubscription, setSubscriptionEnabled,
   stopKernel, subscribe, type KernelStatus, type SubscriptionItem,
 } from './subscriptions-sub-state'
 // 精确时刻的格式化在 proxies-state（`wbApp.formatTime` 的薄封装，与池表同一套）
@@ -391,71 +391,6 @@ export function KernelDialog({ kernel, busy, onClose }: { kernel: KernelStatus |
   )
 }
 
-/* ─── 手动监听节点 ───────────────────────────── */
-
-export function ListenDialog({ item, onClose }: { item: SubscriptionItem; onClose: () => void }) {
-  const [nodes, setNodes] = React.useState<Array<{ name: string; selected: boolean; port: number | null }> | null>(null)
-  const [selected, setSelected] = React.useState<Set<string>>(new Set())
-  const [error, setError] = React.useState('')
-
-  React.useEffect(() => {
-    let alive = true
-    void getKernelNodes(item.id)
-      .then(list => {
-        if (!alive) return
-        setNodes(list)
-        setSelected(new Set(list.filter(node => node.selected).map(node => node.name)))
-      })
-      .catch(reason => { if (alive) setError(String(reason)) })
-    return () => { alive = false }
-  }, [item.id])
-
-  const toggle = (name: string, checked: boolean): void => {
-    setSelected(previous => {
-      const next = new Set(previous)
-      if (checked) next.add(name); else next.delete(name)
-      return next
-    })
-  }
-
-  return (
-    <Dialog open onOpenChange={open => { if (!open) onClose() }}>
-      <DialogContent className='w-[min(560px,calc(100vw-48px))]' overlayForceRender>
-        <DialogHeader>
-          <DialogTitle>{t('监听节点 · {name}', { name: item.name })}</DialogTitle>
-        </DialogHeader>
-        <DialogBody>
-          <p className='mb-3 text-xs leading-[1.65] text-subtle'>
-            {t('勾选后才会分配本机监听端口；不勾选不会监听。节点来自 Clash 原始配置，包含直连解析不支持的 hysteria2 等类型。')}
-          </p>
-          {error ? <p className='mb-2 text-sm text-danger'>{error}</p> : null}
-          {!nodes ? <p className='text-subtle'>{t('加载中…')}</p> : (
-            <div className='grid max-h-[320px] gap-1 overflow-auto'>
-              {nodes.length ? nodes.map(node => (
-                <label key={node.name} className='flex items-center gap-2 rounded px-2 py-1 text-sm hover:bg-surface-2'>
-                  <input type='checkbox' checked={selected.has(node.name)}
-                    onChange={event => toggle(node.name, event.target.checked)} />
-                  <span className='min-w-0 flex-1 truncate' title={node.name}>{node.name}</span>
-                  {node.port ? <span className='text-[11px] text-subtle'>{t('端口 {port}', { port: node.port })}</span> : null}
-                </label>
-              )) : <p className='text-subtle'>{t('没有可交给内核的 Clash 节点；纯节点列表无法监听。')}</p>}
-            </div>
-          )}
-        </DialogBody>
-        <DialogFooter>
-          <Button variant='outline' onClick={onClose}>{t('取消')}</Button>
-          <Button disabled={!nodes} onClick={() => {
-            void saveKernelListen(item.id, [...selected]).then(result => {
-              if (!result.ok) { setError(result.error || t('保存失败')); return }
-              onClose()
-            })
-          }}>{t('保存监听')}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 /* ─── 区块本体 ───────────────────────────────── */
 
 /**
@@ -477,7 +412,6 @@ export function SubscriptionManagerDialog({ onClose }: { onClose: () => void }) 
   const snapshot = React.useSyncExternalStore(subscribe, getSnapshot)
   const [modal, setModal] = React.useState<{ item: SubscriptionItem | null } | null>(null)
   const [kernelOpen, setKernelOpen] = React.useState(false)
-  const [listenItem, setListenItem] = React.useState<SubscriptionItem | null>(null)
 
   React.useEffect(() => {
     // 打开弹窗就自拉一次：订阅是唯一入口，不能停在上一份快照上
@@ -588,8 +522,6 @@ export function SubscriptionManagerDialog({ onClose }: { onClose: () => void }) 
                             {isBusy ? t('更新中…') : t('立即更新')}
                           </Button>
                           <Button variant='ghost' size='sm' disabled={isBusy || !!snapshot.busy}
-                            onClick={() => setListenItem(item)}>{t('监听')}</Button>
-                          <Button variant='ghost' size='sm' disabled={isBusy || !!snapshot.busy}
                             onClick={() => setModal({ item })}>{t('编辑')}</Button>
                           <Button variant='destructive' size='sm' disabled={isBusy || !!snapshot.busy}
                             onClick={() => {
@@ -640,9 +572,6 @@ export function SubscriptionManagerDialog({ onClose }: { onClose: () => void }) 
           disabled={!!snapshot.busy}
           onClose={() => setModal(null)}
         />
-      ) : null}
-      {listenItem ? (
-        <ListenDialog item={listenItem} onClose={() => setListenItem(null)} />
       ) : null}
       {kernelOpen ? (
         <KernelDialog

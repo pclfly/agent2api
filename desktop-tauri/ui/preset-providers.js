@@ -46,9 +46,10 @@
    *            输入框（方案与字段说明见 ui-islands 的 balance-query.tsx）。
    *            没有这个键的家 = 不查余额（手工新建的家也一样）。
    *
-   * 六种方案分别对应：sub2api / new_api / deepseek / opencode（OpenCode Go）/
-   * sensenova（商汤日日新）/ zhipu（智谱）。**方案不是用户选的**，是这张卡
-   * 「这一家是谁」的派生事实 —— 所以它写在这里，不在表单里给下拉。
+   * 八种方案分别对应：sub2api / new_api / deepseek / opencode（OpenCode Go）/
+   * sensenova（商汤日日新）/ zhipu（智谱）/ zhipu_zai（智谱 z.ai 国际）/ openrouter。
+   * **方案不是用户选的**，是这张卡「这一家是谁」的派生事实 —— 所以它写在这里，
+   * 不在表单里给下拉。
    *
    * ── quirks 的取值（抄自 9Router 各家适配器，后端 customProviders 记录的字段）──
    *   urlSuffix          原样追加到出站 URL 的查询串（GLM / MiniMax 的
@@ -107,6 +108,10 @@
       quirks: {
         headers: { 'HTTP-Referer': 'https://endpoint-proxy.local', 'X-Title': 'Endpoint Proxy' },
       },
+      // 余额查询方案（后端 BALANCE_SCHEME_OPENROUTER）：同时查账户额度
+      // （/credits，所有 Key 共用）和当前 Key 额度（/key，Key 自己的上限），
+      // 取两者较小值。用该账号的 API Key，不需要额外配置。
+      balance: { scheme: 'openrouter' },
     },
     {
       key: 'huggingface', name: 'HuggingFace', icon: 'huggingface.png',

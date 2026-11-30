@@ -72,7 +72,7 @@ impl AccountStore {
             is_autoclaw_family(&record.provider()),
             "to_autoclaw_public_account 只接受 AutoClaw 系记录"
         );
-        let proxy = crate::server::core::proxies::describe_account_proxy(Some(&record.proxy()));
+        let proxy = crate::server::core::proxies::describe_account_proxy_for(Some(&record.proxy()), Some(record.id()));
         let token_tail = record
             .get("tokenTail")
             .and_then(Value::as_str)

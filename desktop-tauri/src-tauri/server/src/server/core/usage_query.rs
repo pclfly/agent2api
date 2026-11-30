@@ -177,7 +177,7 @@ async fn query_usage_inner(
 ) -> Result<Value, UsageFailure> {
     // 自定义提供商（含「预置 API」卡片建的那些）走**余额方案**那条路：它们
     // 没有 `ProviderKind`（不在注册表里），只有提供商记录上的 `balanceScheme`
-    // （七种方案见 `providers::custom::balance`）。这条分支必须在下面那句
+    // （八种方案见 `providers::custom::balance`）。这条分支必须在下面那句
     // 「未知的提供商」之前 —— 否则自定义账号会稳定撞上它。
     if crate::server::core::custom_providers::is_custom_provider_id(provider_id) {
         // 这家没有续期协议（四条链路都是静态凭证或账号密码），因此没有
@@ -258,7 +258,7 @@ fn is_guest(account: &Value) -> bool {
 /// 未知 provider id 一并跳过；显式指定 id 的调用路径仍会走到那条明确报错。
 ///
 /// 自定义提供商（含「预置 API」卡片建的那些）**不在注册表里**，能力来自提供商
-/// 记录上的余额方案（`balanceScheme`，七种方案见 `providers::custom::balance`）：
+/// 记录上的余额方案（`balanceScheme`，八种方案见 `providers::custom::balance`）：
 /// 有方案 = 这一家有余额查询（凭证没配上时那次查询给「未配置」，不是不支持）。
 ///
 /// ── 访客账号排除在这条判据之外（2026-10）─────────────────────

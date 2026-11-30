@@ -33,8 +33,9 @@ function checkUrl(text) {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
     throw new Invalid('订阅地址必须是 https（本机回环可用 http）');
   }
-  if (url.username || url.password || url.search || url.hash) {
-    throw new Invalid('URL 不得内嵌凭据、查询串或片段');
+  // 查询串与片段放行：订阅链接常见 ?token=… 形态；内嵌账号密码仍然拒绝。
+  if (url.username || url.password) {
+    throw new Invalid('URL 不得内嵌账号密码（去掉 user:pass@ 这一段）');
   }
   return url.toString();
 }
@@ -50,6 +51,7 @@ export class Manager {
     this.token = token;
     this.runSync = runSync ?? ((sub, dirs) => this._spawnSync(sub, dirs));
     this.configFile = path.join(dataDir, 'subscriptions.json');
+    this.testsFile = path.join(dataDir, 'pool-tests.json');
     this.kernel = new Kernel({ dataDir, getSubscriptions: () => this.configSubs() });
   }
 
@@ -237,6 +239,12 @@ export class Manager {
     if (next.length === config.subscriptions.length) return false;
     writeJson(this.configFile, { subscriptions: next });
     rmSync(this._dirs(id).state, { recursive: true, force: true });
+    const tests = readJson(this.testsFile, {});
+    let cleaned = false;
+    for (const key of Object.keys(tests)) {
+      if (key.startsWith(`${id}::`)) { delete tests[key]; cleaned = true; }
+    }
+    if (cleaned) writeJson(this.testsFile, tests);
     return true;
   }
 
@@ -320,41 +328,149 @@ export class Manager {
   }
 
 
+  _readTests() {
+    if (!this.testsFile) return {};
+    const raw = readJson(this.testsFile, {});
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  }
+
+  _recordTest(subId, name, result) {
+    const entry = {
+      ok: !!result?.ok,
+      ms: Number.isFinite(result?.ms) && result.ms >= 0 ? Math.round(result.ms) : 0,
+      at: Date.now(),
+      ...(result?.ok ? {} : { error: String(result?.error || '测速失败') }),
+    };
+    if (this.testsFile) {
+      const tests = this._readTests();
+      tests[`${subId}::${name}`] = entry;
+      writeJson(this.testsFile, tests);
+    }
+    return entry;
+  }
+
   pool() {
     const config = readJson(this.configFile, { subscriptions: [] });
+    const tests = this._readTests();
     const rows = [];
     for (const sub of config.subscriptions) {
       const available = this.kernel.availableFor({ ...sub, rawFile: path.join(this._dirs(sub.id).state, 'raw.bin') });
       for (const item of available) {
         rows.push({
-          subId: sub.id, subName: sub.name || sub.id, subEnabled: sub.enabled !== false,
-          name: item.name, selected: item.selected, port: item.port,
+          subId: sub.id,
+          subName: sub.name || sub.id,
+          subEnabled: sub.enabled !== false,
+          name: item.name,
+          enabled: item.enabled !== false,
+          listening: !!item.listening,
+          selected: !!item.listening,
+          port: item.port ?? null,
+          lastTest: tests[`${sub.id}::${item.name}`] || null,
         });
       }
     }
     return { rows };
   }
 
-  async toggleNode(subId, name, enabled) {
+  async setNodeEnabled(subId, name, enabled) {
+    if (typeof subId !== 'string' || !ID.test(subId) || typeof name !== 'string' || !name.trim()) {
+      throw new Invalid('缺少有效的订阅或节点名');
+    }
     const config = readJson(this.configFile, { subscriptions: [] });
     const sub = config.subscriptions.find((item) => item.id === subId);
     if (!sub) throw new Invalid('订阅不存在');
-    const current = new Set(sub.listen || []);
-    if (enabled) current.add(name); else current.delete(name);
-    sub.listen = [...current];
+    const disabled = new Set(sub.disabled || []);
+    const listen = new Set(sub.listen || []);
+    let listenChanged = false;
+    if (enabled) {
+      disabled.delete(name);
+    } else {
+      disabled.add(name);
+      if (listen.delete(name)) listenChanged = true;
+    }
+    sub.disabled = [...disabled];
+    sub.listen = [...listen];
     writeJson(this.configFile, config);
-    if (this.kernel.running()) {
+    if (listenChanged && this.kernel.running()) {
       try { await this.kernel.restart(); } catch { /* 状态里记录错误 */ }
     }
     return { pool: this.pool(), kernel: this.kernel.status() };
   }
 
-  async testNode(subId, name, options) {
-    if (typeof subId !== 'string' || !ID.test(subId) || typeof name !== 'string' || !name.trim()) throw new Invalid('缺少有效的订阅或节点名');
-    return this.kernel.testByName(subId, name, options);
+  async setNodeListen(subId, name, listening) {
+    if (typeof subId !== 'string' || !ID.test(subId) || typeof name !== 'string' || !name.trim()) {
+      throw new Invalid('缺少有效的订阅或节点名');
+    }
+    const config = readJson(this.configFile, { subscriptions: [] });
+    const sub = config.subscriptions.find((item) => item.id === subId);
+    if (!sub) throw new Invalid('订阅不存在');
+    const listen = new Set(sub.listen || []);
+    const disabled = new Set(sub.disabled || []);
+    if (listening) {
+      listen.add(name);
+      disabled.delete(name);
+    } else {
+      listen.delete(name);
+    }
+    sub.listen = [...listen];
+    sub.disabled = [...disabled];
+    writeJson(this.configFile, config);
+    if (listening) {
+      if (this.kernel.running()) {
+        try { await this.kernel.restart(); } catch { /* 状态里记录错误 */ }
+      } else if (this.kernel.installed()) {
+        try { await this.prepareKernel(); await this.kernel.start(); } catch { /* 状态里记录错误 */ }
+      }
+    } else if (this.kernel.running()) {
+      try { await this.kernel.restart(); } catch { /* 状态里记录错误 */ }
+    }
+    const port = this.kernel.listenersFor(subId).find((item) => item.name === name)?.port ?? null;
+    return { pool: this.pool(), kernel: this.kernel.status(), port };
   }
 
-  async batchToggle(items, enabled) {
+  async ensureListen(subId, name) {
+    if (typeof subId !== 'string' || !ID.test(subId) || typeof name !== 'string' || !name.trim()) {
+      throw new Invalid('缺少有效的订阅或节点名');
+    }
+    const config = readJson(this.configFile, { subscriptions: [] });
+    const sub = config.subscriptions.find((item) => item.id === subId);
+    if (!sub) throw new Invalid('订阅不存在');
+    if (sub.enabled === false) throw new Invalid('所属订阅已禁用，请先在订阅管理中启用');
+    const existingPort = this.kernel.running()
+      ? (this.kernel.listenersFor(subId).find((item) => item.name === name)?.port ?? null)
+      : null;
+    const disabled = new Set(sub.disabled || []);
+    const listen = new Set(sub.listen || []);
+    if (existingPort && listen.has(name) && !disabled.has(name)) {
+      return { alreadyListening: true, port: existingPort, pool: this.pool(), kernel: this.kernel.status() };
+    }
+    if (!this.kernel.installed()) throw new Invalid('内核未安装，无法开启节点监听，请先在代理池下载内核');
+    disabled.delete(name);
+    listen.add(name);
+    sub.disabled = [...disabled];
+    sub.listen = [...listen];
+    writeJson(this.configFile, config);
+    await this.prepareKernel();
+    if (this.kernel.running()) await this.kernel.restart();
+    else await this.kernel.start();
+    const port = this.kernel.listenersFor(subId).find((item) => item.name === name)?.port ?? null;
+    if (!port) throw new Error('未能为该节点分配监听端口，请检查内核状态或端口区间');
+    return { alreadyListening: false, port, pool: this.pool(), kernel: this.kernel.status() };
+  }
+
+  async toggleNode(subId, name, enabled) {
+    return this.setNodeListen(subId, name, enabled);
+  }
+
+  async testNode(subId, name, options) {
+    if (typeof subId !== 'string' || !ID.test(subId) || typeof name !== 'string' || !name.trim()) throw new Invalid('缺少有效的订阅或节点名');
+    const result = await this.kernel.testByName(subId, name, options);
+    if (options?.signal?.aborted) return result;
+    const saved = this._recordTest(subId, name, result);
+    return { ...result, at: saved.at };
+  }
+
+  async batchAction(items, action) {
     const config = readJson(this.configFile, { subscriptions: [] });
     const bySub = new Map();
     for (const item of items) {
@@ -362,18 +478,39 @@ export class Manager {
       if (!bySub.has(item.subId)) bySub.set(item.subId, new Set());
       bySub.get(item.subId).add(item.name);
     }
+    let listenChanged = false;
     for (const [subId, names] of bySub) {
       const sub = config.subscriptions.find((entry) => entry.id === subId);
       if (!sub) continue;
-      const current = new Set(sub.listen || []);
-      for (const name of names) { if (enabled) current.add(name); else current.delete(name); }
-      sub.listen = [...current];
+      const disabled = new Set(sub.disabled || []);
+      const listen = new Set(sub.listen || []);
+      for (const name of names) {
+        if (action === 'enable') {
+          disabled.delete(name);
+        } else if (action === 'disable') {
+          disabled.add(name);
+          if (listen.delete(name)) listenChanged = true;
+        } else if (action === 'listen') {
+          disabled.delete(name);
+          if (!listen.has(name)) { listen.add(name); listenChanged = true; }
+        } else if (action === 'unlisten') {
+          if (listen.delete(name)) listenChanged = true;
+        }
+      }
+      sub.disabled = [...disabled];
+      sub.listen = [...listen];
     }
     writeJson(this.configFile, config);
-    if (this.kernel.running()) {
+    if (action === 'listen' && !this.kernel.running() && this.kernel.installed()) {
+      try { await this.prepareKernel(); await this.kernel.start(); } catch { /* 状态记录错误 */ }
+    } else if (listenChanged && this.kernel.running()) {
       try { await this.kernel.restart(); } catch { /* 状态记录错误 */ }
     }
     return { pool: this.pool(), kernel: this.kernel.status() };
+  }
+
+  async batchToggle(items, enabled) {
+    return this.batchAction(items, enabled ? 'enable' : 'disable');
   }
 
   // 旧客户端仍收一次 JSON；新页面使用 /pool/test，谁先完成就先显示谁。
@@ -500,7 +637,7 @@ export function createServer(manager) {
       return send(200, {
         ok: true,
         version: 2,
-        features: ['file', 'nodes', 'syncAll', 'lastError', 'listen', 'kernel', 'poolNodeDelay'],
+        features: ['file', 'nodes', 'syncAll', 'lastError', 'listen', 'kernel', 'poolNodeDelay', 'poolPersistTest', 'poolListenColumn'],
         subscriptions: subscriptions.length,
         enabled: subscriptions.filter((sub) => sub.enabled).length,
         synced: subscriptions.filter((sub) => sub.lastSyncAt).length,
@@ -605,6 +742,24 @@ export function createServer(manager) {
           .catch((error) => send(400, { ok: false, error: error.message }));
         return;
       }
+      if (request.method === 'POST' && url.pathname === '/api/pool/enable') {
+        manager.setNodeEnabled(body?.subId, body?.name, body?.enabled !== false)
+          .then((result) => send(200, { ok: true, ...result }))
+          .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/api/pool/listen') {
+        manager.setNodeListen(body?.subId, body?.name, body?.listening !== false)
+          .then((result) => send(200, { ok: true, ...result }))
+          .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
+      if (request.method === 'POST' && url.pathname === '/api/pool/ensure-listen') {
+        manager.ensureListen(body?.subId, body?.name)
+          .then((result) => send(200, { ok: true, ...result }))
+          .catch((error) => send(400, { ok: false, error: error.message }));
+        return;
+      }
       if (request.method === 'POST' && url.pathname === '/api/pool/toggle') {
         manager.toggleNode(body?.subId, body?.name, body?.enabled !== false)
           .then((result) => send(200, { ok: true, ...result }))
@@ -613,8 +768,8 @@ export function createServer(manager) {
       }
       if (request.method === 'POST' && (url.pathname === '/api/pool/test' || url.pathname === '/api/pool/batch')) {
         if (url.pathname.endsWith('/batch') && body?.action !== 'test') {
-          if (!['enable', 'disable'].includes(body?.action) || !Array.isArray(body.items)) return send(400, { ok: false, error: '批量操作参数无效' });
-          manager.batchToggle(body.items, body.action === 'enable').then((result) => send(200, { ok: true, ...result }))
+          if (!['enable', 'disable', 'listen', 'unlisten'].includes(body?.action) || !Array.isArray(body.items)) return send(400, { ok: false, error: '批量操作参数无效' });
+          manager.batchAction(body.items, body.action).then((result) => send(200, { ok: true, ...result }))
             .catch((error) => send(400, { ok: false, error: error.message }));
           return;
         }

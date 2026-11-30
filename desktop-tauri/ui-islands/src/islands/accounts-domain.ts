@@ -117,8 +117,12 @@ export function customProviderOf(
  * 比「点开一个保存必然 400 的档」轻。
  */
 export function supportsProxyRotate(account: AccountRecord | null | undefined): boolean {
-  if (!account) return false
-  return isOpencodeZenProvider(customProviderOf(account), account.baseUrl)
+  // 只排除「没有账号」：那种情况连表单都不该打开（首屏列表未到、账号刚被删）。
+  // 任何存在的账号都可以轮询 —— 不按提供商、套餐或 IP 额度设限，与后端
+  // `proxy_rotate` 的通用语义一致（它只认 `{source:"rotate"}` 这个形状）。
+  // 早期曾只为 OpenCode Zen 免费档开放（那时上游按 IP 限流，轮换出口是解法），
+  // 但把使用建议当成准入规则会让其余账号永远看不到这个档。
+  return Boolean(account)
 }
 
 /**

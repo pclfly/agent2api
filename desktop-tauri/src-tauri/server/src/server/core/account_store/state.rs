@@ -442,6 +442,19 @@ impl StoredAccount {
         self.fields.insert("proxy".to_string(), proxy);
     }
 
+    /// 账号级链式第一跳代理配置（缺失返回 Value::Null；双跳时按 `frontProxy → proxy` 连接）
+    pub fn front_proxy(&self) -> Value {
+        self.fields.get("frontProxy").cloned().unwrap_or(Value::Null)
+    }
+
+    pub fn set_front_proxy(&mut self, proxy: Value) {
+        if proxy.is_null() {
+            self.fields.remove("frontProxy");
+        } else {
+            self.fields.insert("frontProxy".to_string(), proxy);
+        }
+    }
+
     // ── ZCode 账号字段 ──────────────────────────────────────
 
     /// 设备标识（`X-Device-Mid`）：领取与余额查询都要带，上游要求 **UUID 形态**

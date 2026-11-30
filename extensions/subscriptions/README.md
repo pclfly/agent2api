@@ -13,7 +13,7 @@ python -I -B test_sync.py
 
 `--emit-sidecar` 另写一份**含凭据**的 sidecar 节点文件（0600，原子替换），只包含
 `http/https/socks5/socks5h` 节点；`nodes.json` 与标准输出始终只有
-`credentialSha256`。`ss/vmess/trojan/vless` 需要内核转成本地端口，不进入该文件。
+`credentialSha256`。`ss/vmess/trojan/vless/anytls/hysteria2` 需要内核转成本地端口，不进入该文件。
 
 ## 代理内核（节点监听端口）
 
@@ -75,14 +75,13 @@ node web/server.mjs --data .\data --token-file .\seam.token --port 18081
 此时用 `http://127.0.0.1:<网关端口>` 直接打开面板。
 
 **取数约束**：只允许 `https`；`--allow-local-http` 只对 `127.0.0.1`/`::1`/`localhost`
-生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里（可填主机本身或父域，如 `example.com` 覆盖 `sub.example.com`）；URL 不得内嵌凭据、
-查询串或片段；不跟随跨源重定向；不读错误响应正文；正文上限 4 MiB、节点上限 1000。
+生效，供离线测试。主机必须在 `state.json` 的 `allowHosts` 里（可填主机本身或父域，如 `example.com` 覆盖 `sub.example.com`）；URL 不得内嵌账号密码（`user:pass@`）；查询串与片段照常保留；不跟随跨源重定向；不读错误响应正文；正文上限 4 MiB、节点上限 1000。
 
 **解析**（`sync.mjs` 与历史 `sync.py` 行为一致）：接受三种正文：明文节点行、整段 base64 包裹、Clash YAML（含 base64 包裹
-的 YAML）。Clash 读取顶层 `proxies:` 的 `http/https/socks5/ss/vmess/trojan/vless`，
+的 YAML）。Clash 读取顶层 `proxies:` 的 `http/https/socks5/ss/vmess/trojan/vless/anytls/hysteria2`，
 不依赖 PyYAML；`proxy-groups`/`rules` 等其它键忽略，不支持的代理类型逐条跳过。
 节点列表识别 `ss`（SIP002 与整体 base64 两种）、`vmess`（base64 JSON）、`trojan`、
-`vless`。无法确定结构的行跳过并记行号，不猜格式；空订阅整份拒绝，避免用空结果
+`vless`、`anytls`、`hysteria2`（含 `hy2` 别名）。无法确定结构的行跳过并记行号，不猜格式；空订阅整份拒绝，避免用空结果
 覆盖现有清单。
 
 **凭据**：标准输出与 `nodes.json` 只有 `credentialSha256` 与稳定 `id`，永远不含
