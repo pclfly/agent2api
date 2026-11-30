@@ -380,13 +380,34 @@ async fn query_openrouter(
     let key_what = format!("{label} Key 额度");
     let management_key = query.access_token.trim();
     if management_key.is_empty() {
-        // 没配 Management Key：只读当前 Key 限额。账户余额不是「查询失败」，
-        // 而是「需要一份额外凭证」—— 用中性明细说明，不放进 warnings（否则
-        // 余额列会长期挂一个 ⚠）。
-        let key_info = get_json(&key_url, &key_headers, proxy, &key_what).await?;
-        let account_note = Some("需 Management Key".to_string());
-        return parse::parse_openrouter(None, Some(&key_info), Vec::new(), account_note)
-            .ok_or_else(|| invalid_response(label));
+        // 没配 Management Key：仍先用账号自己的 Key 试一次 `/credits` ——
+        // OpenRouter 官方要求管理密钥，但兼容 OpenRouter 的自建/中转端点往往
+        // 允许普通 Key 读账户余额，能读到就不必再让用户多配一把密钥。
+        // 认不出来（401/403）时按「需要一份额外凭证」处理：只给中性说明，
+        // 不放进 warnings（否则余额列会长期挂一个 ⚠）。
+        let credits_url = build_url(base_url, Api::OpenRouterCredits)?;
+        let credits_what = format!("{label} 账户余额");
+        let (credits_try, key_info) = tokio::join!(
+            get_json(&credits_url, &key_headers, proxy, &credits_what),
+            get_json(&key_url, &key_headers, proxy, &key_what),
+        );
+        let key_info = key_info?;
+        return match credits_try {
+            Ok(credits) => parse::parse_openrouter(Some(&credits), Some(&key_info), Vec::new(), None)
+                .ok_or_else(|| invalid_response(label)),
+            Err(error) if matches!(error.status_code, 401 | 403) => {
+                let account_note = Some("账户余额需 Management Key".to_string());
+                parse::parse_openrouter(None, Some(&key_info), Vec::new(), account_note)
+                    .ok_or_else(|| invalid_response(label))
+            }
+            Err(error) => {
+                // 端点没说「没权限」而是别的错：如实记一条 warning，Key 读数照常给。
+                let account_note = Some("账户余额未读取".to_string());
+                let warnings = vec![format!("账户余额读取失败：{}", error.message)];
+                parse::parse_openrouter(None, Some(&key_info), warnings, account_note)
+                    .ok_or_else(|| invalid_response(label))
+            }
+        };
     }
 
     let credits_url = build_url(base_url, Api::OpenRouterCredits)?;

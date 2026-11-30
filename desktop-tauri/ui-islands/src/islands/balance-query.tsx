@@ -173,7 +173,7 @@ export const BALANCE_SCHEME_SPECS: Record<BalanceScheme, BalanceSchemeSpec> = {
   openrouter: {
     label: 'OpenRouter',
     endpoint: '{base}/key + {base}/credits（Management Key）',
-    note: t('默认用这条账号的 API Key 查询当前 Key 的限额（/key）；账户级余额需要另外填 OpenRouter Management Key（管理密钥，不是转发用的 API Key，在 OpenRouter 控制台 Settings → Management Keys 生成），填了才会查 /credits 并与 Key 限额取较小值。没填 Management Key 时只能看到 Key 限额；Key 没设限额则读不到余额。免费层账号余额为 0 仍可使用免费模型，不要给这类账号配置余额限制器。'),
+    note: t('默认用这条账号的 API Key 查询当前 Key 的限额（/key）；账户级余额（也就是控制台看到的剩余金额）需要另外填 OpenRouter 的 Management Key —— 它不是转发用的 API Key，要在 OpenRouter 控制台的 Settings → Management Keys 里单独创建。填了之后才会查 /credits，并与 Key 限额取较小值。没填时余额列显示「账户余额需 Management Key」：因为账户级余额这个接口不认普通 Key，而 Key 本身没设限额时也没有别的可读数字。免费层账号余额为 0 仍可使用免费模型，不要给这类账号配置余额限制器。'),
     fields: [
       {
         key: 'accessToken',

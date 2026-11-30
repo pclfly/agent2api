@@ -164,14 +164,14 @@ fn key_only_without_management_key_is_not_shared_pool() {
         None,
         Some(&key),
         vec![],
-        Some("需 Management Key".to_string()),
+        Some("账户余额需 Management Key".to_string()),
     )
     .expect("openrouter doc");
 
     assert_eq!(doc["available"].as_f64(), Some(1.0));
     assert!(doc["sharedPool"].as_bool().is_none());
     assert_eq!(doc["groupPercent"].as_f64(), Some(20.0));
-    assert_eq!(doc["balanceView"].as_str(), Some("需 Management Key"));
+    assert_eq!(doc["balanceView"].as_str(), Some("账户余额需 Management Key"));
     assert!(doc["warnings"].as_array().is_none());
 
     let wallets = doc["wallets"].as_array().expect("wallets");
@@ -179,7 +179,7 @@ fn key_only_without_management_key_is_not_shared_pool() {
     assert_eq!(wallets[0]["type"].as_str(), Some("key"));
     assert_eq!(wallets[0]["balance"].as_f64(), Some(1.0));
     assert_eq!(wallets[1]["type"].as_str(), Some("management_key"));
-    assert_eq!(wallets[1]["balanceView"].as_str(), Some("需 Management Key"));
+    assert_eq!(wallets[1]["balanceView"].as_str(), Some("账户余额需 Management Key"));
 }
 
 #[test]
@@ -189,13 +189,13 @@ fn key_only_unlimited_has_no_available_number() {
         None,
         Some(&key),
         vec![],
-        Some("需 Management Key".to_string()),
+        Some("账户余额需 Management Key".to_string()),
     )
     .expect("openrouter doc");
 
     assert!(doc["available"].is_null());
     assert!(doc["sharedPool"].as_bool().is_none());
-    assert_eq!(doc["balanceView"].as_str(), Some("需 Management Key"));
+    assert_eq!(doc["balanceView"].as_str(), Some("账户余额需 Management Key"));
     let wallets = doc["wallets"].as_array().expect("wallets");
     assert_eq!(wallets[0]["type"].as_str(), Some("key"));
     assert_eq!(wallets[0]["unlimited"].as_bool(), Some(true));
