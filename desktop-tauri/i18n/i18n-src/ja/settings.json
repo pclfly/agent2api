@@ -1312,7 +1312,7 @@
   "请填一个分组名": "グループ名を入力してください",
   "请填写管理员账号（64 字符以内）": "管理者アカウントを入力してください（64 文字以内）",
   "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，password=OfflineUiFixture07，联系人 qa-ui@mail-fixture.internal / 16000000041，订单 order_id=16000000041": "sk-proj-UNIT-UI-FIXTURE-00000000 と password=OfflineUiFixture07、連絡先 qa-ui@mail-fixture.internal / 16000000041、注文 order_id=16000000041 を確認してください",
-  "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，联系人 qa-ui@mail-fixture.internal / 16000000041，订单 order_id=16000000041": "sk-proj-UNIT-UI-FIXTURE-00000000、連絡先 qa-ui@mail-fixture.internal / 16000000041、注文 order_id=16000000041 を確認してください",
+  "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，联系人 a@example.com / 16000000041，订单 order_id=16000000041": "sk-proj-UNIT-UI-FIXTURE-00000000、連絡先 a@example.com / 16000000041、注文 order_id=16000000041 を確認してください",
   "请求发出后等待上游响应头的最大时间（秒），默认 300 秒，范围 1~3600。": "リクエスト送出後、アップストリームのレスポンスヘッダーを待つ最大時間（秒）。デフォルト 300 秒、範囲 1～3600。",
   "请求已断开，但恢复仍在后台进行 —— 请等待进度弹窗给出结果": "通信が切断されましたが復元はバックグラウンドで継続中です。進捗ダイアログの結果をお待ちください",
   "请求带有不同软件的标识，未自动归类；可用自定义规则明确归属。": "異なるソフトウェアの識別情報が含まれるため、自動分類しませんでした。カスタムルールで分類先を指定できます。",

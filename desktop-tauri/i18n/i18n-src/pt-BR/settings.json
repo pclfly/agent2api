@@ -1313,7 +1313,7 @@
   "请填一个分组名": "Informe um nome de grupo",
   "请填写管理员账号（64 字符以内）": "Preencha a conta de administrador (até 64 caracteres)",
   "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，password=OfflineUiFixture07，联系人 qa-ui@mail-fixture.internal / 16000000041，订单 order_id=16000000041": "Verifique sk-proj-UNIT-UI-FIXTURE-00000000, password=OfflineUiFixture07, contato qa-ui@mail-fixture.internal / 16000000041, order_id=16000000041",
-  "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，联系人 qa-ui@mail-fixture.internal / 16000000041，订单 order_id=16000000041": "Verifique sk-proj-UNIT-UI-FIXTURE-00000000, contato qa-ui@mail-fixture.internal / 16000000041, order_id=16000000041",
+  "请帮我查看 sk-proj-UNIT-UI-FIXTURE-00000000，联系人 a@example.com / 16000000041，订单 order_id=16000000041": "Verifique sk-proj-UNIT-UI-FIXTURE-00000000, contato a@example.com / 16000000041, order_id=16000000041",
   "请求发出后等待上游响应头的最大时间（秒），默认 300 秒，范围 1~3600。": "Tempo máximo de espera pelos cabeçalhos de resposta do upstream após o envio da requisição (segundos), padrão 300 segundos, faixa 1~3600.",
   "请求已断开，但恢复仍在后台进行 —— 请等待进度弹窗给出结果": "A requisição desconectou, mas a restauração segue em segundo plano — aguarde o resultado na janela de progresso",
   "请求带有不同软件的标识，未自动归类；可用自定义规则明确归属。": "A requisição contém identificadores de aplicativos diferentes e não foi classificada automaticamente. Use uma regra personalizada para atribuí-la.",
