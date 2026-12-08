@@ -23,10 +23,14 @@
 | 文件 | 引入点 | 用途 |
 |---|---|---|
 | `upstream/usage/credit.rs` | `core/upstream/usage.rs` 的 `mod credit` | 计费读数的单位与来源判定（原生积分 / 上游 USD / 未知） |
+| `db/bridge.rs` | `db/schema.rs` 的 `mod bridge` | 分支 schema 桥接：按实际表/列/索引识别两条历史，只补可证明缺失的对象 |
+| `db/bridge_tests.rs` | 由 `db/bridge.rs` 以 `#[cfg(test)]` 挂载 | 桥接回归测试；放在这里只为让官方 `db/schema_tests.rs` 保持与上游逐字节一致 |
 | `route_seam/` | `server/mod.rs` 的 `route_seam` 模块声明 | 路由接缝 v1：候选校验、DNS 钉住、租约记账、mock 集成测试 |
 | `route_seam/model.rs` | 不参与编译 | 接缝契约的独立模型，`rustc --test` 直接运行 |
 
 ## 不属于这里的东西
 
-- 数据库 schema 桥接、请求终态写入这类**必须嵌进官方控制流**的改动：仍以最小补丁落在官方文件。
+- 请求终态写入这类**没有独立实现、只能嵌进官方控制流**的改动：仍以最小补丁落在官方文件。
 - 只读报表、打包、提示词转换等独立工具：放仓库根 `extensions/`，完全不进编译。
+
+判据是「能不能整体搬走」：有独立实现的（如 schema 桥接、余额查询）实现放本目录，官方文件里只留挂载行和必要的控制流钩子；没有独立实现、改的就是官方那几行的，仍留在官方文件里。
