@@ -25,6 +25,8 @@
 | `upstream/usage/credit.rs` | `core/upstream/usage.rs` 的 `mod credit` | 计费读数的单位与来源判定（原生积分 / 上游 USD / 未知） |
 | `db/bridge.rs` | `db/schema.rs` 的 `mod bridge` | 分支 schema 桥接：按实际表/列/索引识别两条历史，只补可证明缺失的对象 |
 | `db/bridge_tests.rs` | 由 `db/bridge.rs` 以 `#[cfg(test)]` 挂载 | 桥接回归测试；放在这里只为让官方 `db/schema_tests.rs` 保持与上游逐字节一致 |
+| `providers/balance_openrouter.rs` | `core/providers/custom/balance.rs` 的 `mod balance_openrouter` | OpenRouter 余额查询（官方方案表里没有的一家） |
+| `providers/balance_openrouter_parse.rs` | 由 `balance_openrouter.rs` 挂载 | OpenRouter 响应解析与回归测试 |
 | `route_seam/` | `server/mod.rs` 的 `route_seam` 模块声明 | 路由接缝 v1：候选校验、DNS 钉住、租约记账、mock 集成测试 |
 | `route_seam/model.rs` | 不参与编译 | 接缝契约的独立模型，`rustc --test` 直接运行 |
 
