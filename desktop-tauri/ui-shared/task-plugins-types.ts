@@ -1,3 +1,5 @@
+import type { PackInstallSource } from './plugins'
+
 export type TaskFieldType =
   | 'text'
   | 'password'
@@ -56,6 +58,7 @@ export type TaskPlugin = {
   description: string
   version: string
   source: 'official' | 'local' | 'third-party'
+  sourceInfo?: PackInstallSource | null
   signed: boolean
   enabled: boolean
   icon: string
@@ -80,12 +83,22 @@ export type TaskPluginStoreItem = {
   version: string | null
   icon: string | null
   downloads?: number | null
+  stars?: number | null
+  repository?: string | null
   homepage: string | null
   page: string | null
   notes: string | null
   publishedAt: string | null
   prerelease: boolean
   requireSigned: boolean
+  sourceKind?: 'official' | 'community_wasm' | 'custom_source'
+  sourceId?: string | null
+  sourceName?: string | null
+  domains?: string[]
+  notify?: boolean
+  fieldsCount?: number
+  actionsCount?: number
+  statusFieldsCount?: number
   installed: boolean
   updatable: boolean
   asset: { target: string; url: string; size: number; sha256?: string | null } | null
@@ -96,8 +109,13 @@ export type TaskPluginUpdate = {
   current: string
   latest: string
   notes?: string | null
+  page?: string | null
   publishedAt?: string | null
   prerelease?: boolean
+  sourceKind?: 'official' | 'community_wasm' | 'custom_source'
+  sourceId?: string | null
+  sourceName?: string | null
+  repository?: string | null
 }
 
 export type TaskPluginsPayload = {
@@ -108,10 +126,103 @@ export type TaskPluginsPayload = {
 
 export type TaskProxyOption = {
   id: string
-  name: string
-  protocol: string
-  host: string
-  port: number
+  name?: string
+  source?: string
+  enabled?: boolean
+  protocol?: string
+  host?: string
+  port?: number | null
+  resolved?: { protocol?: string; host?: string; port?: number | null; label?: string } | null
+  resolveError?: string | null
+}
+
+export type TaskProxySelectItem = {
+  value: string
+  label: string
+  disabled?: boolean
+}
+
+export function formatTaskProxyAddress(item: TaskProxyOption): string {
+  const proxy = item.resolved || item
+  if (proxy.protocol && proxy.host && proxy.port) {
+    const host = proxy.host.includes(':') && !proxy.host.startsWith('[') ? `[${proxy.host}]` : proxy.host
+    return `${String(proxy.protocol).toLowerCase()}://${host}:${proxy.port}`
+  }
+  return item.resolved?.label || ''
+}
+
+export function formatTaskProxyOptionLabel(item: TaskProxyOption, t: TaskTranslate): string {
+  const name = item.name || item.id
+  const parts = [
+    item.source === 'clash' ? 'EasyClash' : '',
+    item.resolveError ? t('解析失败') : formatTaskProxyAddress(item),
+    item.enabled === false ? t('已禁用') : '',
+  ].filter(Boolean)
+  return parts.length ? t('{name}（{parts}）', { name, parts: parts.join(' · ') }) : name
+}
+
+export function isTaskProxySelectable(item: TaskProxyOption): boolean {
+  return item.enabled !== false && !item.resolveError
+}
+
+export function formatTaskProxyLabel(
+  proxyId: string,
+  proxies: TaskProxyOption[],
+  t: TaskTranslate,
+  directLabel = t('直连（不使用代理）'),
+): string {
+  if (!proxyId) return directLabel
+  const found = proxies.find(item => item.id === proxyId)
+  return found ? formatTaskProxyOptionLabel(found, t) : `${proxyId}${t('（不可用）')}`
+}
+
+export function describeTaskProxySelection(
+  proxyId: string,
+  proxies: TaskProxyOption[],
+  t: TaskTranslate,
+  options: { directLabel?: string; poolReady?: boolean; poolError?: string | null } = {},
+): {
+  value: string
+  label: string
+  title: string
+  broken: boolean
+  items: TaskProxySelectItem[]
+} {
+  const directLabel = options.directLabel ?? t('直连（不使用代理）')
+  const value = proxyId || '__direct__'
+  const found = proxyId ? proxies.find(item => item.id === proxyId) : undefined
+  const label = formatTaskProxyLabel(proxyId, proxies, t, directLabel)
+  const missing = Boolean(proxyId && options.poolReady !== false && !found)
+  const broken = Boolean(found && !isTaskProxySelectable(found)) || missing
+
+  const items: TaskProxySelectItem[] = [{ value: '__direct__', label: directLabel }]
+  for (const item of proxies) {
+    items.push({
+      value: item.id,
+      label: formatTaskProxyOptionLabel(item, t),
+      disabled: !isTaskProxySelectable(item),
+    })
+  }
+  if (options.poolReady === false) {
+    items.push({ value: '__hint_pool__', label: t('正在读取代理列表…'), disabled: true })
+  } else if (!proxies.length) {
+    items.push({
+      value: '__hint_pool__',
+      label: options.poolError ? t('代理列表读取失败（重试中）') : t('还没有代理（去「网络代理」页添加）'),
+      disabled: true,
+    })
+  }
+  if (proxyId && !found) {
+    items.push({ value: proxyId, label })
+  }
+
+  let title = label
+  if (found?.resolveError) {
+    title = t('代理不可用：{error}', { error: found.resolveError })
+  } else if (found?.enabled === false) {
+    title = t('「{name}」已在「网络代理」页禁用，请先启用它或换一条', { name: found.name || found.id })
+  }
+  return { value, label, title, broken, items }
 }
 
 export type TaskJob = {

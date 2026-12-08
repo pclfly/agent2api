@@ -67,7 +67,16 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    ok_json(json!({
+    let expected_icons_rev = query
+        .get("iconsRev")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let (provider_icons, provider_icons_rev) = crate::server::core::blocking::in_place(
+        crate::server::core::plugin_host::provider_icons_with_rev,
+    );
+    let icons_unchanged = expected_icons_rev.as_deref() == Some(provider_icons_rev.as_str());
+    let mut payload = json!({
         "health": {
             "upstreamConfigured": configured,
             "upstreamBaseUrl": summary.get("baseUrl").cloned().unwrap_or(Value::Null),
@@ -99,7 +108,9 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 同一份合并结果：界面上的模型清单必须等于客户端能拿到的清单，否则用户会照着一个
         // 路由不到的模型名去调（改造前这里只读 workbuddy 单家，另三家在界面上不可见）。
         // 每条另带 provider / providerLabel，供网关页按家分组。
-        "models": crate::server::core::providers::catalog::session_models(state.store()),
+        "models": crate::server::core::blocking::in_place(|| {
+            crate::server::core::providers::catalog::session_models(state.store())
+        }),
         // 启动期的历史统计整理是否还在后台跑（模型维度回填 / 来源维度回填 /
         // 保留期裁剪）。界面可据此显示一条轻提示；它不影响账号与转发。
         "maintenance": { "running": state.startup_maintenance_running() },
@@ -116,9 +127,16 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 没申报的家不在表里 —— 界面走自己的兜底表，旧插件照常工作。
         "accountFeatures": account_features(),
         "desktopLaunch": crate::server::core::plugin_host::wasm::desktop_launch::summaries(),
-        "providerIcons": crate::server::core::blocking::in_place(crate::server::core::plugin_host::provider_icons),
+        "desktopLaunchHost": crate::server::core::plugin_host::wasm::desktop_launch::host_status(),
+        "providerIconsRev": provider_icons_rev,
         "pluginStartup": plugin_startup,
-    }))
+    });
+    if icons_unchanged {
+        payload["providerIconsUnchanged"] = Value::Bool(true);
+    } else {
+        payload["providerIcons"] = provider_icons;
+    }
+    ok_json(payload)
 }
 
 /// 插件与内置订阅共用的公开账号能力表。

@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { store, useStore } from './core/store'
+import { ConnectionBanner } from './ui/ConnectionBanner'
 import { NavigationDock, ToastHost } from './ui/components'
 import { AccountDetailSheet } from './views/AccountSheets'
 import { AddAccountSheet } from './views/CheckinAndAddSheets'
@@ -24,6 +25,7 @@ import {
 import { NotificationSheet } from './views/NotificationSheet'
 import { OauthSheet } from './views/OauthSheet'
 import { PricingSheet } from './views/PricingSheet'
+import { UsageScheduleSheet } from './views/UsageScheduleSheet'
 import { SettingsView } from './views/SettingsView'
 
 function ActiveSheetHost() {
@@ -52,6 +54,8 @@ function ActiveSheetHost() {
       return <LogsSheet onClose={close} />
     case 'forwarding-config':
       return <ForwardingConfigSheet onClose={close} />
+    case 'usage-schedule':
+      return <UsageScheduleSheet onClose={close} />
     case 'password':
       return <PasswordSheet onClose={close} />
     case 'notifications':
@@ -129,6 +133,7 @@ export function App() {
     return (
       <>
         <AuthGateView mode={authLost} />
+        <ConnectionBanner />
         <ActiveSheetHost />
         <ToastHost />
       </>
@@ -146,6 +151,7 @@ export function App() {
       {tab === 'keys' ? <KeysView /> : null}
       {tab === 'chat' ? <ChatView /> : null}
       {tab === 'settings' ? <SettingsView /> : null}
+      <ConnectionBanner />
       <NavigationDock />
       <ActiveSheetHost />
       <ToastHost />

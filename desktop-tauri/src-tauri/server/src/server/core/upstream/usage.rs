@@ -40,6 +40,7 @@
 //! 所以所有方法都吞掉异常、不 panic —— 统计少记一条是可接受的，把用户请求
 //! 搞坏不可接受（release 是 panic=abort，一次 panic 会带走整个桌面应用）。
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
@@ -58,7 +59,8 @@ pub use attempt::{
     MAX_ATTEMPT_ACCOUNT_CHARS, MAX_ATTEMPT_RETRY_REASON_CHARS, MAX_ATTEMPT_NOTICE_CHARS,
 };
 
-pub(super) use credit::{credit_field, credit_from_object};
+// 上游 3.6.4 的图片转发会直接读积分字段，可见性放开到 core（仍不出网关核心）。
+pub(in crate::server::core) use credit::{credit_field, credit_from_object};
 pub use credit::{CreditReading, CreditSource};
 
 use crate::server::logging;
@@ -74,6 +76,7 @@ pub struct UsageTokens {
     pub cache_read: i64,
     pub cache_creation: i64,
     pub cache_creation_1h: i64,
+    pub reasoning: i64,
     pub credit: Option<CreditReading>,
 }
 
@@ -102,6 +105,7 @@ fn usage_with_credit(usage: &Value, credit: Option<CreditReading>) -> Option<Usa
         cache_read: tokens.cache_read.unwrap_or(0).saturating_add(tokens.deferred_cache_read.unwrap_or(0)),
         cache_creation: tokens.cache_creation.unwrap_or(0).saturating_add(tokens.deferred_cache_write.unwrap_or(0)),
         cache_creation_1h: tokens.cache_creation_1h.unwrap_or(0),
+        reasoning: tokens.reasoning.unwrap_or(0),
         credit,
     })
 }
@@ -166,6 +170,58 @@ impl LogPhase {
     }
 }
 
+/// 单条上下游 Request ID 存入库与遥测的字符上限（防恶意超长头撑爆 `requests` 表）。
+pub(crate) const MAX_REQUEST_ID_CHARS: usize = 256;
+
+/// 规整上下游 Request ID：去首尾空白、剔除控制字符并按上限截断。
+pub(crate) fn clamp_request_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_REQUEST_ID_CHARS)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// 常见上游/下游请求追踪头，按优先级取第一个非空值，并保留头名。
+pub(crate) fn request_id_from(headers: &axum::http::HeaderMap) -> String {
+    const NAMES: [&str; 6] = [
+        "x-request-id",
+        "request-id",
+        "x-amzn-requestid",
+        "x-correlation-id",
+        "cf-ray",
+        "x-trace-id",
+    ];
+    for name in NAMES {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            let value = clamp_request_id(value);
+            if !value.is_empty() {
+                return clamp_request_id(&format!("{name}: {value}"));
+            }
+        }
+    }
+    String::new()
+}
+
+tokio::task_local! {
+    static DOWNSTREAM_REQUEST_ID: String;
+}
+
+pub(crate) async fn scope_downstream_request_id_from_headers<F: Future>(
+    headers: &axum::http::HeaderMap,
+    work: F,
+) -> F::Output {
+    DOWNSTREAM_REQUEST_ID.scope(request_id_from(headers), work).await
+}
+
+pub(crate) fn current_downstream_request_id() -> String {
+    DOWNSTREAM_REQUEST_ID
+        .try_with(|value| value.clone())
+        .unwrap_or_default()
+}
+
 /// 记账点要的最终快照（一次性读走，避免读字段时逐次加锁）
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
@@ -218,31 +274,35 @@ pub struct TelemetrySnapshot {
     pub upstream_reasoning: String,
     /// 实际发给上游的协议（空串 = 尚未选定上游或转发前已失败）。
     pub upstream_protocol: String,
+    /// 下游（客户端 → 网关）带来的 x-request-id / cf-ray（含来源头名）。
+    pub downstream_request_id: String,
+    /// 上游响应头里的 x-request-id / cf-ray（含来源头名；有值时优先于下游）。
+    pub upstream_request_id: String,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub total_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
     pub cache_creation_1h_tokens: i64,
+    pub reasoning_tokens: i64,
     /// 上游本次计费读数（`None` = 缺测，来源未知时保留原数）。
     ///
     /// 与 token 四件套同一「最后一次上报覆盖」口径：一次请求可能有多轮尝试，
     /// 终态记账只保留最后那次上游 `usage` 里的值（与 prompt / completion 同源）。
     pub credit: Option<CreditReading>,
     pub quota_channel: String,
-    /// 上游首帧到达的**绝对时刻**（毫秒 Unix 时间戳；None = 全程没有帧到达，
-    /// 例如转发前就失败 / 请求尚未开始下发）。
-    ///
-    /// 为什么存绝对时刻而不是相对耗时：采集点（响应流）与记账点（请求收尾）
-    /// 分布在两处，「请求开始时刻」只有记账点知道 —— 存绝对值让采集点完全
-    /// 不需要知道口径，减法在记账点做一次（`record_entry`），与 durationMs
-    /// 用同一个 `started_at`，两列的参考点不可能各说各话。
-    ///
-    /// 对应 OmniProxy 请求日志的 `ttfb_ms`（time to first byte）：它回答
-    /// 「上游多久开始吐内容」，把「等上游出首字」与「生成完整段内容」两段
-    /// 耗时分开 —— 只有 durationMs 时，一个 30 秒的请求看不出是上游慢
-    /// 还是内容长。
+    /// 上游首字/首帧到达的**绝对时刻**（毫秒 Unix 时间戳；流式场景由首个真实内容帧写入，
+    /// 非流式或空内容流退回传输首帧 `first_frame_at`）。
     pub first_response_at: Option<i64>,
+    /// 传输层首个字节到达的绝对时刻（仅作无内容增量时的首响兜底，不直接触发流式阶段）。
+    pub first_frame_at: Option<i64>,
+    /// 流式响应首个真实内容增量（正文/思考/工具调用）到达的绝对时刻。
+    pub first_content_at: Option<i64>,
+    /// 流式响应结束时由 `StreamTimingTracker` 提交的紧凑采样摘要。
+    pub stream_timing: Option<super::stream_timing::StreamTimingSummary>,
+    /// 思考合并前的上游流式采样摘要（单轮转发有效；多轮自动续写清零回落 `stream_timing`）。
+    pub upstream_stream_timing: Option<super::stream_timing::StreamTimingSummary>,
+    pub upstream_timing_rounds: usize,
     /// 当前所处的转发阶段（见 [`LogPhase`]；槽位一建出来就是「连接中」）。
     ///
     /// 只在**在途**期间有意义：收尾记账不把它写进明细（终态行的 `phase` 列
@@ -309,7 +369,7 @@ pub struct TelemetrySnapshot {
     pub attempts_detail: Vec<AttemptDetail>,
     pub route: Option<Value>,
     pub(crate) vision_calls: Vec<super::vision_compat::VisionCall>,
-    route_revision: u64,
+    pub route_revision: u64,
 }
 
 /// 一个被命中的敏感词及其次数（`TelemetrySnapshot::sensitive_hits` 的元素）。
@@ -348,6 +408,18 @@ pub fn normalize_protocol(raw: &str) -> String {
         "images_generations" | "image_generations" | "/images/generations" | "/v1/images/generations" => "images_generations".to_string(),
         "images_edits" | "image_edits" | "/images/edits" | "/v1/images/edits" => "images_edits".to_string(),
         "images" | "openai_images" | "/images" => "images".to_string(),
+        "embeddings" | "embedding" | "openai_embeddings" | "/embeddings" | "/v1/embeddings" => {
+            "embeddings".to_string()
+        }
+        "rerank" | "reranks" | "cohere_rerank" | "/rerank" | "/v1/rerank" | "/v2/rerank" => {
+            "rerank".to_string()
+        }
+        "decisions" | "decision" | "openai_decisions" | "/decisions" | "/v1/decisions" => {
+            "decisions".to_string()
+        }
+        "systemone" | "system_one" | "system-one" | "typesafe_systemone" | "/systemone" | "/v1/systemone" => {
+            "systemone".to_string()
+        }
         "claude_cli" => "claude_cli".to_string(),
         "ai_sdk_ndjson" => "ai_sdk_ndjson".to_string(),
         "chatglm_snapshot" => "chatglm_snapshot".to_string(),
@@ -502,6 +574,10 @@ pub struct RequestTelemetry {
     /// 轮询）手上只有 telemetry，令牌放这里它们才够得着；接线在入口 handler
     /// （`api::chat` / `api::protocol` 在 `record_started` 之后装入）。
     cancel: Mutex<Option<Arc<super::cancellation::CancelToken>>>,
+    /// 并发请求胜出分支的回传镜像：分支胜出后把后续流式用量/首字/错误同步回主请求遥测。
+    mirror: Mutex<Option<Arc<RequestTelemetry>>>,
+    /// 选路准入阶段发生的本地排队等待提示（下一次 `note_attempt_started` 时自动写入该次尝试的 notice）。
+    pending_queue_notice: Mutex<Option<String>>,
 }
 
 impl Default for RequestTelemetry {
@@ -516,8 +592,10 @@ impl RequestTelemetry {
     }
 
     fn with_replay_guard(replay_guard: Arc<super::replay_guard::ReplayGuard>) -> Self {
+        let mut snapshot = TelemetrySnapshot::default();
+        snapshot.downstream_request_id = current_downstream_request_id();
         Self {
-            inner: Mutex::new(TelemetrySnapshot::default()),
+            inner: Mutex::new(snapshot),
             replay_guard,
             model_key: None,
             prompt_request: Mutex::new(None),
@@ -528,6 +606,8 @@ impl RequestTelemetry {
             capture: Mutex::new(None),
             live: Mutex::new(LiveWrite::default()),
             cancel: Mutex::new(None),
+            mirror: Mutex::new(None),
+            pending_queue_notice: Mutex::new(None),
         }
     }
 
@@ -550,6 +630,128 @@ impl RequestTelemetry {
         telemetry.prompt_request = Mutex::new(self.prompt_request());
         telemetry.ensure_id(&super::request::new_request_id());
         telemetry
+    }
+
+    /// 并发请求单个分支的隔离遥测：独立 ReplayGuard 与独立取消令牌，不直接回写进行中行。
+    pub(crate) fn for_parallel_branch(
+        &self,
+        cancel: Arc<super::cancellation::CancelToken>,
+    ) -> Arc<Self> {
+        let mut telemetry = Self::new();
+        telemetry.model_key = self.model_key.clone();
+        telemetry.prompt_request = Mutex::new(self.prompt_request());
+        telemetry.ensure_id(&self.id());
+        telemetry.set_cancel_token(cancel);
+        Arc::new(telemetry)
+    }
+
+    fn mirror_target(&self) -> Option<Arc<RequestTelemetry>> {
+        self.mirror
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 并发请求某一路胜出后：把胜出分支的当前快照与全量尝试链合并到主请求遥测，
+    /// 并把胜出分支后续流式上报镜像回主遥测（确保 Token 用量/首字/错误完整归属主请求）。
+    pub(crate) fn adopt_parallel_winner(
+        self: &Arc<Self>,
+        winner: &Arc<Self>,
+        attempts: Vec<AttemptDetail>,
+        parallel_summary: Value,
+    ) {
+        let snap = winner.snapshot();
+        {
+            let mut guard = self.lock();
+            guard.provider = snap.provider;
+            guard.account_id = snap.account_id;
+            guard.account_name = snap.account_name;
+            guard.upstream_model = snap.upstream_model;
+            guard.upstream_reasoning = snap.upstream_reasoning;
+            guard.upstream_protocol = snap.upstream_protocol;
+            guard.upstream_request_id = snap.upstream_request_id;
+            guard.quota_channel = snap.quota_channel;
+            if snap.prompt_tokens > 0 || snap.completion_tokens > 0 || snap.total_tokens > 0 || snap.credit.is_some() {
+                guard.prompt_tokens = snap.prompt_tokens;
+                guard.completion_tokens = snap.completion_tokens;
+                guard.total_tokens = snap.total_tokens;
+                guard.cache_read_tokens = snap.cache_read_tokens;
+                guard.cache_creation_tokens = snap.cache_creation_tokens;
+                guard.cache_creation_1h_tokens = snap.cache_creation_1h_tokens;
+                guard.reasoning_tokens = snap.reasoning_tokens;
+                guard.credit = snap.credit;
+            }
+            if guard.first_frame_at.is_none() {
+                guard.first_frame_at = snap.first_frame_at;
+            }
+            if guard.first_content_at.is_none() {
+                guard.first_content_at = snap.first_content_at;
+            }
+            if guard.first_response_at.is_none() {
+                guard.first_response_at = snap.first_response_at;
+            }
+            if guard.stream_timing.is_none() {
+                guard.stream_timing = snap.stream_timing;
+            }
+            if guard.upstream_timing_rounds == 0 && snap.upstream_timing_rounds > 0 {
+                guard.upstream_timing_rounds = snap.upstream_timing_rounds;
+                guard.upstream_stream_timing = snap.upstream_stream_timing;
+            }
+            guard.sensitive_hits = snap.sensitive_hits;
+            guard.privacy_hits = snap.privacy_hits;
+            guard.privacy_reversible = guard.privacy_reversible || snap.privacy_reversible;
+            guard.attempts = attempts.len().max(1) as i64;
+            guard.attempts_detail = attempts.into_iter().take(MAX_ATTEMPT_DETAILS).collect();
+            let mut route = guard.route.take().unwrap_or_else(|| serde_json::json!({}));
+            if let Some(obj) = route.as_object_mut() {
+                obj.insert("parallel".into(), parallel_summary);
+                if let Some(winner_route) = snap.route.as_ref().and_then(Value::as_object) {
+                    if let Some(picked) = winner_route.get("picked") {
+                        obj.insert("picked".into(), picked.clone());
+                    }
+                    if let Some(picked_cand) = winner_route.get("pickedCandidate") {
+                        obj.insert("pickedCandidate".into(), picked_cand.clone());
+                    }
+                }
+            }
+            guard.route = Some(route);
+            guard.route_revision = guard.route_revision.wrapping_add(1);
+            if guard.first_content_at.is_some() || guard.first_response_at.is_some() {
+                self.enter_phase(&mut guard, LogPhase::Streaming);
+            }
+            self.flush_live(&guard);
+        }
+        let mut mirror = winner
+            .mirror
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *mirror = Some(Arc::clone(self));
+    }
+
+    /// 并发请求所有尝试均失败时：把全部真实尝试与并发摘要写入主请求遥测。
+    pub(crate) fn record_parallel_all_failed(
+        &self,
+        attempts: Vec<AttemptDetail>,
+        parallel_summary: Value,
+    ) {
+        let mut guard = self.lock();
+        if let Some(last) = attempts.last() {
+            guard.provider = Some(last.provider.clone());
+            guard.account_id = last.account_id.clone();
+            guard.account_name = last.account.clone();
+            if !last.model.is_empty() {
+                guard.upstream_model = last.model.clone();
+            }
+        }
+        guard.attempts = attempts.len().max(1) as i64;
+        guard.attempts_detail = attempts.into_iter().take(MAX_ATTEMPT_DETAILS).collect();
+        let mut route = guard.route.take().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = route.as_object_mut() {
+            obj.insert("parallel".into(), parallel_summary);
+        }
+        guard.route = Some(route);
+        guard.route_revision = guard.route_revision.wrapping_add(1);
+        self.flush_live(&guard);
     }
 
     /// 不进入统计快照或插件参数；调用方只能借用现有对象，不能替换它。
@@ -598,7 +800,8 @@ impl RequestTelemetry {
     }
 
     pub(super) fn response_started(&self) -> bool {
-        self.lock().first_response_at.is_some()
+        let guard = self.lock();
+        guard.first_response_at.is_some() || guard.first_frame_at.is_some()
     }
 
     /// 本条请求是否已被手动终止（循环顶的同步判据；令牌缺省时恒 false）
@@ -831,6 +1034,27 @@ impl RequestTelemetry {
         self.flush_live(&guard);
     }
 
+    /// 记录本次转发在选路准入阶段经历的本地排队等待，待该轮尝试启动时写入尝试明细。
+    pub fn note_local_queue_wait(&self, reason: &str, waited_ms: u64) {
+        let reason = reason.trim();
+        if reason.is_empty() || waited_ms == 0 {
+            return;
+        }
+        let secs = waited_ms as f64 / 1000.0;
+        let text = if secs >= 10.0 {
+            format!("{reason}（等待 {:.1} 秒）", secs)
+        } else {
+            format!("{reason}（等待 {:.2} 秒）", secs)
+        };
+        if let Ok(mut slot) = self.pending_queue_notice.lock() {
+            *slot = Some(text);
+        }
+    }
+
+    pub(super) fn take_pending_queue_notice(&self) -> Option<String> {
+        self.pending_queue_notice.lock().ok().and_then(|mut slot| slot.take())
+    }
+
     /// 给**最后一条**尝试明细记一条提示（目前只有代理回退直连）。
     ///
     /// **首次为准**（与 `note_error` 同一取向）：同一轮里代理提示只会有一条，
@@ -902,6 +1126,37 @@ impl RequestTelemetry {
         self.flush_live(&guard);
     }
 
+    /// 从入站请求头记录 x-request-id / cf-ray（首次为准）。
+    pub fn note_downstream_request_id(&self, headers: &axum::http::HeaderMap) {
+        let value = request_id_from(headers);
+        if value.is_empty() {
+            return;
+        }
+        let mut guard = self.lock();
+        if guard.downstream_request_id.is_empty() {
+            guard.downstream_request_id = value;
+        }
+    }
+
+    /// 从上游响应头记录 x-request-id / cf-ray（覆盖式，最后一次为准）。
+    pub fn note_upstream_request_id(&self, headers: &axum::http::HeaderMap) {
+        let value = request_id_from(headers);
+        {
+            let mut guard = self.lock();
+            if guard.upstream_request_id != value {
+                guard.upstream_request_id = value.clone();
+                self.flush_live(&guard);
+            }
+        }
+        if let Some(parent) = self.mirror_target() {
+            let mut guard = parent.lock();
+            if guard.upstream_request_id != value {
+                guard.upstream_request_id = value;
+                parent.flush_live(&guard);
+            }
+        }
+    }
+
     /// 记录「这一次尝试实际发给上游的模型名」（覆盖式，最后一次为准）。
     ///
     /// 与 `note_attempt` 的 provider 同一口径：429 换家后，最终值是最后一次
@@ -961,13 +1216,21 @@ impl RequestTelemetry {
         if let Some(tokens) = extract_usage_for_provider(usage, guard.usage_provider()) {
             guard.set_usage(tokens);
         }
+        drop(guard);
+        if let Some(parent) = self.mirror_target() {
+            parent.report_usage(usage);
+        }
     }
 
     pub(super) fn usage_provider(&self) -> Option<String> {
         self.lock().usage_provider().map(str::to_owned)
     }
 
-    pub(super) fn report_usage_with_credit(&self, usage: &Value, credit: Option<CreditReading>) {
+    pub(in crate::server::core) fn report_usage_with_credit(
+        &self,
+        usage: &Value,
+        credit: Option<CreditReading>,
+    ) {
         if let Some(tokens) = usage_with_credit(usage, credit) {
             self.lock().set_usage(tokens);
         }
@@ -981,22 +1244,79 @@ impl RequestTelemetry {
         }
     }
 
-    /// 记一次「上游首帧已到达」。
+    /// 记一次「上游传输层首字节已到达」（仅作兜底，不提前锁死语义首字，也不切流式阶段）。
+    pub fn note_transport_frame(&self) {
+        let mut guard = self.lock();
+        if guard.first_frame_at.is_none() {
+            guard.first_frame_at = Some(logging::now_ms());
+        }
+        drop(guard);
+        if let Some(parent) = self.mirror_target() {
+            parent.note_transport_frame();
+        }
+    }
+
+    /// 记一次「流式首个真实内容增量已到达」（跳过空壳与心跳事件）。
+    pub fn note_first_content(&self, at_ms: i64) {
+        let mut guard = self.lock();
+        if guard.first_content_at.is_none() {
+            guard.first_content_at = Some(at_ms);
+            guard.first_response_at = Some(at_ms);
+        }
+        if guard.first_frame_at.is_none() {
+            guard.first_frame_at = Some(at_ms);
+        }
+        self.enter_phase(&mut guard, LogPhase::Streaming);
+        self.flush_live(&guard);
+        drop(guard);
+        if let Some(parent) = self.mirror_target() {
+            parent.note_first_content(at_ms);
+        }
+    }
+
+    /// 流结束时写入紧凑采样摘要（若摘要含语义首字，同步校准 `first_content_at` 与 `first_response_at`）。
+    pub fn commit_stream_timing(&self, summary: super::stream_timing::StreamTimingSummary) {
+        let mut guard = self.lock();
+        if let Some(at) = summary.first_content_at {
+            if guard.first_content_at.is_none() {
+                guard.first_content_at = Some(at);
+            }
+            guard.first_response_at = guard.first_content_at;
+        }
+        guard.stream_timing = Some(summary.clone());
+        drop(guard);
+        if let Some(parent) = self.mirror_target() {
+            parent.commit_stream_timing(summary);
+        }
+    }
+
+    /// 转发流在「思考合并」前记录的上游原始流式采样摘要。
     ///
-    /// **首次为准**（与 note_error 相同、与 report_usage 相反）：首帧只有一次，
-    /// 重跑计数只会把「第一个字节什么时候到的」改写成「后来某次调用的时刻」。
-    /// 采集点在响应流上（Streaming 的 RecordingStream / 聚合的第一个 chunk），
-    /// 同一条流上会被反复调用，幂等性由这里的 None 判断保证。
-    ///
-    /// ── 阶段为什么不受「首次为准」限制 ──────────────────────────
-    /// 首帧事实只有一次（首响那一列），但阶段是**当前状态**：换号重试之后
-    /// 新的一轮同样要回到「响应中」。所以阶段切换在 if **之外** ——
-    /// 第二次及以后的首帧都该把阶段推回来（`enter_phase` 对同阶段是空操作，
-    /// 所以流式路径每帧的调用不会造成重复写库）。
+    /// 单轮转发直接采用该摘要以消除合并缓冲引起的节奏失真；若触发自动续写产生多轮
+    /// `ForwardStream`，则清空上游摘要，由外层 `RecordingStream` 统一覆盖整条流。
+    pub fn commit_upstream_stream_timing(&self, summary: super::stream_timing::StreamTimingSummary) {
+        let mut guard = self.lock();
+        guard.upstream_timing_rounds = guard.upstream_timing_rounds.saturating_add(1);
+        if guard.upstream_timing_rounds == 1 {
+            guard.upstream_stream_timing = Some(summary.clone());
+        } else {
+            guard.upstream_stream_timing = None;
+        }
+        drop(guard);
+        if let Some(parent) = self.mirror_target() {
+            parent.commit_upstream_stream_timing(summary);
+        }
+    }
+
+    /// 记一次「上游首帧已到达」（非流式 JSON / 图片等无内容增量流的路径使用）。
     pub fn note_first_frame(&self) {
         let mut guard = self.lock();
+        let now = logging::now_ms();
+        if guard.first_frame_at.is_none() {
+            guard.first_frame_at = Some(now);
+        }
         if guard.first_response_at.is_none() {
-            guard.first_response_at = Some(logging::now_ms());
+            guard.first_response_at = Some(now);
         }
         // 阶段：首帧到了 → 响应中
         self.enter_phase(&mut guard, LogPhase::Streaming);
@@ -1004,6 +1324,10 @@ impl RequestTelemetry {
         // 一秒内就有了）。**幂等**，所以每帧调到这里也只会触发一次回写 ——
         // 靠的是指纹闸（`flush_live`），不是这个 if
         self.flush_live(&guard);
+        drop(guard);
+        if let Some(parent) = self.mirror_target() {
+            parent.note_first_frame();
+        }
     }
 
     /// 记一条中断 / 异常原因（成功请求不会被调用）。
@@ -1022,6 +1346,10 @@ impl RequestTelemetry {
         let mut guard = self.lock();
         if guard.error.is_none() {
             guard.error = Some(message.to_string());
+        }
+        drop(guard);
+        if let Some(parent) = self.mirror_target() {
+            parent.note_error(message);
         }
     }
 
@@ -1351,5 +1679,67 @@ mod host_credit_snapshot_tests {
         t.report_usage(&json!({"credit": 1}));
         t.prepare_vision_retry();
         assert_eq!(reading(), None);
+    }
+}
+
+mod request_ids {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_static(name),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn downstream_request_id_reaches_early_failure_telemetry() {
+        let inbound = headers(&[("x-request-id", "req-down")]);
+        let scoped = scope_downstream_request_id_from_headers(&inbound, async {
+            RequestTelemetry::new().snapshot().downstream_request_id
+        })
+        .await;
+        assert_eq!("x-request-id: req-down", scoped);
+        assert_eq!("", RequestTelemetry::new().snapshot().downstream_request_id);
+    }
+
+    #[tokio::test]
+    async fn upstream_request_id_is_replaced_including_empty() {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_upstream_request_id(&headers(&[("cf-ray", "ray-1")]));
+        assert_eq!("cf-ray: ray-1", telemetry.snapshot().upstream_request_id);
+        telemetry.note_upstream_request_id(&axum::http::HeaderMap::new());
+        assert_eq!("", telemetry.snapshot().upstream_request_id);
+    }
+
+    #[test]
+    fn request_id_clamps_length_and_strips_control_chars() {
+        let long = "a".repeat(MAX_REQUEST_ID_CHARS + 50);
+        let parsed = request_id_from(&headers(&[("x-request-id", &long)]));
+        assert_eq!(parsed.chars().count(), MAX_REQUEST_ID_CHARS);
+        assert!(parsed.starts_with("x-request-id: "));
+        assert_eq!(clamp_request_id("  abc\tdef\r\nghi  "), "abcdefghi");
+    }
+
+    #[tokio::test]
+    async fn adopt_parallel_winner_copies_upstream_id_and_preserves_downstream_id() {
+        let inbound = headers(&[("x-request-id", "down-1")]);
+        let main = scope_downstream_request_id_from_headers(&inbound, async {
+            Arc::new(RequestTelemetry::new())
+        })
+        .await;
+        let branch = main.for_parallel_branch(Arc::new(super::super::cancellation::CancelToken::new()));
+        branch.note_upstream_request_id(&headers(&[("x-request-id", "up-win")]));
+        main.adopt_parallel_winner(&branch, Vec::new(), serde_json::json!({}));
+        let snap = main.snapshot();
+        assert_eq!(snap.downstream_request_id, "x-request-id: down-1");
+        assert_eq!(snap.upstream_request_id, "x-request-id: up-win");
+        // 胜出分支后续更新也会镜像回主遥测
+        branch.note_upstream_request_id(&headers(&[("cf-ray", "ray-2")]));
+        assert_eq!(main.snapshot().upstream_request_id, "cf-ray: ray-2");
     }
 }

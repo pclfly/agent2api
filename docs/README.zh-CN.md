@@ -12,7 +12,7 @@
 [![stars](https://img.shields.io/github/stars/aimod-cc/Agent2API?style=flat&color=yellow)](https://github.com/aimod-cc/Agent2API/stargazers)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)](https://github.com/aimod-cc/Agent2API/releases/latest)
 
-[✨ 核心特性](#-核心特性) • [💬 社区与支持](#-社区与支持) • [🚀 快速开始](#-快速开始) • [📦 安装与部署](./install.md) • [📸 界面预览](#-界面预览) • [🔧 开发与构建](#-开发与构建) • [📜 使用声明](#-使用声明)
+[✨ 核心特性](#-核心特性) • [💬 社区与支持](#-社区与支持) • [🚀 快速开始](#-快速开始) • [📦 安装与部署](./install.md) • [🧩 插件开发](./plugin-development.md) • [📸 界面预览与操作手册](#-界面预览与操作手册) • [🔧 开发与构建](#-开发与构建) • [📜 使用声明](#-使用声明)
 
 </div>
 
@@ -22,7 +22,7 @@ Agent2API 是一个 **AI 路由网关 + Agent 客户端接管**项目。它将�
 
 ## ✨ 核心特性
 
-- 🔌 **统一模型接口** —— 支持 OpenAI Chat / Responses / Images 与 Anthropic Messages 协议，以及统一的模型列表；小浣熊、Loomy、Antigravity、ModelScope、WorkBuddy、豆包工作 提供文生图，小浣熊、Loomy、Antigravity、ModelScope 与 WorkBuddy 还支持参考图编辑；生图与编辑也可由 AI 助手工具调用
+- 🔌 **统一模型接口** —— 支持 OpenAI Chat / Responses / Images 与 Anthropic Messages 协议，以及统一的模型列表；小浣熊、Loomy、ModelScope、WorkBuddy、豆包工作 提供文生图，小浣熊、Loomy、ModelScope 与 WorkBuddy 还支持参考图编辑；生图与编辑也可由 AI 助手工具调用
 - 🧭 **AI 路由** —— 模型映射、账号优先级、负载均衡、会话粘性与失败切换集中配置
 - 🤖 **Agent 客户端接管** —— 管理本机客户端的多套连接配置，导入现有配置、预览写入内容并切换网关或自定义服务
 - 🧩 **插件扩展** —— 额外提供商独立安装和更新，地区与额度池保持隔离。原基础批包已补齐：CodeArts 对话、官方登录、托管续期与福利；CatPaw 对话、工具续接、图片输入与授权本机实时关联；豆包工作对话、异步回答、图片上传和生图、登录、本机导入、签到与任务领奖；MonkeyCode 国内及国际两地独立对话任务、工具桥、登录和每日签到。MonkeyCode 任务及本机凭据读取必须明确授权。Kiro 托管登录和显式登记后的 Cline Free 续期仍可使用；上述源码实现未做真实账号验收。
@@ -97,19 +97,75 @@ docker run -d --name agent2api --restart unless-stopped -p 3065:3065 -v ./data:/
 
 **手机端**：浏览器打开 `http://<网关IP>:3065/m` 即可（可「添加到主屏幕」变成全屏 PWA）；想要独立图标就装 Release 里的 `Agent2API-<版本>.apk`（Android）或 `Agent2API-<版本>.ipa`（iOS，未签名，需自行重签）。细节见[安装与部署 → 手机端](./install.md#手机端)。
 
-## 📸 界面预览
+## 📸 界面预览与操作手册
 
-### 账号
+> 按下面 6 步带标注的操作指引即可完成从装插件到接入 AI 客户端的全流程。截图自动适配 GitHub 深浅色主题；完整图文手册也内置在软件 **「文档」** 页与官网 [agent2api.dev/docs](https://agent2api.dev/docs)。
 
-![账号管理页：全局队列、按模型限额冷却、有效期与余额](../assets/screenshots/accounts.png)
+### 1. 安装插件
 
-添加账号：
+打开左侧 **「插件」**，按类型浏览或搜索目标服务，点击 **「安装」** 即可下载并启用：
 
-![添加账号：选择提供商与版本，然后走网页登录](../assets/screenshots/add-account.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/plugins-catalog-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/plugins-catalog-light.webp" alt="插件目录：按分类浏览、搜索服务并一键安装启用" />
+</picture>
 
-### 模型管理
+### 2. 添加与管理账号
 
-![模型管理页：按提供商查看模型清单、倍率、上下文与映射](../assets/screenshots/models.png)
+点击 **「添加账号」**，选择已安装的插件提供商完成登录，或选用内置 API 模板 / 自定义填写 Base URL 与 Key：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/accounts-add-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/accounts-add-light.webp" alt="添加账号：切换插件提供商、预置 API 模板与自定义接口" />
+</picture>
+
+在账号列表中统一管理多账号池、绑定独立出网代理、随时启停并查看余额与冷却恢复时间：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/accounts-list-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/accounts-list-light.webp" alt="账号管理页：多账号池、独立代理、限流冷却、有效期与余额" />
+</picture>
+
+### 3. 获取与配置模型
+
+按提供商筛选清单、一键刷新上游模型、控制对外启停，并为不同客户端配置别名映射与协议参数：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/models-list-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/models-list-light.webp" alt="模型管理页：按提供商筛选、刷新模型、启停控制与对外别名映射" />
+</picture>
+
+### 4. 路由与分组配置
+
+创建虚拟模型分组、拖动编排提供商优先级顺序、管理会话粘滞，并在 **「请求回放」** 中核对 429 自动切号轨迹：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/routing-config-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/routing-config-light.webp" alt="路由配置：新建虚拟模型分组、拖动调整提供商优先级与会话粘滞" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/routing-replay-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/routing-replay-light.webp" alt="请求回放：查看命中的路由规则、429 切号过程与最终承载账号" />
+</picture>
+
+### 5. 创建网关 API Key
+
+按客户端或成员分配独立的网关密钥，精细控制允许访问的提供商/模型范围、最大并发以及 Token / 次数限额：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/keys-create-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/keys-create-light.webp" alt="网关 API Key 配置：设置允许访问的提供商与模型范围、并发与用量上限" />
+</picture>
+
+### 6. 一键接入本机 Agent 客户端
+
+在 **「Agent 配置」** 中选择自动检测到的客户端（Claude Code、Codex、OpenCode、VS Code Copilot 等），绑定网关 Key、勾选模型并预览差异后一键应用：
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../desktop-tauri/ui/assets/docs/zh-CN/clients-agent-dark.webp" />
+  <img src="../desktop-tauri/ui/assets/docs/zh-CN/clients-agent-light.webp" alt="Agent 配置页：自动检测本机客户端、绑定网关 Key、预览应用并支持一键撤销" />
+</picture>
 
 ### 报表
 

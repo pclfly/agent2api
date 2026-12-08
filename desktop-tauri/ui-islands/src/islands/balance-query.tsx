@@ -41,8 +41,10 @@ export type BalanceScheme =
   | 'opencode'
   | 'sensenova'
   | 'zhipu'
+  | 'zhipu_coding'
   | 'zhipu_zai'
   | 'openrouter'
+  | 'zhipu_zai_coding'
 
 /** 记录键（与后端 `custom_accounts::BALANCE_QUERY_FIELDS` 逐字一致） */
 export type BalanceFieldKey = 'userId' | 'accessToken' | 'username' | 'password' | 'token'
@@ -156,6 +158,12 @@ export const BALANCE_SCHEME_SPECS: Record<BalanceScheme, BalanceSchemeSpec> = {
       },
     ],
   },
+  zhipu_coding: {
+    label: t('智谱 Coding'),
+    endpoint: 'open.bigmodel.cn/api/monitor/usage/quota/limit',
+    note: t('用这条账号的 API Key 查询 Coding 套餐余量，不需要额外配置；读数展开成套餐 Token 与 MCP 工具窗口，并接入限制器。'),
+    fields: [],
+  },
   // 智谱国际站（z.ai）：同一条账户报告接口，但鉴权不同 —— 控制台类接口只认
   // 「API Key 铸 SIGN 签名」（后端 `zhipu_sign_jwt`），裸 Key / 控制台令牌都进不去。
   // 签名原料就是转发要填的那把 API Key，所以这一支**没有任何输入框**（deepseek 同款）。
@@ -183,6 +191,12 @@ export const BALANCE_SCHEME_SPECS: Record<BalanceScheme, BalanceSchemeSpec> = {
         hint: t('可选；只用于读取账户余额。留空 = 不修改，清除用右边的按钮'),
       },
     ],
+  },
+  zhipu_zai_coding: {
+    label: t('智谱 Coding（z.ai 国际）'),
+    endpoint: 'api.z.ai/api/monitor/usage/quota/limit',
+    note: t('用这条账号的 API Key 查询 z.ai Coding 套餐余量，不需要额外配置；读数展开成套餐 Token 与 MCP 工具窗口，并接入限制器。'),
+    fields: [],
   },
 }
 

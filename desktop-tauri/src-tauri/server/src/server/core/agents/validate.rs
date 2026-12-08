@@ -1,10 +1,63 @@
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::Path;
 
 use super::{ClientDef, Profile};
 use crate::server::core::key_scope::KeyScope;
 
+#[derive(Clone, Debug)]
+pub struct GatewayKeyRecord {
+    pub id: String,
+    pub name: String,
+    pub key: String,
+    pub allowed_models: Vec<String>,
+    pub allowed_providers: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GatewayContext {
+    pub base_url: String,
+    pub default_model: String,
+    pub keys: Vec<GatewayKeyRecord>,
+    pub allow_remote_host: bool,
+}
+
+thread_local! {
+    static GATEWAY_CONTEXT: RefCell<Option<GatewayContext>> = const { RefCell::new(None) };
+}
+
+struct GatewayContextGuard(Option<GatewayContext>);
+
+impl Drop for GatewayContextGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        GATEWAY_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// 在当前线程作用域内覆盖网关上下文（供桌面远端模式在本地读写客户端配置时复用核心逻辑）。
+pub fn with_gateway_context<T>(ctx: &GatewayContext, f: impl FnOnce() -> T) -> T {
+    let prev = GATEWAY_CONTEXT.with(|slot| slot.borrow_mut().replace(ctx.clone()));
+    let _guard = GatewayContextGuard(prev);
+    f()
+}
+
+pub fn active_gateway_base() -> Option<String> {
+    GATEWAY_CONTEXT.with(|slot| slot.borrow().as_ref().map(|ctx| ctx.base_url.clone()))
+}
+
+pub fn gateway_base_or(port: u16) -> String {
+    active_gateway_base().unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+}
+
 pub fn profile(def: &ClientDef, profile: &Profile) -> Result<(), String> {
+    profile_at(def, None, profile)
+}
+
+pub fn profile_at(def: &ClientDef, path: Option<&Path>, profile: &Profile) -> Result<(), String> {
     if profile.id.is_empty() || profile.id.len() > 200 || profile.id.chars().any(char::is_control) {
         return Err("方案 ID 无效".into());
     }
@@ -40,13 +93,23 @@ pub fn profile(def: &ClientDef, profile: &Profile) -> Result<(), String> {
         {
             return Err("接口地址必须是 http 或 https，且不能包含账号、密码或片段".into());
         }
-        if profile.kind == "gateway"
-            && !matches!(
+        if profile.kind == "gateway" {
+            let remote_base = GATEWAY_CONTEXT.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .filter(|ctx| ctx.allow_remote_host)
+                    .map(|ctx| ctx.base_url.clone())
+            });
+            if let Some(gateway_base) = remote_base {
+                if !super::is_gateway(&profile.base_url, &gateway_base) {
+                    return Err("本网关方案的地址或端口与当前所连服务器不一致，请重新选择本网关来源".into());
+                }
+            } else if !matches!(
                 url.host_str(),
                 Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-            )
-        {
-            return Err("本网关方案必须指向网关所在机器的回环地址".into());
+            ) {
+                return Err("本网关方案必须指向网关所在机器的回环地址".into());
+            }
         }
         if profile.protocol == "gemini"
             && (url.path().trim_end_matches('/').ends_with("/v1beta")
@@ -92,6 +155,10 @@ pub fn profile(def: &ClientDef, profile: &Profile) -> Result<(), String> {
         if profile.models.is_empty() || profile.models.len() > 200 {
             return Err("请配置至少一个模型，最多 200 个".into());
         }
+        let supports_context =
+            super::model_config::supports_field(def, path, &profile.protocol, "contextWindow");
+        let supports_output =
+            super::model_config::supports_field(def, path, &profile.protocol, "maxOutputTokens");
         let mut ids = HashSet::new();
         for model in &profile.models {
             if model.id.trim().is_empty()
@@ -101,12 +168,14 @@ pub fn profile(def: &ClientDef, profile: &Profile) -> Result<(), String> {
             {
                 return Err("模型 ID 不能为空或重复".into());
             }
-            if model
-                .context_window
-                .is_some_and(|value| value == 0 || value > 100_000_000)
-                || model
-                    .max_output_tokens
-                    .is_some_and(|value| value == 0 || value > 100_000_000)
+            if (supports_context
+                && model
+                    .context_window
+                    .is_some_and(|value| value == 0 || value > 100_000_000))
+                || (supports_output
+                    && model
+                        .max_output_tokens
+                        .is_some_and(|value| value == 0 || value > 100_000_000))
             {
                 return Err("模型 Token 上限必须是 1 到 1 亿之间的整数".into());
             }
@@ -199,6 +268,30 @@ pub fn credential(profile: &Profile) -> Result<Option<String>, String> {
 }
 
 pub fn gateway_credential(id: &str) -> Result<(String, Option<KeyScope>), String> {
+    if let Some(result) = GATEWAY_CONTEXT.with(|slot| {
+        slot.borrow().as_ref().map(|ctx| {
+            if ctx.keys.is_empty() {
+                return Err("网关未配置可用 API Key，请先在「网关 Key」页创建并启用".into());
+            }
+            let entry = if id.is_empty() {
+                ctx.keys.first()
+            } else {
+                ctx.keys.iter().find(|entry| entry.id == id)
+            }
+            .ok_or_else(|| "所选网关 Key 已删除、停用或无法解密".to_string())?;
+            let scope = if entry.id == "env" {
+                None
+            } else {
+                Some(KeyScope::from_allowlists(
+                    &entry.allowed_providers,
+                    &entry.allowed_models,
+                ))
+            };
+            Ok((entry.key.clone(), scope))
+        })
+    }) {
+        return result;
+    }
     let snapshot = crate::server::config::current();
     let active = snapshot.active_api_keys();
     if active.is_empty() {
@@ -221,17 +314,111 @@ pub fn gateway_credential(id: &str) -> Result<(String, Option<KeyScope>), String
     Ok((key, scope))
 }
 
-pub fn require_gateway_url(profile: &Profile, port: u16) -> Result<(), String> {
-    if profile.kind == "gateway"
-        && !super::is_gateway(&profile.base_url, &format!("http://127.0.0.1:{port}"))
-    {
+pub fn require_gateway_url_for(profile: &Profile, gateway_base: &str) -> Result<(), String> {
+    if profile.kind == "gateway" && !super::is_gateway(&profile.base_url, gateway_base) {
         return Err("本网关方案的地址或端口与当前网关不一致，请重新选择本网关来源".into());
     }
     Ok(())
+}
+
+pub fn require_gateway_url(profile: &Profile, port: u16) -> Result<(), String> {
+    let gateway_base = gateway_base_or(port);
+    require_gateway_url_for(profile, &gateway_base)
 }
 
 pub fn value_object(value: &mut Value) -> Result<&mut serde_json::Map<String, Value>, String> {
     value
         .as_object_mut()
         .ok_or_else(|| "配置结构与客户端原生对象不一致，拒绝覆盖".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::core::agents::{registry, Model};
+    use std::path::Path;
+
+    fn sample_profile(protocol: &str, context_window: Option<u64>, max_output_tokens: Option<u64>) -> Profile {
+        Profile {
+            id: "test-profile".into(),
+            name: "Agent2API".into(),
+            kind: "gateway".into(),
+            protocol: protocol.into(),
+            base_url: "http://127.0.0.1:3065/v1".into(),
+            model: "deepseek-v4.1-flash-1017".into(),
+            auth_mode: "gateway".into(),
+            models: vec![Model {
+                id: "deepseek-v4.1-flash-1017".into(),
+                name: "DeepSeek V4.1 Flash 1017".into(),
+                context_window,
+                max_output_tokens,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ignores_unwritable_output_limit_for_codex_claude_and_kimi() {
+        let codex = registry::find("codex").unwrap();
+        assert!(profile(codex, &sample_profile("responses", Some(1_048_576), Some(0))).is_ok());
+        assert!(profile(codex, &sample_profile("responses", Some(0), None)).is_err());
+
+        let claude = registry::find("claude-code").unwrap();
+        assert!(profile(claude, &sample_profile("anthropic", Some(0), Some(0))).is_ok());
+
+        let kimi = registry::find("kimi-code").unwrap();
+        let modern_kimi = Path::new("/tmp/kimi-modern/config.toml");
+        let legacy_kimi = Path::new("/tmp/.kimi/config.toml");
+        assert!(profile_at(kimi, Some(modern_kimi), &sample_profile("openai_chat", Some(262_144), Some(0))).is_ok());
+        assert!(profile_at(kimi, Some(legacy_kimi), &sample_profile("anthropic", Some(262_144), Some(0))).is_ok());
+        assert!(profile_at(kimi, Some(modern_kimi), &sample_profile("anthropic", Some(262_144), Some(0))).is_err());
+
+        let opencode = registry::find("opencode").unwrap();
+        assert!(profile(opencode, &sample_profile("openai_chat", Some(262_144), Some(0))).is_err());
+    }
+
+    #[test]
+    fn remote_gateway_context_allows_matching_remote_url_and_resolves_scoped_keys() {
+        let ctx = GatewayContext {
+            base_url: "https://gateway.example.com:8443".into(),
+            default_model: "deepseek-v4.1-flash-1017".into(),
+            keys: vec![GatewayKeyRecord {
+                id: "k1".into(),
+                name: "Remote Key".into(),
+                key: "sk-remote-secret-000000".into(),
+                allowed_models: vec!["deepseek-v4.1-flash-1017".into()],
+                allowed_providers: Vec::new(),
+            }],
+            allow_remote_host: true,
+        };
+        let workbuddy = registry::find("workbuddy").unwrap();
+        let mut p = sample_profile("openai_chat", Some(128_000), Some(8_192));
+        p.base_url = "https://gateway.example.com:8443/v1".into();
+        p.gateway_key_id = "k1".into();
+
+        // Without remote context, non-loopback gateway URL is rejected
+        assert!(profile(workbuddy, &p).is_err());
+
+        with_gateway_context(&ctx, || {
+            assert!(profile(workbuddy, &p).is_ok());
+            assert!(require_gateway_url(&p, 0).is_ok());
+            assert_eq!(
+                credential(&p).unwrap().as_deref(),
+                Some("sk-remote-secret-000000")
+            );
+
+            // Different remote origin is rejected
+            let mut wrong = p.clone();
+            wrong.base_url = "https://other.example.com/v1".into();
+            assert!(profile(workbuddy, &wrong).is_err());
+            assert!(require_gateway_url(&wrong, 0).is_err());
+
+            // Model outside key allowlist is rejected
+            let mut disallowed = p.clone();
+            disallowed.model = "claude-opus-4-6".into();
+            disallowed.models[0].id = "claude-opus-4-6".into();
+            assert!(credential(&disallowed).is_err());
+        });
+    }
 }

@@ -385,6 +385,9 @@ fn sum_tokens(rounds: &[RoundUsage]) -> usage::UsageTokens {
         acc.completion += round.completion;
         acc.total += round.total;
         acc.cache_read += round.cache_read;
+        acc.cache_creation += round.cache_creation;
+        acc.cache_creation_1h += round.cache_creation_1h;
+        acc.reasoning += round.reasoning;
         // Keep the legacy sum. A partial or mixed sum has no verified request unit.
         if round.credit.map(|r| r.source) != Some(source) || (source == CreditSource::Native
             && (first_provider.is_none() || provider.as_deref() != first_provider)) {
@@ -411,10 +414,24 @@ pub fn usage_json(tokens: &usage::UsageTokens) -> Value {
         "total_tokens": tokens.total,
         "prompt_tokens_details": { "cached_tokens": tokens.cache_read },
     });
-    // 积分只在真有读数时写：拼出 `"credit": null` 会让下游误以为这一家
-    // 「报了一个没有值」，而缺键与 null 在 `extract_usage` 里本来就等价。
-    if let (Some(credit), Some(object)) = (tokens.credit, value.as_object_mut()) {
-        object.insert("credit".to_string(), json!(credit.amount));
+    if let Some(object) = value.as_object_mut() {
+        if tokens.cache_creation > 0 {
+            object.insert("cache_creation_input_tokens".to_string(), json!(tokens.cache_creation));
+        }
+        if tokens.cache_creation_1h > 0 {
+            object.insert("cache_creation_1h_tokens".to_string(), json!(tokens.cache_creation_1h));
+        }
+        if tokens.reasoning > 0 {
+            object.insert(
+                "completion_tokens_details".to_string(),
+                json!({ "reasoning_tokens": tokens.reasoning }),
+            );
+        }
+        // 积分只在真有读数时写：拼出 `"credit": null` 会让下游误以为这一家
+        // 「报了一个没有值」，而缺键与 null 在 `extract_usage` 里本来就等价。
+        if let Some(credit) = tokens.credit {
+            object.insert("credit".to_string(), json!(credit.amount));
+        }
     }
     value
 }

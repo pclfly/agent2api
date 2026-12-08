@@ -31,7 +31,7 @@ const CREDIT_KEYS: &[&str] = &[
     "points_consumed", "pointsConsumed", "points_used", "pointsUsed", "cost",
 ];
 
-pub(in crate::server::core::upstream) fn credit_from_object(
+pub(in crate::server::core) fn credit_from_object(
     object: &Map<String, Value>, usage_provider: Option<&str>,
 ) -> Option<CreditReading> {
     let mut zero = None;
@@ -43,7 +43,7 @@ pub(in crate::server::core::upstream) fn credit_from_object(
     zero
 }
 
-pub(in crate::server::core::upstream) fn credit_field(
+pub(in crate::server::core) fn credit_field(
     object: &Map<String, Value>, key: &str, usage_provider: Option<&str>,
 ) -> Option<CreditReading> {
     let amount = amount_field(object.get(key))?;

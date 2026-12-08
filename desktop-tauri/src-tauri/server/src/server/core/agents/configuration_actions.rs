@@ -1,8 +1,24 @@
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::server::{core::account_store::AccountStore, db::Db};
 use super::{apply, catalog, clients, configurations, discover, model_config, native, paths, preview, store, validate, ClientDef, Profile};
+
+#[derive(Clone, Copy)]
+pub enum ModelValidator<'a> {
+    Local(&'a AccountStore),
+    RemoteAllowed(&'a HashSet<String>),
+}
+
+impl ModelValidator<'_> {
+    fn validate(&self, profile: &Profile) -> Result<(), String> {
+        match self {
+            Self::Local(accounts) => catalog::validate_profile(accounts, profile),
+            Self::RemoteAllowed(ids) => catalog::validate_profile_against_ids(profile, ids),
+        }
+    }
+}
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("").trim()
@@ -15,21 +31,21 @@ struct Context {
     live: Vec<Profile>,
 }
 
-fn context(def: &ClientDef, payload: &Value, port: u16) -> Result<Context, String> {
+fn context(def: &ClientDef, payload: &Value, backend: store::Backend<'_>, port: u16) -> Result<Context, String> {
     let detection = paths::detect(def);
     if detection.path.to_string_lossy() != text(payload, "configPath") {
         return Err("客户端配置路径已变化，请重新检测后再操作".into());
     }
-    let (mut profiles, revision) = store::load_with_revision(def.id)?;
+    let (mut profiles, revision) = store::load_with_revision_from(backend, def.id)?;
     if revision != text(payload, "revision") {
         return Err("配置列表已被其他窗口修改，请重新检测后再操作".into());
     }
-    for profile in &mut profiles { model_config::normalize(def, profile); }
+    for profile in &mut profiles { model_config::normalize_at(def, Some(&detection.path), profile); }
     let mut live = discover::read(def, &detection.path)?;
     if native::revision(&live).as_deref() != Some(text(payload, "nativeRevision")) {
         return Err("客户端配置已被其他程序修改，请重新检测后再操作".into());
     }
-    let gateway = format!("http://127.0.0.1:{port}");
+    let gateway = validate::gateway_base_or(port);
     for profile in &mut live { profile.kind = super::kind_of(&profile.base_url, &gateway).into(); }
     Ok(Context { path: detection.path, profiles, revision, live })
 }
@@ -42,11 +58,11 @@ fn entry(def: &ClientDef, context: &Context, payload: &Value) -> Result<configur
         .ok_or_else(|| "配置列表已变化，请重新检测后再操作".into())
 }
 
-fn draft(def: &ClientDef, payload: &Value, old: Option<&Profile>) -> Result<Profile, String> {
+fn draft(def: &ClientDef, path: &Path, payload: &Value, old: Option<&Profile>) -> Result<Profile, String> {
     let value = payload.get("profile").ok_or("缺少配置内容")?;
     let mut profile = store::from_request(value, old)?;
     if old.is_some_and(|old| old.id != profile.id) { return Err("不能修改配置标识".into()); }
-    model_config::normalize(def, &mut profile);
+    model_config::normalize_at(def, Some(path), &mut profile);
     Ok(profile)
 }
 
@@ -55,21 +71,25 @@ fn validate_save(def: &ClientDef, path: &Path, profile: &Profile, live: Option<&
     if detection.unsupported { return Err(detection.note.unwrap_or_else(|| def.note.into())); }
     let mut definition = *def;
     if live.is_some_and(|profile| !profile.enabled) { definition.default_model = false; }
-    validate::profile(&definition, profile)?;
+    validate::profile_at(&definition, Some(path), profile)?;
     validate::require_gateway_url(profile, port)?;
     if paths::detect(def).path != path { return Err("客户端路径已变化，请重新检测".into()); }
     Ok(())
 }
 
 pub fn save(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Result<(), String> {
-    let mut context = context(def, payload, port)?;
+    save_with(def, payload, store::Backend::Db(db), port)
+}
+
+pub fn save_with(def: &ClientDef, payload: &Value, backend: store::Backend<'_>, port: u16) -> Result<(), String> {
+    let mut context = context(def, payload, backend, port)?;
     let creating = text(payload, "profileId").is_empty();
     let old = if creating { None } else { Some(entry(def, &context, payload)?) };
     if old.as_ref().is_some_and(|entry| entry.live_id.is_some()) {
         return Err("此配置已存在于客户端，保存前必须预览并确认写入".into());
     }
     if old.as_ref().is_some_and(|entry| !entry.editable) { return Err("此配置暂不支持编辑，请在客户端中管理".into()); }
-    let mut profile = draft(def, payload, old.as_ref().map(|entry| &entry.profile))?;
+    let mut profile = draft(def, &context.path, payload, old.as_ref().map(|entry| &entry.profile))?;
     if creating && (context.profiles.iter().any(|item| item.id == profile.id) || context.live.iter().any(|item| item.id == profile.id)) {
         return Err("配置标识已存在，请重新新增".into());
     }
@@ -78,18 +98,22 @@ pub fn save(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Res
     if let Some(old) = old { context.profiles.retain(|item| !old.saved_ids.contains(&item.id)); }
     context.profiles.push(profile);
     if context.profiles.len() > 200 && creating { return Err("最多保存 200 套配置".into()); }
-    store::save_client(db, def.id, &context.profiles, &context.revision)
+    store::save_client_into(backend, def.id, &context.profiles, &context.revision)
 }
 
 pub fn remove_saved(def: &ClientDef, payload: &Value, db: Option<&Db>, port: u16) -> Result<(), String> {
-    let mut context = context(def, payload, port)?;
+    remove_saved_with(def, payload, store::Backend::Db(db), port)
+}
+
+pub fn remove_saved_with(def: &ClientDef, payload: &Value, backend: store::Backend<'_>, port: u16) -> Result<(), String> {
+    let mut context = context(def, payload, backend, port)?;
     let selected = entry(def, &context, payload)?;
     if selected.live_id.is_some() { return Err("删除客户端中的配置前必须预览并确认".into()); }
     context.profiles.retain(|profile| !selected.saved_ids.contains(&profile.id));
-    store::save_client(db, def.id, &context.profiles, &context.revision)
+    store::save_client_into(backend, def.id, &context.profiles, &context.revision)
 }
 
-fn plan(def: &ClientDef, context: &Context, selected: &configurations::Configuration, payload: &Value, accounts: &AccountStore, port: u16) -> Result<clients::Plan, String> {
+fn plan(def: &ClientDef, context: &Context, selected: &configurations::Configuration, payload: &Value, validator: ModelValidator<'_>, port: u16) -> Result<clients::Plan, String> {
     if !def.writable || paths::detect(def).unsupported { return Err(def.note.into()); }
     let action = text(payload, "operation");
     let live = selected.live_id.as_deref().and_then(|id| context.live.iter().find(|profile| profile.id == id));
@@ -103,12 +127,12 @@ fn plan(def: &ClientDef, context: &Context, selected: &configurations::Configura
         "config-edit" => {
             let live = live.ok_or("配置已不在客户端中，请重新检测")?;
             if !native::editable(def, live) { return Err("此配置暂不支持编辑，请在客户端中管理".into()); }
-            let profile = draft(def, payload, Some(&selected.profile))?;
+            let profile = draft(def, &context.path, payload, Some(&selected.profile))?;
             if profile.protocol != live.protocol && def.id == "zed" && context.profiles.iter().any(|saved| !selected.saved_ids.contains(&saved.id)
                 && saved.native.source_id == live.native.source_id && saved.protocol == profile.protocol) {
                 return Err("目标协议已有独立配置，请编辑该配置，避免合并覆盖".into());
             }
-            catalog::validate_profile(accounts, &profile)?;
+            validator.validate(&profile)?;
             validate_save(def, &context.path, &profile, Some(live), port)?;
             native::edit_plan(def, &context.path, live, &profile, port)?
         }
@@ -117,7 +141,7 @@ fn plan(def: &ClientDef, context: &Context, selected: &configurations::Configura
             let mut profile = selected.profile.clone();
             if action == "config-disable" && !def.toggle { return Err("此客户端不支持停用配置".into()); }
             profile.enabled = action != "config-disable";
-            catalog::validate_profile(accounts, &profile)?;
+            validator.validate(&profile)?;
             if live.is_none() && profile.native.source_id.is_empty() && !matches!(def.id, "claude-code" | "gemini-cli" | "cline" | "workbuddy") {
                 if let Some(existing) = context.live.iter().find(|current| current.native.source_id == clients::native_id(&profile)) {
                     if profile.protocol != existing.protocol || profile.base_url.trim_end_matches('/') != existing.base_url.trim_end_matches('/') {
@@ -153,7 +177,7 @@ fn plan_save_use(
     context: &Context,
     old: Option<&configurations::Configuration>,
     payload: &Value,
-    accounts: &AccountStore,
+    validator: ModelValidator<'_>,
     port: u16,
 ) -> Result<clients::Plan, String> {
     if !def.writable || paths::detect(def).unsupported {
@@ -165,7 +189,7 @@ fn plan_save_use(
     if old.is_some_and(|entry| !entry.editable) {
         return Err("此配置暂不支持切换，请在客户端中管理".into());
     }
-    let mut profile = draft(def, payload, old.map(|entry| &entry.profile))?;
+    let mut profile = draft(def, &context.path, payload, old.map(|entry| &entry.profile))?;
     if old.is_none()
         && (context.profiles.iter().any(|item| item.id == profile.id)
             || context.live.iter().any(|item| item.id == profile.id))
@@ -174,7 +198,7 @@ fn plan_save_use(
     }
     profile.enabled = true;
     validate_save(def, &context.path, &profile, None, port)?;
-    catalog::validate_profile(accounts, &profile)?;
+    validator.validate(&profile)?;
     if profile.native.source_id.is_empty()
         && !matches!(def.id, "claude-code" | "gemini-cli" | "cline" | "workbuddy")
     {
@@ -209,23 +233,43 @@ fn plan_save_use(
 }
 
 pub fn create_preview(def: &ClientDef, payload: &Value, accounts: &AccountStore, port: u16) -> Result<Value, String> {
-    let context = context(def, payload, port)?;
+    create_preview_with(def, payload, store::Backend::Db(None), ModelValidator::Local(accounts), port)
+}
+
+pub fn create_preview_with(
+    def: &ClientDef,
+    payload: &Value,
+    backend: store::Backend<'_>,
+    validator: ModelValidator<'_>,
+    port: u16,
+) -> Result<Value, String> {
+    let context = context(def, payload, backend, port)?;
     let plan = if text(payload, "operation") == "config-save-use" {
         let old = if text(payload, "profileId").is_empty() {
             None
         } else {
             Some(entry(def, &context, payload)?)
         };
-        plan_save_use(def, &context, old.as_ref(), payload, accounts, port)?
+        plan_save_use(def, &context, old.as_ref(), payload, validator, port)?
     } else {
         let selected = entry(def, &context, payload)?;
-        plan(def, &context, &selected, payload, accounts, port)?
+        plan(def, &context, &selected, payload, validator, port)?
     };
     preview::create_restore(def.id, &plan)
 }
 
 pub fn apply(def: &ClientDef, payload: &Value, accounts: &AccountStore, db: Option<&Db>, port: u16) -> Result<Value, String> {
-    let mut context = context(def, payload, port)?;
+    apply_with(def, payload, store::Backend::Db(db), ModelValidator::Local(accounts), port)
+}
+
+pub fn apply_with(
+    def: &ClientDef,
+    payload: &Value,
+    backend: store::Backend<'_>,
+    validator: ModelValidator<'_>,
+    port: u16,
+) -> Result<Value, String> {
+    let mut context = context(def, payload, backend, port)?;
     let action = text(payload, "operation");
     let (selected, plan) = if action == "config-save-use" {
         let old = if text(payload, "profileId").is_empty() {
@@ -233,11 +277,11 @@ pub fn apply(def: &ClientDef, payload: &Value, accounts: &AccountStore, db: Opti
         } else {
             Some(entry(def, &context, payload)?)
         };
-        let plan = plan_save_use(def, &context, old.as_ref(), payload, accounts, port)?;
+        let plan = plan_save_use(def, &context, old.as_ref(), payload, validator, port)?;
         (old, plan)
     } else {
         let selected = entry(def, &context, payload)?;
-        let plan = plan(def, &context, &selected, payload, accounts, port)?;
+        let plan = plan(def, &context, &selected, payload, validator, port)?;
         (Some(selected), plan)
     };
     let deleting = action == "config-delete";
@@ -263,7 +307,7 @@ pub fn apply(def: &ClientDef, payload: &Value, accounts: &AccountStore, db: Opti
     }
     let changed = plan.changes.iter().any(|change| !change.unchanged());
     apply::apply_plan_with(def, &context.path, &plan, text(payload, "token"), |write| {
-        store::save_client_with(db, def.id, &context.profiles, &context.revision, write)
+        store::save_client_into_with(backend, def.id, &context.profiles, &context.revision, write)
     })?;
     Ok(json!({ "clientId": def.id, "changed": changed, "verified": true, "needsRestart": def.needs_restart }))
 }

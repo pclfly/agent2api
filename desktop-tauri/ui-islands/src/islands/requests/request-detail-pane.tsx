@@ -19,6 +19,8 @@ import type { ReplayRow, RouteDecision } from '../routing-types'
 import { numberText } from '../accounts-shared'
 import { ClientIcon, ProviderIcon } from './request-brand'
 import { formatModelWithReasoning } from './request-cells'
+import { measureRequestSpeed, resolveStreamState, speedDetailHint } from './request-speed'
+import { RequestTimingWaterfall } from './request-timing-waterfall'
 import { privacyActionLabel, privacyKindLabel } from '../settings-privacy-model'
 
 export type AttemptDetail = {
@@ -46,6 +48,11 @@ export type RequestRow = {
   error?: unknown
   durationMs?: unknown
   firstResponseMs?: unknown
+  isStream?: boolean | null
+  reasoningTokens?: unknown
+  decodeTokens?: unknown
+  decodeMs?: unknown
+  decodeStatus?: unknown
   attempts?: unknown
   promptTokens?: unknown
   completionTokens?: unknown
@@ -60,6 +67,8 @@ export type RequestRow = {
   model?: unknown
   clientModel?: unknown
   upstreamModel?: unknown
+  downstreamRequestId?: unknown
+  upstreamRequestId?: unknown
   clientReasoning?: unknown
   upstreamReasoning?: unknown
   clientProtocol?: unknown
@@ -158,19 +167,6 @@ function fmtFirstResponse(ms: unknown): string {
   const value = Number(ms)
   if (!Number.isFinite(value) || value <= 0) return '—'
   return fmtDuration(value)
-}
-
-const SPEED_TIP = t('生成速度：输出 token ÷ 流式段用时（总用时 − 首响）；流式段不足总用时一半时按总用时计')
-
-function fmtTokensPerSecond(row: RequestRow): string {
-  const tokens = Number(row.completionTokens) || 0
-  const duration = Number(row.durationMs) || 0
-  if (tokens <= 0 || duration <= 0) return ''
-  const first = Number(row.firstResponseMs)
-  const streamMs = Number.isFinite(first) && first > 0 && first < duration ? duration - first : 0
-  const streaming = streamMs >= 500 && streamMs * 2 >= duration
-  const rate = tokens / ((streaming ? streamMs : duration) / 1000)
-  return `${rate >= 100 ? Math.round(rate) : rate.toFixed(1)} tok/s`
 }
 
 function fmtTokens(value: unknown): string {
@@ -426,6 +422,9 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
   const account = String(row.accountName ?? '').trim()
   const clientLabel = requestClientLabel(row, t)
   const apiKeyLabel = requestApiKeyLabel(row, t)
+  const requestId = String(row.id ?? '').trim()
+  const downstreamRequestId = String(row.downstreamRequestId ?? '').trim()
+  const upstreamRequestId = String(row.upstreamRequestId ?? '').trim()
 
   const clientModel = String(row.clientModel ?? '').trim()
   const upstreamModel = String(row.upstreamModel ?? '').trim()
@@ -470,7 +469,14 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
     : ''
 
   const firstResp = fmtFirstResponse(row.firstResponseMs)
-  const speed = fmtTokensPerSecond(row)
+  const ok = isOk(row)
+  const speedInfo = !running && ok ? measureRequestSpeed(row) : null
+  const speed = speedInfo?.text || ''
+  const speedHint = !running && !ok
+    ? t('失败请求不计算生成速度')
+    : speedInfo
+      ? speedDetailHint(speedInfo, fmtDuration, fmtTokens)
+      : ''
   const durMain = running ? fmtElapsed(row.ts) : fmtDurationCompact(row.durationMs)
   const durSub = running
     ? t('进行中')
@@ -484,11 +490,15 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
   const privacyHits = Array.isArray(row.privacyHits) ? row.privacyHits : []
   const hasVision = Boolean(visionDetail(row.route))
   const hasProcessing = hits.length > 0 || privacyHits.length > 0
-  const proto = describeRequestProtocol(row.clientProtocol, row.upstreamProtocol, t)
+  const streamState = resolveStreamState(row)
+  const proto = describeRequestProtocol(row.clientProtocol, row.upstreamProtocol, t, {
+    provider: row.provider,
+    isStream: row.isStream,
+  })
   const protoTitle = proto.converted
     ? t('协议转换：{from} → {to}', { from: proto.subFullLabel, to: proto.mainFullLabel })
     : proto.mainFullLabel
-      ? t('请求协议：{protocol}', { protocol: proto.mainFullLabel })
+      ? t('请求端点：{endpoint}', { endpoint: proto.mainFullLabel })
       : ''
 
   return (
@@ -509,6 +519,11 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
               {proto.inlineText ? (
                 <Badge variant='outline' shape='tag' className='font-mono' title={protoTitle}>
                   {proto.inlineText}
+                </Badge>
+              ) : null}
+              {streamState !== 'unknown' ? (
+                <Badge variant={streamState === 'stream' ? 'success' : 'outline'} shape='tag'>
+                  {streamState === 'stream' ? t('流式') : t('非流式')}
                 </Badge>
               ) : null}
               {row.origin === 'local_direct' ? (
@@ -560,6 +575,34 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
           </div>
         </div>
       </div>
+
+      {requestId || upstreamRequestId || downstreamRequestId ? (
+        <div className='req-detail-group'>
+          <div className='req-detail-group-head'>
+            <span className='req-detail-group-title'>{t('请求 ID')}</span>
+          </div>
+          <div className='req-detail-dl'>
+            <div className='req-detail-row'>
+              <span className='req-detail-k'>{t('请求 ID')}</span>
+              <span className={cn('req-detail-v is-mono select-all', !requestId && 'is-muted')}>
+                {requestId || '—'}
+              </span>
+            </div>
+            <div className='req-detail-row'>
+              <span className='req-detail-k'>{t('上游 Request ID')}</span>
+              <span className={cn('req-detail-v is-mono select-all', !upstreamRequestId && 'is-muted')}>
+                {upstreamRequestId || '—'}
+              </span>
+            </div>
+            <div className='req-detail-row'>
+              <span className='req-detail-k'>{t('下游 Request ID')}</span>
+              <span className={cn('req-detail-v is-mono select-all', !downstreamRequestId && 'is-muted')}>
+                {downstreamRequestId || '—'}
+              </span>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 四宫格核心指标 */}
       <div className='req-detail-kpi-grid'>
@@ -657,12 +700,16 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
                 {t('总耗时')}：{running ? `${fmtElapsed(row.ts)}${t('（进行中）')}` : fmtDuration(row.durationMs)}
               </div>
               <div>{t('首字响应')}：{running ? '—' : firstResp}</div>
-              <div>{t('生成速度')}：{running ? '—' : speed || '—'}</div>
-              <div className='pt-1 font-sans text-[10.5px] text-muted-foreground'>{SPEED_TIP}</div>
+              <div>{speedInfo?.estimated ? t('估算速度') : t('生成速度')}：{running ? '—' : speed || '—'}</div>
+              {speedHint ? (
+                <div className='pt-1 font-sans text-[10.5px] text-muted-foreground'>{speedHint}</div>
+              ) : null}
             </div>
           </TooltipContent>
         </Tooltip>
       </div>
+
+      <RequestTimingWaterfall row={row} />
 
       {hasVision ? (
         <div className='req-detail-group'>

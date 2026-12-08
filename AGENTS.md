@@ -1,4 +1,4 @@
-# Agent2API 3.6.1 项目护栏
+# Agent2API 3.6.4 项目护栏
 
 ## 范围与真实入口
 
@@ -22,9 +22,19 @@ cargo build --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-serv
 - 反代提供商问题先检索同类项目已有 Issue、PR 与修复，再核对适用性；不默认从零排查。
 - 安装、部署、升级、排错只写 `docs/install.md` 及 `docs/install.{en,zh-Hant,ja,ko,pt-BR}.md`；涉及产物名、端口、环境变量、脚本参数时六份同步。各 README 只放安装速查表和文档链接，不重复部署细节。中文是文案源语言，根 `README.md` 是英文，译文在 `docs/README.{zh-CN,zh-Hant,ja,ko,pt-BR}.md`，支持矩阵等内容六语同步。
 
+## 插件协议变更联动更新
+
+- 改动三类插件（提供商插件（Agent / 网页）、定时任务插件、用量采集插件）的协议、清单字段（`pack.json` / `wasm.json` / `@agent2api-task-plugin`）、宿主能力（`requires` / `origins` / `allowed_roots` / `ctx`）、SDK 契约、体积与资源上限或第三方分发收录规则（`#agent2api-plugin`、自定义插件源 `schemaVersion`）时，必须同步更新四处，不得只改代码：内置「Agent2API插件制作」Skill（`core/tool_services/plugin_builder_assets/` 的 `SKILL.md` 与 `references/{provider,task,collector}-plugin.md`，并递增 `plugin_builder_skill.rs` 的 `PLUGIN_BUILDER_SKILL_VERSION`）、主项目 `docs/plugin-development.md` 及 `docs/{provider,task,collector}-plugins.md`、对应插件仓库 `docs/` 的中英文文档、官网 `/plugin-docs`（模板与六语内容）。
+- 每次协议调整都要写明「变更了什么、从哪个版本起生效、旧插件是否兼容及如何修改」，并在提交与发布说明中体现。
+
+## 原型图必须使用项目组件库
+
+- 制作界面原型时直接用私有组件库 `@ui`（`desktop-tauri/ui-kit/src`）与既有样式令牌（`ui-kit/styles/{globals,aliases,shell}.css` 及目标页面 CSS），不手写脱离项目风格的静态 HTML/CSS，也不引入其他组件库。源码放 `desktop-tauri/ui-islands/prototype/`（不参与发版构建，不得混入 `desktop-tauri/ui/islands/`），用独立脚本打包成单文件离线预览稿输出到 `prototypes/<名称>-preview.html`。
+- 1:1 沿用目标页面的真实侧栏、画布结构与深浅色主题，图标优先复用 `desktop-tauri/ui/icons.js`，`Select` 的 `SelectValue` 需显式传当前选项文案；原型只用模拟数据，不连接或修改真实账号、数据库与生产配置。
+
 <!-- proma:memory:start -->
 ## 记忆维护
 
 - 全局个人偏好见 [user_profile.md](<C:\Users\Administrator\.proma-pro\memory\user_profile.md>)；本项目专题索引见 [MEMORY.md](<C:\Users\Administrator\.proma-pro\agent-workspaces\agent2api-1\memory\MEMORY.md>)，细节按场景读取对应 `memory/*.md`。
-- 本文件（AGENTS.md）是项目唯一常驻护栏，预算 ≤4000 非空白字符；只放跨任务红线、真实入口与常用命令。专题契约、排障、同步及历史迁移写入项目记忆并更新索引。索引只留一行一个场景（≤3500 字），过期专题可恢复归档。按证据维护、不存凭据、不编造用户事实，保留来源；具体版本和运行状态使用前重新核验。只读、计划模式或用户禁止写入时不修改记忆。
+- 本文件（AGENTS.md）是项目唯一常驻护栏，预算 ≤6800 非空白字符（合并 3.6.4 官方护栏后按现状更新）；只放跨任务红线、真实入口与常用命令。专题契约、排障、同步及历史迁移写入项目记忆并更新索引。索引只留一行一个场景（≤3500 字），过期专题可恢复归档。按证据维护、不存凭据、不编造用户事实，保留来源；具体版本和运行状态使用前重新核验。只读、计划模式或用户禁止写入时不修改记忆。
 <!-- proma:memory:end -->

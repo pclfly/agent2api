@@ -191,7 +191,10 @@ pub async fn get_routing_queue(
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    ok_json(queue_json(&state, model))
+    match tokio::task::spawn_blocking(move || queue_json(&state, model)).await {
+        Ok(value) => ok_json(value),
+        Err(error) => errors::management_error(500, format!("读取候选队列失败: {error}")),
+    }
 }
 
 pub(crate) fn queue_json(state: &ServerState, model: Option<String>) -> Value {
@@ -235,10 +238,11 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     // 原因写明是限制器而不是限流 —— 两回事）
     let facts = crate::server::core::limiter::sources::facts();
     let limiter_counts = crate::server::core::limiter::counter::facts();
+    let mut free_cache = crate::server::core::limiter::evaluate::FreeModelCache::default();
     let limiter_blocked: HashSet<String> = scoped
         .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked(
-            account, &keys.for_account(account), &facts, &limiter_counts, now,
+        .filter(|account| crate::server::core::limiter::evaluate::blocked_cached(
+            account, &keys.for_account(account), &facts, &limiter_counts, now, &mut free_cache,
         ))
         .filter_map(|account| routing::account_id(account).map(str::to_string))
         .collect();
@@ -247,6 +251,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     // 任何会话的计时，也不该消耗下一次轮转。家内轮询的各家游标同理，所以
     // 两种轮转策略都传 `None`：面板看到的是「各家都从第 0 位起」的静态序。
     let (sunk, resting, open) = state.upstream().route_queue_facts_for(&scoped, &keys, now);
+    let rpm_used = state.upstream().rate_limiter().used_snapshot();
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
         sunk: &sunk,
@@ -257,6 +262,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         provider_cursors: None,
         sticky_account: None,
         sticky_beats_order: settings.priority.sticky_beats_order(),
+        rpm_used: Some(&rpm_used),
     };
     let plan = routing::plan_route(&scoped, &keys, &counts, &[], now, &meta);
     let entry_json = |entry: &routing::PlanEntry| {

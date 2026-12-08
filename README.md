@@ -12,7 +12,7 @@
 [![stars](https://img.shields.io/github/stars/aimod-cc/Agent2API?style=flat&color=yellow)](https://github.com/aimod-cc/Agent2API/stargazers)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)](https://github.com/aimod-cc/Agent2API/releases/latest)
 
-[✨ Key Features](#-key-features) • [💬 Community & Support](#-community--support) • [🚀 Quick Start](#-quick-start) • [📦 Installation & deployment](./docs/install.en.md) • [📸 Screenshots](#-screenshots) • [🔧 Development & Build](#-development--build) • [📜 Usage Notice](#-usage-notice)
+[✨ Key Features](#-key-features) • [💬 Community & Support](#-community--support) • [🚀 Quick Start](#-quick-start) • [📦 Installation & deployment](./docs/install.en.md) • [🧩 Plugin Development](./docs/plugin-development.md) • [📸 Walkthrough & Screenshots](#-walkthrough--screenshots) • [🔧 Development & Build](#-development--build) • [📜 Usage Notice](#-usage-notice)
 
 </div>
 
@@ -22,7 +22,7 @@ Agent2API is an **AI routing gateway with Agent client takeover**. It exposes a 
 
 ## ✨ Key Features
 
-- 🔌 **Unified model APIs** — OpenAI Chat / Responses / Images and Anthropic Messages, with a unified model catalog; Raccoon, Loomy, Antigravity, ModelScope, WorkBuddy and Doubao Work supply image generation, while Raccoon, Loomy, Antigravity, ModelScope and WorkBuddy also support reference-image editing. Both are available as AI assistant tools
+- 🔌 **Unified model APIs** — OpenAI Chat / Responses / Images and Anthropic Messages, with a unified model catalog; Raccoon, Loomy, ModelScope, WorkBuddy and Doubao Work supply image generation, while Raccoon, Loomy, ModelScope and WorkBuddy also support reference-image editing. Both are available as AI assistant tools
 - 🧭 **AI routing** — model mapping, account priority, load balancing, session affinity and failover in one place
 - 🤖 **Agent client takeover** — manage multiple connection profiles for local clients, import existing settings, preview writes and switch between the gateway and custom services
 - 🧩 **Plugin extensions** — additional providers are installed and updated separately, with regions and quota pools kept isolated. The former foundation packages now include CodeArts chat, official sign-in, managed renewal and benefits; CatPaw chat, tool continuation, image input and authorized live desktop accounts; Doubao Work chat, asynchronous replies, image upload/generation, sign-in, desktop import, check-in and task rewards; and separate MonkeyCode China/International chat tasks, tool bridges, sign-in and daily check-in. MonkeyCode tasks and desktop credential access require explicit permission. Kiro managed sign-in and explicitly enrolled Cline Free renewal remain available. These source implementations have not been verified with live accounts.
@@ -97,19 +97,75 @@ Whichever form you pick, open the panel afterwards (`http://127.0.0.1:3065/`; us
 
 **Mobile**: open `http://<gateway IP>:3065/m` in a browser (you can "Add to Home Screen" for a full-screen PWA). For a standalone icon, install `Agent2API-<version>.apk` (Android) or `Agent2API-<version>.ipa` (iOS, unsigned — re-sign it yourself) from the Release. Details: [Install & deploy → Mobile](./docs/install.en.md#mobile).
 
-## 📸 Screenshots
+## 📸 Walkthrough & Screenshots
 
-### Accounts
+> Follow these 6 annotated steps to go from first launch to a connected AI client. All screenshots adapt automatically to GitHub's light/dark theme; full documentation is also built into the app's **Docs** page and on [agent2api.dev/docs](https://agent2api.dev/docs).
 
-![Accounts page: global queue, per-model rate-limit cooldown, expiry and balance](./assets/screenshots/accounts.png)
+### 1. Install Plugins
 
-Add account:
+Open **Plugins**, browse by category, search for the service you need, and click **Install**:
 
-![Add account: choose provider and edition, then sign in on the web](./assets/screenshots/add-account.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/plugins-catalog-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/plugins-catalog-light.webp" alt="Plugins catalog: browse categories, search providers, and install with one click" />
+</picture>
 
-### Model management
+### 2. Add & Manage Accounts
 
-![Model management: per-provider model catalog with rate, context and mappings](./assets/screenshots/models.png)
+Click **Add account** to sign in with an installed plugin provider or pick a built-in API template / custom provider:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/accounts-add-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/accounts-add-light.webp" alt="Add account: switch between plugin providers, API templates, and custom endpoints" />
+</picture>
+
+Manage your multi-account pool, bind independent outbound proxies, toggle accounts, and monitor credit balances:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/accounts-list-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/accounts-list-light.webp" alt="Accounts management: per-account proxy, rate-limit cooldown, expiry, and balance" />
+</picture>
+
+### 3. Fetch & Configure Models
+
+Filter models by provider, fetch the latest upstream catalog, toggle model availability, and assign external aliases:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/models-list-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/models-list-light.webp" alt="Model management: filter by provider, refresh catalog, toggle models, and map aliases" />
+</picture>
+
+### 4. Routing & Model Groups
+
+Create virtual model groups, drag provider cards to order priority and failover, configure sticky sessions, and verify decisions in **Request Replay**:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/routing-config-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/routing-config-light.webp" alt="Routing configuration: virtual model groups, drag-to-order provider priority, and sticky sessions" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/routing-replay-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/routing-replay-light.webp" alt="Request Replay: inspect rule matching, 429 failover traces, and final serving accounts" />
+</picture>
+
+### 5. Create Gateway API Keys
+
+Issue dedicated keys for each client or teammate with provider/model allowlists, concurrency caps, and token or request limits:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/keys-create-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/keys-create-light.webp" alt="Gateway API Key configuration: scope allowed providers/models and set usage quotas" />
+</picture>
+
+### 6. One-Click Agent Client Setup
+
+Pick a detected local client (Claude Code, Codex, OpenCode, VS Code Copilot, etc.), bind a Gateway Key, choose models, and preview changes before writing:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./desktop-tauri/ui/assets/docs/en/clients-agent-dark.webp" />
+  <img src="./desktop-tauri/ui/assets/docs/en/clients-agent-light.webp" alt="Agent Setup: auto-detect local AI clients, bind Gateway Key, and apply configs with backup" />
+</picture>
 
 ### Report
 

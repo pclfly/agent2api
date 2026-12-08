@@ -2594,3 +2594,10 @@ mod tests {
         assert_eq!(chat["usage"]["total_tokens"], 7);
     }
 }
+
+impl ChatFromBedrockStream {
+    /// 翻译器是否已到终态（与上游 Responses / Anthropic 机器同口径，供包装层提前停读上游）。
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+}

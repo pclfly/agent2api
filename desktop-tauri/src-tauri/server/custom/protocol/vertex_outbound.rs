@@ -997,3 +997,10 @@ data: {"candidates":[{"content":{"parts":[{"text":"llo"}]},"finishReason":"STOP"
         assert!(parse_data_uri("https://example.com/a.png").is_none());
     }
 }
+
+impl ChatFromVertexStream {
+    /// 翻译器是否已到终态（与上游 Responses / Anthropic 机器同口径，供包装层提前停读上游）。
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+}

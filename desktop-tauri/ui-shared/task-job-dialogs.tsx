@@ -15,6 +15,7 @@ import {
   Dialog,
   DialogBody,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -28,15 +29,12 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
   Spinner,
   Switch,
 } from '@ui'
 import {
+  describeTaskProxySelection,
+  formatTaskProxyLabel,
   TASK_CRON_PRESETS,
   TASK_TIMEZONES,
   type SandboxOutcome,
@@ -48,6 +46,8 @@ import {
   type TaskTranslate,
 } from './task-plugins-types'
 import { TaskDynamicForm } from './task-dynamic-form'
+
+export { formatTaskProxyLabel }
 
 export type TaskJobDraft = {
   id: string | null
@@ -84,17 +84,13 @@ export function formatTaskDuration(ms: number | null | undefined): string {
   return `${(ms / 1000).toFixed(1)}s`
 }
 
-export function formatTaskProxyLabel(proxyId: string, proxies: TaskProxyOption[], t: TaskTranslate): string {
-  if (!proxyId) return t('直连（不使用代理）')
-  const found = proxies.find(item => item.id === proxyId)
-  return found ? `${found.name} (${found.protocol})` : proxyId
-}
-
 export function TaskJobConfigDialog({
   draft,
   draftPlugin,
   enabledPlugins,
   proxies,
+  proxyPoolReady = true,
+  proxyPoolError = null,
   cronPreview,
   saving,
   actionBusyId,
@@ -112,6 +108,8 @@ export function TaskJobConfigDialog({
   draftPlugin?: TaskPlugin
   enabledPlugins: TaskPlugin[]
   proxies: TaskProxyOption[]
+  proxyPoolReady?: boolean
+  proxyPoolError?: string | null
   cronPreview: { ok: boolean; text: string }
   saving: boolean
   actionBusyId: string
@@ -125,6 +123,14 @@ export function TaskJobConfigDialog({
   onSave: () => void
   onClose: () => void
 }) {
+  const proxySelection = React.useMemo(
+    () => describeTaskProxySelection(draft?.proxyId || '', proxies, t, {
+      directLabel: t('直连（不使用代理）'),
+      poolReady: proxyPoolReady,
+      poolError: proxyPoolError,
+    }),
+    [draft?.proxyId, proxies, proxyPoolReady, proxyPoolError, t],
+  )
   return (
     <Dialog open={draft !== null} onOpenChange={open => { if (!open && !saving && !actionBusyId) onClose() }}>
       <DialogContent className='w-[min(980px,calc(100vw-48px))] max-h-[min(86vh,780px)] text-foreground'>
@@ -241,17 +247,22 @@ export function TaskJobConfigDialog({
                   <div className='flex flex-col gap-1.5'>
                     <Label>{t('网络代理')}</Label>
                     <Select
-                      value={draft.proxyId || '__direct__'}
-                      onValueChange={val => onChangeDraft(prev => ({ ...prev, proxyId: !val || val === '__direct__' ? '' : val }))}
+                      value={proxySelection.value}
+                      onValueChange={val => {
+                        if (val === '__hint_pool__') return
+                        onChangeDraft(prev => ({ ...prev, proxyId: !val || val === '__direct__' ? '' : val }))
+                      }}
                     >
-                      <SelectTrigger>
-                        <SelectValue>{formatTaskProxyLabel(draft.proxyId, proxies, t)}</SelectValue>
+                      <SelectTrigger
+                        className={proxySelection.broken ? 'w-full border-destructive-bd' : 'w-full'}
+                        title={proxySelection.title}
+                      >
+                        <SelectValue>{proxySelection.label}</SelectValue>
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value='__direct__'>{t('直连（不使用代理）')}</SelectItem>
-                        {proxies.map(item => (
-                          <SelectItem key={item.id} value={item.id}>
-                            {item.name} ({item.protocol})
+                        {proxySelection.items.map(item => (
+                          <SelectItem key={item.value} value={item.value} disabled={item.disabled}>
+                            {item.label}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -365,73 +376,87 @@ export function TaskJobHistorySheet({
   onClear: () => void
 }) {
   return (
-    <Sheet open={job !== null} onOpenChange={open => { if (!open) onClose() }}>
-      <SheetContent side='right' className='w-[min(560px,92vw)] text-foreground'>
-        <SheetHeader className='flex-col items-start gap-1'>
-          <SheetTitle className='m-0'>{t('运行记录')} · {job?.name}</SheetTitle>
-          <SheetDescription className='m-0 text-xs leading-relaxed text-muted-foreground'>{t('最多保留最近 50 条执行日志')}</SheetDescription>
-        </SheetHeader>
-        <div className='flex items-center justify-end gap-2 px-4 pt-3 pb-2'>
+    <Dialog open={job !== null} onOpenChange={open => { if (!open) onClose() }}>
+      <DialogContent className='h-[min(580px,calc(100dvh-48px))] w-[min(640px,calc(100vw-32px))] text-foreground'>
+        <DialogHeader className='shrink-0 flex-col items-start gap-1 pr-12 [&_h2]:flex-none'>
+          <DialogTitle className='m-0 w-full break-words'>{t('运行记录')} · {job?.name}</DialogTitle>
+          <DialogDescription className='m-0 text-xs leading-relaxed text-muted-foreground'>{t('最多保留最近 50 条执行日志')}</DialogDescription>
+        </DialogHeader>
+        <div className='flex shrink-0 items-center justify-end gap-2 border-b border-hairline px-5 py-2.5'>
           <Button size='xs' variant='outline' disabled={loading} onClick={onRefresh}>
             {t('刷新')}
           </Button>
-          <Button size='xs' variant='ghost' className='text-destructive' disabled={runs.length === 0} onClick={onClear}>
+          <Button
+            size='xs'
+            variant='ghost'
+            className='text-destructive hover:bg-destructive-soft hover:text-destructive'
+            disabled={runs.length === 0}
+            onClick={onClear}
+          >
             {t('清空记录')}
           </Button>
         </div>
-        <div className='flex flex-1 flex-col gap-2.5 overflow-y-auto px-4 pb-6'>
+        <DialogBody className='min-h-0 flex-1 gap-3 pt-4 pb-6 [scrollbar-gutter:stable]'>
           {loading ? (
-            <div className='flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground'>
+            <div className='flex flex-1 items-center justify-center gap-2 py-10 text-xs text-muted-foreground'>
               <Spinner className='size-4' />
               <span>{t('正在加载记录…')}</span>
             </div>
           ) : runs.length === 0 ? (
-            <Empty>
-              <EmptyTitle>{t('暂无运行记录')}</EmptyTitle>
-              <EmptyDescription>{t('点击任务行的「运行」或等待定时调度触发后，日志会显示在这里。')}</EmptyDescription>
-            </Empty>
+            <div className='flex flex-1 items-center justify-center'>
+              <Empty>
+                <EmptyTitle>{t('暂无运行记录')}</EmptyTitle>
+                <EmptyDescription>{t('点击任务行的「运行」或等待定时调度触发后，日志会显示在这里。')}</EmptyDescription>
+              </Empty>
+            </div>
           ) : (
-            runs.map(run => (
-              <Card key={run.id} className='border-border'>
-                <CardContent className='flex flex-col gap-2 p-3 text-xs'>
-                  <div className='flex flex-wrap items-center justify-between gap-2'>
-                    <div className='flex items-center gap-1.5'>
-                      <Badge
-                        variant={run.status === 'success' ? 'success' : run.status === 'failed' ? 'destructive' : 'brand'}
-                        className='text-[10.5px]'
-                      >
-                        {run.status === 'success' ? t('成功') : run.status === 'failed' ? t('失败') : t('运行中')}
-                      </Badge>
-                      <Badge variant='outline' className='text-[10.5px]'>
-                        {run.triggerType === 'schedule'
-                          ? t('定时触发')
-                          : run.triggerType === 'manual'
-                            ? t('手动运行')
-                            : (run.triggerLabel || t('按钮操作'))}
-                      </Badge>
+            runs.map(run => {
+              const outputText = run.output ? run.output.trimEnd() : ''
+              return (
+                <Card key={run.id} className='shrink-0 border-border'>
+                  <CardContent className='flex flex-col gap-2 p-3 text-xs'>
+                    <div className='flex flex-wrap items-center justify-between gap-2'>
+                      <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+                        <Badge
+                          variant={run.status === 'success' ? 'success' : run.status === 'failed' ? 'destructive' : 'brand'}
+                          className='text-[10.5px]'
+                        >
+                          {run.status === 'success' ? t('成功') : run.status === 'failed' ? t('失败') : t('运行中')}
+                        </Badge>
+                        <Badge variant='outline' className='text-[10.5px]'>
+                          {run.triggerType === 'schedule'
+                            ? t('定时触发')
+                            : run.triggerType === 'manual'
+                              ? t('手动运行')
+                              : (run.triggerLabel || t('按钮操作'))}
+                        </Badge>
+                      </div>
+                      <span className='shrink-0 text-[11px] text-muted-foreground tabular-nums'>
+                        {formatTaskDateTime(run.startedAt)}
+                        {run.durationMs !== null ? ` · ${formatTaskDuration(run.durationMs)}` : ''}
+                      </span>
                     </div>
-                    <span className='text-[11px] text-muted-foreground'>
-                      {formatTaskDateTime(run.startedAt)}
-                      {run.durationMs !== null ? ` · ${formatTaskDuration(run.durationMs)}` : ''}
-                    </span>
-                  </div>
-                  {run.error ? (
-                    <div className='rounded bg-destructive/10 px-2.5 py-1.5 text-[11.5px] text-destructive'>
-                      {run.error}
-                    </div>
-                  ) : null}
-                  {run.output ? (
-                    <pre className='m-0 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed text-foreground'>
-                      {run.output}
-                    </pre>
-                  ) : null}
-                </CardContent>
-              </Card>
-            ))
+                    {run.error ? (
+                      <div className='whitespace-pre-wrap break-all rounded bg-destructive/10 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-destructive'>
+                        {run.error}
+                      </div>
+                    ) : null}
+                    {outputText ? (
+                      <pre className='m-0 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground'>
+                        {outputText}
+                      </pre>
+                    ) : null}
+                  </CardContent>
+                </Card>
+              )
+            })
           )}
-        </div>
-      </SheetContent>
-    </Sheet>
+        </DialogBody>
+        <DialogFooter className='shrink-0'>
+          <Button variant='outline' size='sm' onClick={onClose}>{t('完成')}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

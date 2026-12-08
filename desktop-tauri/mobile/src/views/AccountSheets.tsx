@@ -4,6 +4,7 @@ import {
   deleteAccount,
   fetchAccount,
   fetchAccountUsage,
+  fetchUsageSnapshot,
   fetchProxyPool,
   promoteAccount,
   refreshAccount,
@@ -14,11 +15,40 @@ import {
   type UsageRow,
 } from '../core/api'
 import { formatDateTime, providerDisplayName } from '../core/format'
+import { t } from '../core/i18n'
+import { usageDisplayOf } from '../core/usage'
 import { store } from '../core/store'
-import { BottomSheet, CommonCard, CommonSwitch, ListGroup, ListItem } from '../ui/components'
+import { BottomSheet, CommonCard, CommonSwitch, ListGroup, ListItem, SegmentedControl } from '../ui/components'
 import { PickerSheet, PickerTrigger, type PickerOption } from '../ui/pickers'
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { accountTitle, isAccountBalancePaused, isAccountRateLimited } from './AccountsView'
+import {
+  normalizeUsageScheduleMode,
+  usageQueryOf,
+  USAGE_QUERY_MAX_SECONDS,
+  USAGE_QUERY_MIN_SECONDS,
+  type UsageScheduleMode,
+} from '../../../ui-shared/usage-query-settings'
+
+type UsageIntervalUnit = 'seconds' | 'minutes' | 'hours'
+
+const USAGE_UNIT_SECONDS: Record<UsageIntervalUnit, number> = {
+  seconds: 1,
+  minutes: 60,
+  hours: 3600,
+}
+
+function splitUsageInterval(seconds: number): { value: string; unit: UsageIntervalUnit } {
+  if (seconds > 0 && seconds % 3600 === 0) return { value: String(seconds / 3600), unit: 'hours' }
+  if (seconds > 0 && seconds % 60 === 0) return { value: String(seconds / 60), unit: 'minutes' }
+  if (seconds > 0) return { value: String(seconds), unit: 'seconds' }
+  return { value: '10', unit: 'minutes' }
+}
+
+const ACCOUNT_CONCURRENCY_MAX = 999
+const ACCOUNT_RPM_MAX = 100_000
+const ACCOUNT_RPM_WAIT_DEFAULT = 60
+const ACCOUNT_RPM_WAIT_MAX = 300
 
 export function AccountDetailSheet({
   account: initialAccount,
@@ -29,12 +59,40 @@ export function AccountDetailSheet({
 }) {
   const [account, setAccount] = useState<Account>(initialAccount)
   const [nameInput, setNameInput] = useState(() => accountTitle(initialAccount))
+  const [concInput, setConcInput] = useState(() => String(Number(initialAccount.maxConcurrent) || 0))
+  const [rpmInput, setRpmInput] = useState(() => String(Number(initialAccount.maxRpm) || 0))
+  const [rpmWaitInput, setRpmWaitInput] = useState(() =>
+    String(typeof initialAccount.rpmWaitSeconds === 'number' ? initialAccount.rpmWaitSeconds : ACCOUNT_RPM_WAIT_DEFAULT),
+  )
+  const initialUsageQuery = usageQueryOf(initialAccount)
+  const initialInterval = splitUsageInterval(initialUsageQuery.enabled ? initialUsageQuery.interval : 0)
+  const [usageAutoEnabled, setUsageAutoEnabled] = useState(() => initialUsageQuery.enabled)
+  const [usageIntervalInput, setUsageIntervalInput] = useState(() => initialInterval.value)
+  const [usageIntervalUnit, setUsageIntervalUnit] = useState<UsageIntervalUnit>(() => initialInterval.unit)
+  const [usageScheduleMode, setUsageScheduleMode] = useState<UsageScheduleMode>(
+    () => normalizeUsageScheduleMode(initialUsageQuery.scheduleMode),
+  )
   const [usage, setUsage] = useState<UsageRow | null>(null)
   const [usageBusy, setUsageBusy] = useState(false)
   const [proxies, setProxies] = useState<ProxyPoolItem[]>([])
   const [busyAction, setBusyAction] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [proxyPickerOpen, setProxyPickerOpen] = useState(false)
+  const [breakerNow, setBreakerNow] = useState(() => Date.now())
+  const breakerUntil = Number(account.breakerUntil) || 0
+  const breakerRemaining = breakerUntil > breakerNow
+    ? Math.max(1, Math.ceil((breakerUntil - breakerNow) / 1000))
+    : 0
+
+  useEffect(() => {
+    if (breakerUntil <= Date.now()) return
+    const timer = window.setInterval(() => {
+      const now = Date.now()
+      setBreakerNow(now)
+      if (now >= breakerUntil) window.clearInterval(timer)
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [breakerUntil])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -42,10 +100,27 @@ export function AccountDetailSheet({
       .then(fresh => {
         setAccount(fresh)
         setNameInput(accountTitle(fresh))
+        setConcInput(String(Number(fresh.maxConcurrent) || 0))
+        setRpmInput(String(Number(fresh.maxRpm) || 0))
+        setRpmWaitInput(
+          String(typeof fresh.rpmWaitSeconds === 'number' ? fresh.rpmWaitSeconds : ACCOUNT_RPM_WAIT_DEFAULT),
+        )
+        const uq = usageQueryOf(fresh)
+        const sp = splitUsageInterval(uq.enabled ? uq.interval : 0)
+        setUsageAutoEnabled(uq.enabled)
+        setUsageIntervalInput(sp.value)
+        setUsageIntervalUnit(sp.unit)
+        setUsageScheduleMode(normalizeUsageScheduleMode(uq.scheduleMode))
       })
       .catch(() => {})
     fetchProxyPool(controller.signal)
       .then(pool => setProxies((pool.items || []).filter(p => p.enabled !== false)))
+      .catch(() => {})
+    fetchUsageSnapshot(controller.signal, [initialAccount.id])
+      .then(snapshot => {
+        const row = snapshot.results?.find(item => item.id === initialAccount.id) || null
+        setUsage(current => current ?? row)
+      })
       .catch(() => {})
     return () => controller.abort()
   }, [initialAccount.id])
@@ -57,8 +132,16 @@ export function AccountDetailSheet({
       const res = await fetchAccountUsage(account.id)
       const row = res.results?.[0] || null
       setUsage(row)
-      if (row?.error) {
-        store.toast(row.error, 'danger')
+      void store.refresh(true)
+      if (!row) {
+        store.toast(t('未返回可识别的余额数据'), 'info')
+        return
+      }
+      const display = usageDisplayOf(row)
+      if (display.status === 'error') {
+        store.toast(display.messages[0] || display.summary, 'danger')
+      } else if (display.status === 'notice' || display.status === 'empty' || display.status === 'unknown') {
+        store.toast(display.messages[0] || display.summary, 'info')
       } else {
         store.toast('已更新余额信息', 'success')
       }
@@ -75,7 +158,20 @@ export function AccountDetailSheet({
     try {
       await fn()
       const fresh = await fetchAccount(account.id).catch(() => null)
-      if (fresh) setAccount(fresh)
+      if (fresh) {
+        setAccount(fresh)
+        setConcInput(String(Number(fresh.maxConcurrent) || 0))
+        setRpmInput(String(Number(fresh.maxRpm) || 0))
+        setRpmWaitInput(
+          String(typeof fresh.rpmWaitSeconds === 'number' ? fresh.rpmWaitSeconds : ACCOUNT_RPM_WAIT_DEFAULT),
+        )
+        const uq = usageQueryOf(fresh)
+        const sp = splitUsageInterval(uq.enabled ? uq.interval : 0)
+        setUsageAutoEnabled(uq.enabled)
+        setUsageIntervalInput(sp.value)
+        setUsageIntervalUnit(sp.unit)
+        setUsageScheduleMode(normalizeUsageScheduleMode(uq.scheduleMode))
+      }
       void store.refresh(true)
     } catch (err) {
       store.toast(err instanceof Error ? err.message : '操作失败', 'danger')
@@ -91,6 +187,14 @@ export function AccountDetailSheet({
     account.proxy && typeof account.proxy === 'object' && account.proxy.source !== 'direct'
       ? account.proxy.id || 'custom'
       : 'direct'
+  const usageDisplay = usage ? usageDisplayOf(usage) : null
+  const usageColor = usageDisplay?.tone === 'danger'
+    ? 'var(--fc-danger)'
+    : usageDisplay?.tone === 'warning'
+      ? 'var(--fc-warning)'
+      : usageDisplay?.tone === 'muted'
+        ? 'var(--fc-text-secondary)'
+        : 'var(--fc-primary)'
 
   return (
     <BottomSheet open title='账号详情' onClose={onClose}>
@@ -132,6 +236,20 @@ export function AccountDetailSheet({
             style={{ color: 'var(--fc-danger)', fontSize: 12.5, fontWeight: 600 }}
           >
             需重新登录：{account.needsReloginReason || '凭证已失效'}
+          </div>
+        ) : null}
+
+        {breakerRemaining > 0 ? (
+          <div
+            className='fc-inner-block'
+            style={{ color: 'var(--fc-warning)', fontSize: 12.5, fontWeight: 600 }}
+          >
+            <div>{t('熔断中 · 剩余 {seconds} 秒', { seconds: breakerRemaining })}</div>
+            <div style={{ fontSize: 11.5, fontWeight: 400, marginTop: 4, color: 'var(--fc-text-secondary)' }}>
+              {Number(account.breakerFailures) > 0
+                ? t('连续失败 {count} 次触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。', { count: Number(account.breakerFailures) })
+                : t('连续失败触发熔断，路由正在跳过该账号。到期后自动试探恢复，模型测试通过也会立即解除。')}
+            </div>
           </div>
         ) : null}
 
@@ -206,38 +324,48 @@ export function AccountDetailSheet({
         </div>
       </CommonCard>
 
-      {usage ? (
+      {usageDisplay ? (
         <CommonCard>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>额度与余额</div>
-          {usage.error ? (
-            <div style={{ fontSize: 12.5, color: 'var(--fc-danger)' }}>{usage.error}</div>
-          ) : (
-            <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {usage.summary ? (
-                <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--fc-primary)' }}>
-                  {usage.summary}
-                </div>
-              ) : null}
-              {usage.items?.map((item, idx) => (
-                <div
-                  key={idx}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    fontSize: 12.5,
-                    color: 'var(--fc-text-secondary)',
-                  }}
-                >
-                  <span>{item.label || '额度'}</span>
-                  <span className='fc-mono'>
-                    {item.remaining !== undefined && item.remaining !== null
-                      ? `剩余 ${item.remaining}${item.unit || ''}`
-                      : `${item.used ?? 0} / ${item.total ?? '∞'}${item.unit || ''}`}
-                  </span>
-                </div>
-              ))}
+          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 700 }}>额度与余额</div>
+            {usageDisplay.freshness ? (
+              <span style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>{usageDisplay.freshness}</span>
+            ) : null}
+          </div>
+          <div className='fc-inner-block' style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: usageColor }}>
+              {usageDisplay.summary}
             </div>
-          )}
+            {usageDisplay.rows.map((item, idx) => (
+              <div
+                key={`${item.label}-${idx}`}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  gap: 14,
+                  fontSize: 12.5,
+                  color: 'var(--fc-text-secondary)',
+                }}
+              >
+                <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.label}</span>
+                <span className='fc-mono' style={{ textAlign: 'right' }}>{item.value}</span>
+              </div>
+            ))}
+            {usageDisplay.messages.map((message, idx) => (
+              <div
+                key={`${message}-${idx}`}
+                style={{
+                  fontSize: 11.5,
+                  lineHeight: 1.45,
+                  color: usageDisplay.tone === 'warning' || usageDisplay.tone === 'danger'
+                    ? usageColor
+                    : 'var(--fc-text-tertiary)',
+                }}
+              >
+                {message}
+              </div>
+            ))}
+          </div>
         </CommonCard>
       ) : null}
 
@@ -306,6 +434,211 @@ export function AccountDetailSheet({
             onClose={() => setProxyPickerOpen(false)}
           />
         </div>
+      </CommonCard>
+
+      <CommonCard>
+        <div>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('并发与请求速率')}</div>
+          <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
+            {t('按 60 秒滑动窗口控制单账号请求速率；超速时优先切换其他账号，全满后排队等待')}
+          </div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('并发上限')}
+            </span>
+            <input
+              type='number'
+              min={0}
+              max={ACCOUNT_CONCURRENCY_MAX}
+              step={1}
+              className='fc-input'
+              value={concInput}
+              onChange={e => setConcInput(e.target.value)}
+              placeholder='0'
+            />
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('请求速率上限（RPM）')}
+            </span>
+            <input
+              type='number'
+              min={0}
+              max={ACCOUNT_RPM_MAX}
+              step={1}
+              className='fc-input'
+              value={rpmInput}
+              onChange={e => setRpmInput(e.target.value)}
+              placeholder='0'
+            />
+          </div>
+        </div>
+        {Number(rpmInput) > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+              {t('超速最长等待（秒）')}
+            </span>
+            <input
+              type='number'
+              min={0}
+              max={ACCOUNT_RPM_WAIT_MAX}
+              step={1}
+              className='fc-input'
+              value={rpmWaitInput}
+              onChange={e => setRpmWaitInput(e.target.value)}
+              placeholder={String(ACCOUNT_RPM_WAIT_DEFAULT)}
+            />
+            <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
+              {t('可用账号均达速率上限时的最长排队时长；填 0 表示不等待，直接返回 429。')}
+            </div>
+          </div>
+        ) : (
+          <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)' }}>
+            {t('填 0 表示不限制')}
+          </div>
+        )}
+        <button
+          type='button'
+          className='fc-btn is-primary'
+          disabled={Boolean(busyAction)}
+          onClick={() => {
+            const conc = Number(concInput.trim() || '0')
+            if (!Number.isInteger(conc) || conc < 0 || conc > ACCOUNT_CONCURRENCY_MAX) {
+              store.toast(t('并发上限必须是 0~{max} 的整数', { max: ACCOUNT_CONCURRENCY_MAX }), 'danger')
+              return
+            }
+            const rpm = Number(rpmInput.trim() || '0')
+            if (!Number.isInteger(rpm) || rpm < 0 || rpm > ACCOUNT_RPM_MAX) {
+              store.toast(t('请求速率上限必须是 0~{max} 的整数', { max: ACCOUNT_RPM_MAX }), 'danger')
+              return
+            }
+            const rpmWait = Number(rpmWaitInput.trim() || '0')
+            if (!Number.isInteger(rpmWait) || rpmWait < 0 || rpmWait > ACCOUNT_RPM_WAIT_MAX) {
+              store.toast(t('超速最长等待必须是 0~{max} 的整数秒', { max: ACCOUNT_RPM_WAIT_MAX }), 'danger')
+              return
+            }
+            void runAction('limits', async () => {
+              await updateAccountPatch(account.id, {
+                maxConcurrent: conc,
+                maxRpm: rpm,
+                rpmWaitSeconds: rpmWait,
+              })
+              store.toast(t('已更新并发与速率限制'), 'success')
+            })
+          }}
+        >
+          {busyAction === 'limits' ? t('保存中…') : t('保存速率设置')}
+        </button>
+      </CommonCard>
+
+      <CommonCard>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <div>
+            <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t('自动余额查询')}</div>
+            <div style={{ fontSize: 11.5, color: 'var(--fc-text-secondary)', marginTop: 2 }}>
+              {t('配置该账号的自动查询间隔与调度覆盖模式')}
+            </div>
+          </div>
+          <CommonSwitch
+            checked={usageAutoEnabled}
+            disabled={Boolean(busyAction)}
+            onChange={setUsageAutoEnabled}
+          />
+        </div>
+
+        {usageAutoEnabled ? (
+          <>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+                {t('查询间隔')}
+              </span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input
+                  type='number'
+                  min={1}
+                  step={1}
+                  className='fc-input'
+                  style={{ width: 100, flex: 'none' }}
+                  value={usageIntervalInput}
+                  onChange={e => setUsageIntervalInput(e.target.value)}
+                />
+                <div style={{ flex: 1 }}>
+                  <SegmentedControl
+                    inCard
+                    options={[
+                      { id: 'seconds' as UsageIntervalUnit, label: t('秒') },
+                      { id: 'minutes' as UsageIntervalUnit, label: t('分钟') },
+                      { id: 'hours' as UsageIntervalUnit, label: t('小时') },
+                    ]}
+                    value={usageIntervalUnit}
+                    onChange={setUsageIntervalUnit}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span style={{ fontSize: 12, color: 'var(--fc-text-secondary)', fontWeight: 600 }}>
+                {t('调度模式')}
+              </span>
+              <SegmentedControl
+                inCard
+                options={[
+                  { id: 'global' as UsageScheduleMode, label: t('遵循全局策略') },
+                  { id: 'fixed' as UsageScheduleMode, label: t('严格固定间隔') },
+                ]}
+                value={usageScheduleMode}
+                onChange={setUsageScheduleMode}
+              />
+              <div style={{ fontSize: 11.5, color: 'var(--fc-text-tertiary)', lineHeight: 1.45 }}>
+                {usageScheduleMode === 'fixed'
+                  ? t('跳过全局调用补查、空闲/禁用降频与同出口错峰，严格按上方间隔刷新。')
+                  : t('跟随全局余额查询调度策略（调用后补查、空闲/禁用降频、同出口错峰）。')}
+              </div>
+            </div>
+          </>
+        ) : null}
+
+        <button
+          type='button'
+          className='fc-btn is-primary'
+          disabled={Boolean(busyAction)}
+          onClick={() => {
+            const current = usageQueryOf(account)
+            const rawNum = Number(usageIntervalInput)
+            const seconds = usageAutoEnabled
+              ? Math.round(rawNum * USAGE_UNIT_SECONDS[usageIntervalUnit])
+              : current.interval
+            if (usageAutoEnabled) {
+              if (!Number.isFinite(rawNum) || rawNum <= 0) {
+                store.toast(t('请填写查询间隔'), 'danger')
+                return
+              }
+              if (seconds < USAGE_QUERY_MIN_SECONDS || seconds > USAGE_QUERY_MAX_SECONDS) {
+                store.toast(t('查询间隔必须是 {min} 秒 ~ 24 小时', { min: USAGE_QUERY_MIN_SECONDS }), 'danger')
+                return
+              }
+            }
+            void runAction('usageQuery', async () => {
+              await updateAccountPatch(account.id, {
+                usageQuery: {
+                  enabled: usageAutoEnabled,
+                  interval: seconds,
+                  retries: current.retries,
+                  timeoutSeconds: current.timeoutSeconds,
+                  scheduleMode: usageAutoEnabled
+                    ? usageScheduleMode
+                    : normalizeUsageScheduleMode(current.scheduleMode),
+                },
+              })
+              store.toast(t('已更新自动查询设置'), 'success')
+            })
+          }}
+        >
+          {busyAction === 'usageQuery' ? t('保存中…') : t('保存查询设置')}
+        </button>
       </CommonCard>
 
       <ListGroup>
