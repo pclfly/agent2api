@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
-use crate::server::core::protocol::{anthropic_outbound, bedrock_outbound, gemini, responses_outbound, vertex_outbound};
+use crate::server::core::protocol::{anthropic_outbound, gemini, responses_outbound};
 use crate::server::core::upstream::usage::RequestTelemetry;
 
 use super::OutboundKind;
+
+// 本地新增协议（Bedrock / Vertex）的翻译机全在 `custom/providers/translate_custom.rs`。
+#[path = "../../../../../../custom/providers/translate_custom.rs"]
+mod translate_custom;
 
 pub(super) struct ProtocolTranslateStream {
     inner: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
@@ -16,9 +20,8 @@ pub(super) struct ProtocolTranslateStream {
 enum TranslateMachine {
     Responses(responses_outbound::ChatFromResponsesStream),
     Anthropic(anthropic_outbound::ChatFromAnthropicStream),
-    Bedrock(bedrock_outbound::ChatFromBedrockStream),
-    Vertex(vertex_outbound::ChatFromVertexStream),
     Gemini(gemini::ChatFromGeminiStream),
+    Custom(translate_custom::Machine),
 }
 
 impl TranslateMachine {
@@ -26,9 +29,8 @@ impl TranslateMachine {
         match self {
             Self::Responses(machine) => machine.push(chunk),
             Self::Anthropic(machine) => machine.push(chunk),
-            Self::Bedrock(machine) => machine.push(chunk),
-            Self::Vertex(machine) => machine.push(chunk),
             Self::Gemini(machine) => machine.push(chunk),
+            Self::Custom(machine) => machine.push(chunk),
         }
     }
 
@@ -36,9 +38,8 @@ impl TranslateMachine {
         match self {
             Self::Responses(machine) => machine.finish(),
             Self::Anthropic(machine) => machine.finish(),
-            Self::Bedrock(machine) => machine.finish(),
-            Self::Vertex(machine) => machine.finish(),
             Self::Gemini(machine) => machine.finish(),
+            Self::Custom(machine) => machine.finish(),
         }
     }
 
@@ -47,9 +48,8 @@ impl TranslateMachine {
         match self {
             Self::Responses(machine) => machine.is_finished(),
             Self::Anthropic(machine) => machine.is_finished(),
-            Self::Bedrock(machine) => machine.is_finished(),
-            Self::Vertex(machine) => machine.is_finished(),
             Self::Gemini(machine) => machine.is_finished(),
+            Self::Custom(machine) => machine.is_finished(),
         }
     }
 }
@@ -87,12 +87,12 @@ impl ProtocolTranslateStream {
                 OutboundKind::Anthropic => TranslateMachine::Anthropic(
                     anthropic_outbound::ChatFromAnthropicStream::new(model),
                 ),
-                OutboundKind::Bedrock => TranslateMachine::Bedrock(
-                    bedrock_outbound::ChatFromBedrockStream::new(model),
-                ),
-                OutboundKind::Vertex => TranslateMachine::Vertex(
-                    vertex_outbound::ChatFromVertexStream::new(model),
-                ),
+                OutboundKind::Bedrock => {
+                    TranslateMachine::Custom(translate_custom::Machine::bedrock(model))
+                }
+                OutboundKind::Vertex => {
+                    TranslateMachine::Custom(translate_custom::Machine::vertex(model))
+                }
                 OutboundKind::Gemini => TranslateMachine::Gemini(
                     gemini::ChatFromGeminiStream::new(model, session),
                 ),
@@ -201,14 +201,10 @@ mod tests {
             OutboundKind::Gemini => format!(
                 "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"{text}\"}}]}},\"index\":0}}]}}\n\n"
             ),
-            // Vertex 与 Gemini 同为 SSE + candidates 载荷。
-            OutboundKind::Vertex => format!(
-                "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"{text}\"}}]}},\"index\":0}}]}}\n\n"
-            ),
-            // Bedrock 的响应是二进制 EventStream 帧，这套 SSE 文本夹具不适用；
-            // 帧级夹具在 `custom/protocol/bedrock_outbound.rs` 里。
-            OutboundKind::Bedrock => {
-                unreachable!("Bedrock 流为二进制帧，不走 SSE 文本夹具")
+            // Vertex 与 Gemini 同为 SSE + candidates 载荷；Bedrock 是二进制帧，
+            // 不适用这套文本夹具（见 custom/providers/translate_custom.rs）。
+            OutboundKind::Bedrock | OutboundKind::Vertex => {
+                translate_custom::delta_event(kind, text)
             }
         };
         bytes::Bytes::from(line)

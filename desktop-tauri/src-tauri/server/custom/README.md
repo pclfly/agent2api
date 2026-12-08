@@ -27,6 +27,8 @@
 | `db/bridge_tests.rs` | 由 `db/bridge.rs` 以 `#[cfg(test)]` 挂载 | 桥接回归测试；放在这里只为让官方 `db/schema_tests.rs` 保持与上游逐字节一致 |
 | `providers/balance_openrouter.rs` | `core/providers/custom/balance.rs` 的 `mod balance_openrouter` | OpenRouter 余额查询（官方方案表里没有的一家） |
 | `providers/balance_openrouter_parse.rs` | 由 `balance_openrouter.rs` 挂载 | OpenRouter 响应解析与回归测试 |
+| `providers/outbound_spec.rs` | `core/providers/custom/forward.rs` 的 `mod outbound_spec` | Bedrock / Vertex 的 URL、鉴权头与请求体构造 |
+| `providers/translate_custom.rs` | `core/providers/custom/forward/translate.rs` 的 `mod translate_custom` | Bedrock / Vertex 的上游响应翻译机 |
 | `route_seam/` | `server/mod.rs` 的 `route_seam` 模块声明 | 路由接缝 v1：候选校验、DNS 钉住、租约记账、mock 集成测试 |
 | `route_seam/model.rs` | 不参与编译 | 接缝契约的独立模型，`rustc --test` 直接运行 |
 
