@@ -31,10 +31,10 @@ fn full_settings() -> PrivacySettings {
 fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
     let compiled = CompiledPrivacySettings::compile(full_settings()).unwrap();
     let vault = PrivacyVault::ephemeral();
-    let input = "OPENAI_API_KEY=sk-proj-UNITFixtureOnly0000000000 \
-                 postgres://fixture:FixtureDsnOnly7@db.invalid:5432/app \
-                 password=qqqqqqqq passwd=07070707 \
-                 密码：FixtureCjkOnly7 密钥为 2048 位 DB_PASS=${ENV_PASS} token=toBase64Url(x)";
+    let input = "OPENAI_API_KEY=sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd \
+                 postgres://admin:SuperSecr3tPass@db.internal:5432/app \
+                 password=abcdefgh passwd=12345678 \
+                 密码：myPass1234 密钥为 2048 位 DB_PASS=${ENV_PASS} token=toBase64Url(x)";
     let MaskTextResult::Handled {
         text: Some(masked),
         hits,
@@ -43,11 +43,11 @@ fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
     else {
         panic!("expected masked output");
     };
-    assert!(!masked.contains("sk-proj-UNITFixtureOnly0000000000"));
-    assert!(!masked.contains("FixtureDsnOnly7"));
-    assert!(!masked.contains("qqqqqqqq"), "纯字母弱密码必须遮罩: {masked}");
-    assert!(!masked.contains("07070707"), "纯数字弱密码必须遮罩: {masked}");
-    assert!(!masked.contains("FixtureCjkOnly7"));
+    assert!(!masked.contains("sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd"));
+    assert!(!masked.contains("SuperSecr3tPass"));
+    assert!(!masked.contains("abcdefgh"), "纯字母弱密码必须遮罩: {masked}");
+    assert!(!masked.contains("12345678"), "纯数字弱密码必须遮罩: {masked}");
+    assert!(!masked.contains("myPass1234"));
     // 数量词、环境变量与函数调用不误伤
     assert!(masked.contains("2048 位"));
     assert!(masked.contains("${ENV_PASS}"));
@@ -58,7 +58,7 @@ fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
     let MaskTextResult::Handled {
         text: Some(masked2),
         ..
-    } = mask_text("key sk-proj-UNITFixtureOnly0000000000", &compiled, &vault)
+    } = mask_text("key sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd", &compiled, &vault)
     else {
         panic!("expected second masked output");
     };
@@ -80,13 +80,13 @@ fn secret_detection_weak_passwords_and_deterministic_roundtrip() {
 fn personal_pii_international_and_false_positive_guards() {
     let compiled = CompiledPrivacySettings::compile(full_settings()).unwrap();
     let vault = PrivacyVault::ephemeral();
-    let input = "Mail qa-privacy+test@mail-fixture.internal, ignore bob@example.com or icon@2x.png, \
-                 phone 16000000041, order_id=16000000052, \
-                 id 110000209602290002, badid 110000209602290000, nonleap 110000209502290005, \
-                 pub 192.88.99.2, dns 1.1.1.1, priv 10.0.0.17, \
-                 path /Users/fixture_operator/src and /Users/root/tmp, \
-                 mac 02:00:00:00:ab:02, iban DE36 0000 0000 0000 0000 00, \
-                 bucket s3://offline-fixture-ledger/report.csv";
+    let input = "Mail alice@acme-corp.com, ignore bob@example.com or icon@2x.png, \
+                 phone 13800138000, order_id=13912345678, \
+                 id 11010519491231002X, badid 110105194912310021, nonleap 110105202302290024, \
+                 pub 198.51.101.25, dns 8.8.8.8, priv 192.168.1.10, \
+                 path /Users/alice_dev/src and /Users/root/tmp, \
+                 mac aa:bb:cc:dd:ee:01, iban DE89 3704 0044 0532 0130 00, \
+                 bucket s3://prod-finance-ledger/report.csv";
     let MaskTextResult::Handled {
         text: Some(masked),
         ..
@@ -94,22 +94,22 @@ fn personal_pii_international_and_false_positive_guards() {
     else {
         panic!("expected pii mask");
     };
-    assert!(!masked.contains("qa-privacy+test@mail-fixture.internal"));
+    assert!(!masked.contains("alice@acme-corp.com"));
     assert!(masked.contains("bob@example.com"), "示例域名不应误遮");
     assert!(masked.contains("icon@2x.png"));
-    assert!(!masked.contains("16000000041"));
-    assert!(masked.contains("16000000052"));
-    assert!(!masked.contains("110000209602290002"));
-    assert!(masked.contains("110000209602290000"));
-    assert!(masked.contains("110000209502290005"), "非闰年 2 月 29 日不应误判为身份证");
-    assert!(!masked.contains("192.88.99.2"));
-    assert!(masked.contains("1.1.1.1"), "公共 DNS 不应误遮");
-    assert!(masked.contains("10.0.0.17"));
-    assert!(!masked.contains("fixture_operator"));
+    assert!(!masked.contains("13800138000"));
+    assert!(masked.contains("13912345678"));
+    assert!(!masked.contains("11010519491231002X"));
+    assert!(masked.contains("110105194912310021"));
+    assert!(masked.contains("110105202302290024"), "非闰年 2 月 29 日不应误判为身份证");
+    assert!(!masked.contains("198.51.101.25"));
+    assert!(masked.contains("8.8.8.8"), "公共 DNS 不应误遮");
+    assert!(masked.contains("192.168.1.10"));
+    assert!(!masked.contains("alice_dev"));
     assert!(masked.contains("/Users/root/tmp"));
-    assert!(!masked.contains("02:00:00:00:ab:02"));
-    assert!(!masked.contains("DE36 0000 0000 0000 0000 00"));
-    assert!(!masked.contains("offline-fixture-ledger"));
+    assert!(!masked.contains("aa:bb:cc:dd:ee:01"));
+    assert!(!masked.contains("DE89 3704 0044 0532 0130 00"));
+    assert!(!masked.contains("prod-finance-ledger"));
 
     let (restored, _) = vault.restore_text(&masked, false);
     assert_eq!(restored, input);
@@ -118,14 +118,14 @@ fn personal_pii_international_and_false_positive_guards() {
 #[test]
 fn wallet_seed_phrase_and_date_variants_and_overlap_merge() {
     let mut s = full_settings();
-    s.words = vec!["1984-03-09".to_string(), "UNIT-overlap".to_string()];
+    s.words = vec!["1990-05-20".to_string(), "lp-example".to_string()];
     let compiled = CompiledPrivacySettings::compile(s).unwrap();
     let vault = PrivacyVault::ephemeral();
 
-    let key = concat!("sk-", "UNIT-overlap", "FixtureTailOnly000");
-    let mnemonic = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo";
+    let key = concat!("sk-", "lp-example", "ABC123def456GHI789");
+    let mnemonic = "abandon ability able about above absent absorb abstract absurd abuse access accident";
     let text = format!(
-        "recovery phrase: {mnemonic}\nbirth: 1984年3月9日 and Mar 9, 1984 and 19840309\nkey: {key}"
+        "recovery phrase: {mnemonic}\nbirth: 1990年5月20日 and May 20, 1990 and 19900520\nkey: {key}"
     );
     let MaskTextResult::Handled {
         text: Some(masked),
@@ -134,13 +134,13 @@ fn wallet_seed_phrase_and_date_variants_and_overlap_merge() {
     else {
         panic!("expected wallet & date variants masked");
     };
-    assert!(!masked.contains("zoo zoo"));
-    assert!(!masked.contains("1984年3月9日"));
-    assert!(!masked.contains("Mar 9, 1984"));
-    assert!(!masked.contains("19840309"));
+    assert!(!masked.contains("abandon ability"));
+    assert!(!masked.contains("1990年5月20日"));
+    assert!(!masked.contains("May 20, 1990"));
+    assert!(!masked.contains("19900520"));
     // 重叠命中必须合并区间，不得暴露密钥剩余部分
-    assert!(!masked.contains("FixtureTailOnly000"));
-    assert!(!masked.contains("UNIT-overlap"));
+    assert!(!masked.contains("ABC123def456GHI789"));
+    assert!(!masked.contains("lp-example"));
 
     let (restored, _) = vault.restore_text(&masked, false);
     assert_eq!(restored, text);
@@ -164,14 +164,14 @@ fn tool_json_secret_fields_and_structured_json_output_restore() {
                     "type": "function",
                     "function": {
                         "name": "login",
-                        "arguments": "{\"password\":\"q7x\",\"max_tokens\":100,\"public_key\":\"pk_pub_visible\",\"note\":\"A\\\"B\\nC\"}"
+                        "arguments": "{\"password\":\"abc\",\"max_tokens\":100,\"public_key\":\"pk_pub_visible\",\"note\":\"A\\\"B\\nC\"}"
                     }
                 }]
             },
             {
                 "role": "tool",
                 "tool_call_id": "call_1",
-                "content": "{\"api_key\":\"u8z0\",\"page_token\":\"00000000000000000000000000000000\"}"
+                "content": "{\"api_key\":\"tiny\",\"page_token\":\"0123456789abcdef0123456789abcdef\"}"
             }
         ]
     });
@@ -185,15 +185,15 @@ fn tool_json_secret_fields_and_structured_json_output_restore() {
         .as_str()
         .unwrap();
     let args_json: serde_json::Value = serde_json::from_str(args_str).unwrap();
-    assert_ne!(args_json["password"], "q7x", "短密码字段必须整值遮罩");
+    assert_ne!(args_json["password"], "abc", "短密码字段必须整值遮罩");
     assert_eq!(args_json["max_tokens"], 100);
     assert_eq!(args_json["public_key"], "pk_pub_visible", "public_key 不应误遮");
 
     let tool_out = masked["messages"][1]["content"].as_str().unwrap();
     let tool_json: serde_json::Value = serde_json::from_str(tool_out).unwrap();
-    assert_ne!(tool_json["api_key"], "u8z0", "短 api_key 字段必须整值遮罩");
+    assert_ne!(tool_json["api_key"], "tiny", "短 api_key 字段必须整值遮罩");
     assert_eq!(
-        tool_json["page_token"], "00000000000000000000000000000000",
+        tool_json["page_token"], "0123456789abcdef0123456789abcdef",
         "分页游标不应误遮"
     );
 
@@ -222,7 +222,7 @@ fn ephemeral_opaque_vault_isolates_requests_and_hides_kind() {
     let v1 = PrivacyVault::ephemeral_opaque();
     let v2 = PrivacyVault::ephemeral_opaque();
 
-    let input = "mail qa-privacy+test@mail-fixture.internal";
+    let input = "mail alice@acme-corp.com";
     let MaskTextResult::Handled {
         text: Some(m1), ..
     } = mask_text(input, &compiled, &v1)
@@ -253,7 +253,7 @@ fn words_custom_rules_allowlist_and_block_mode() {
         words: vec!["Nightjar".to_string(), "ABC".to_string()],
         words_ignore_case: true,
         words_whole_word: true,
-        allowlist: vec!["listed@offline-fixture.internal".to_string()],
+        allowlist: vec!["public@demo.org".to_string()],
         custom_rules: vec![PrivacyCustomRule {
             id: "gw-key".to_string(),
             name: "网关密钥".to_string(),
@@ -270,7 +270,7 @@ fn words_custom_rules_allowlist_and_block_mode() {
     let compiled = CompiledPrivacySettings::compile(s).unwrap();
     let vault = PrivacyVault::ephemeral();
 
-    let text = "deploy NIGHTJAR and ABC but keep XABCD and listed@offline-fixture.internal";
+    let text = "deploy NIGHTJAR and ABC but keep XABCD and public@demo.org";
     let MaskTextResult::Handled {
         text: Some(masked),
         blocked_message: None,
@@ -282,9 +282,9 @@ fn words_custom_rules_allowlist_and_block_mode() {
     assert!(!masked.contains("NIGHTJAR"));
     assert!(!masked.contains(" ABC "));
     assert!(masked.contains("XABCD"));
-    assert!(masked.contains("listed@offline-fixture.internal"));
+    assert!(masked.contains("public@demo.org"));
 
-    let blocked = mask_text("secret oc_sk_FixtureBlock07", &compiled, &vault);
+    let blocked = mask_text("secret oc_sk_1234567890", &compiled, &vault);
     let MaskTextResult::Handled {
         blocked_message: Some(msg),
         ..
@@ -292,7 +292,7 @@ fn words_custom_rules_allowlist_and_block_mode() {
     else {
         panic!("expected block");
     };
-    assert!(!msg.contains("FixtureBlock07"));
+    assert!(!msg.contains("1234567890"));
 }
 
 #[test]
@@ -301,13 +301,13 @@ fn native_anthropic_preserves_signed_thinking_blocks_and_debug_redaction() {
     let vault = PrivacyVault::ephemeral();
     let body = json!({
         "model": "claude-sonnet-4-5",
-        "system": "Key is sk-proj-UNITFixtureOnly0000000000",
+        "system": "Key is sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd",
         "messages": [
             {
                 "role": "assistant",
                 "content": [
-                    { "type": "thinking", "thinking": "sk-proj-UNITFixtureOnly0000000000", "signature": "sig_123" },
-                    { "type": "text", "text": "Use sk-proj-UNITFixtureOnly0000000000" }
+                    { "type": "thinking", "thinking": "sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd", "signature": "sig_123" },
+                    { "type": "text", "text": "Use sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd" }
                 ]
             }
         ]
@@ -319,26 +319,26 @@ fn native_anthropic_preserves_signed_thinking_blocks_and_debug_redaction() {
     };
     assert_eq!(
         next["messages"][0]["content"][0]["thinking"],
-        "sk-proj-UNITFixtureOnly0000000000"
+        "sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd"
     );
     assert_ne!(
         next["messages"][0]["content"][1]["text"],
-        "Use sk-proj-UNITFixtureOnly0000000000"
+        "Use sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd"
     );
 
     let raw_bytes = serde_json::to_vec(&json!({
-        "messages": [{ "role": "user", "content": "password=FixtureDebug07" }]
+        "messages": [{ "role": "user", "content": "password=mysecretpass" }]
     }))
     .unwrap();
     let safe_bytes = redact_debug_body(&raw_bytes, "/v1/chat/completions", &compiled);
     let safe_text = String::from_utf8(safe_bytes).unwrap();
-    assert!(!safe_text.contains("FixtureDebug07"), "调试落盘不得保留明文密码");
+    assert!(!safe_text.contains("mysecretpass"), "调试落盘不得保留明文密码");
 }
 
 #[test]
 fn stream_channel_restorer_handles_split_chunks_and_json_escape() {
     let vault = PrivacyVault::ephemeral();
-    let ph = vault.mint("PASSWORD", "Unit0\"Unit2\nUnit4");
+    let ph = vault.mint("PASSWORD", "pa\"ss\nword");
     let mut restorer = StreamChannelRestorer::new(true);
     let mut stats = HashMap::new();
 
@@ -350,7 +350,7 @@ fn stream_channel_restorer_handles_split_chunks_and_json_escape() {
     let tail = restorer.flush();
     let combined = format!("{out1}{out2}{tail}");
     let parsed: serde_json::Value = serde_json::from_str(&combined).unwrap();
-    assert_eq!(parsed["pw"], "Unit0\"Unit2\nUnit4");
+    assert_eq!(parsed["pw"], "pa\"ss\nword");
     assert_eq!(stats.get("PASSWORD"), Some(&1));
 }
 
@@ -406,7 +406,7 @@ async fn unmask_outcome_restores_bom_cr_opaque_and_anthropic_sse() {
 
     // 2. Anthropic 原生 SSE 流（含 input_json_delta 转义与 content_block_stop 冲刷）
     let global_vault = RequestVault::global();
-    let ph2 = global_vault.mint("API_KEY", "offline-stream-fixture\"value");
+    let ph2 = global_vault.mint("API_KEY", "sk-live-secret\"value");
     let cut = ph2.len() / 2;
     let a1 = format!(
         "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"k\\\":\\\"{}\"}}}}\n\n",
@@ -437,7 +437,7 @@ async fn unmask_outcome_restores_bom_cr_opaque_and_anthropic_sse() {
     while let Some(item) = nstream.next().await {
         njoined.push_str(std::str::from_utf8(&item.unwrap()).unwrap());
     }
-    assert!(njoined.contains("offline-stream-fixture"));
+    assert!(njoined.contains("sk-live-secret"));
     assert!(!njoined.contains(&ph2));
 }
 
@@ -445,7 +445,7 @@ async fn unmask_outcome_restores_bom_cr_opaque_and_anthropic_sse() {
 async fn gemini_privacy_masks_and_unmasks_without_touching_thought_or_signature() {
     let compiled = CompiledPrivacySettings::compile(full_settings()).unwrap();
     let req_vault = RequestVault::ephemeral_opaque();
-    let secret = "sk-proj-UNITFixtureOnly0000000000";
+    let secret = "sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd";
     let body = json!({
         "systemInstruction": { "parts": [{ "text": format!("sys {secret}") }] },
         "contents": [

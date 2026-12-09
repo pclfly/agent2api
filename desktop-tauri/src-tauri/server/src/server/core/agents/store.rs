@@ -294,17 +294,17 @@ mod tests {
                 assert!(initial.is_empty());
 
                 let mut p = Profile::new("p-1", "Remote", "openai_chat", "https://a.example.com/v1");
-                p.api_key = "sk-plain-UNITFIXTURE".into();
+                p.api_key = "sk-plain-secret-abc".into();
                 save_client_into(b1, "workbuddy", &[p.clone()], &rev1).unwrap();
 
                 // Raw file must not store plaintext api_key
                 let raw = std::fs::read_to_string(&path).unwrap();
-                assert!(!raw.contains("sk-plain-UNITFIXTURE"));
+                assert!(!raw.contains("sk-plain-secret-abc"));
 
                 // Reloading decrypts api_key and updates revision
                 let (loaded, rev2) = load_with_revision_from(b1, "workbuddy").unwrap();
                 assert_eq!(loaded.len(), 1);
-                assert_eq!(loaded[0].api_key, "sk-plain-UNITFIXTURE");
+                assert_eq!(loaded[0].api_key, "sk-plain-secret-abc");
                 assert_ne!(rev1, rev2);
 
                 // Stale revision is rejected

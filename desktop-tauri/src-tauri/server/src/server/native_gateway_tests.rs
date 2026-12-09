@@ -536,11 +536,11 @@ fn full_lifecycle_bootstrap_maintenance_and_panel_smoke() {
                     .store()
                     .add_custom_account(
                         "custom-smoke",
-                        &json!({"apiKey": "sk-smoke-UNIT6509", "proxy": {"source": "direct"}}),
+                        &json!({"apiKey": "sk-smoke-upstream", "proxy": {"source": "direct"}}),
                         Some("SmokeAccount"),
                     )
                     .expect("添加测试账号应当成功");
-                let smoke_key = "sk-smoke-admin-UNITd3";
+                let smoke_key = "sk-smoke-admin-key";
                 config::replace_api_keys(json!([{
                     "id": "k-smoke",
                     "name": "SmokeKey",

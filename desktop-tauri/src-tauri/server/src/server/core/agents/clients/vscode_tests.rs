@@ -76,7 +76,7 @@ fn write_and_read_roundtrip_all_three_protocols_and_preserve_copilot_group() {
         let mut profile = Profile::new("p-1", "Agent2API", protocol, base_url);
         profile.kind = "gateway".into();
         profile.auth_mode = "key".into();
-        profile.api_key = "sk-test-UNITd3".into();
+        profile.api_key = "sk-test-secret".into();
         profile.native.source_id.clear();
         profile.models = vec![sample_model("claude-sonnet-4-5")];
 
@@ -119,7 +119,7 @@ fn write_and_read_roundtrip_all_three_protocols_and_preserve_copilot_group() {
         let mine = live.iter().find(|p| p.name == "Agent2API").unwrap();
         assert_eq!(mine.protocol, protocol);
         assert_eq!(mine.base_url, base_url);
-        assert_eq!(mine.api_key, "sk-test-UNITd3");
+        assert_eq!(mine.api_key, "sk-test-secret");
         assert!(clients::equivalent(
             def,
             std::path::Path::new("chatLanguageModels.json"),
@@ -225,7 +225,7 @@ fn preview_redacts_request_headers_secrets() {
                         "maxInputTokens": 128000,
                         "maxOutputTokens": 16000,
                         "requestHeaders": {
-                            "Authorization": "Bearer UNIT-FIXTURE-VSCODE-0000"
+                            "Authorization": "Bearer super-secret-gateway-key"
                         }
                     }
                 ]
@@ -272,7 +272,7 @@ fn empty_file_plan_apply_edit_rename_and_delete_lifecycle() {
     let mut profile = Profile::new("p-new", "Agent2API", "openai_chat", "http://127.0.0.1:13065/v1");
     profile.kind = "gateway".into();
     profile.auth_mode = "key".into();
-    profile.api_key = "sk-local-UNIT04".into();
+    profile.api_key = "sk-local-1".into();
     profile.native.source_id.clear();
     profile.models = vec![sample_model("gpt-5"), sample_model("claude-sonnet-4-5")];
 
@@ -291,7 +291,7 @@ fn empty_file_plan_apply_edit_rename_and_delete_lifecycle() {
     edited.name = "Agent2API Pro".into();
     edited.kind = "gateway".into();
     edited.auth_mode = "key".into();
-    edited.api_key = "sk-local-UNIT04".into();
+    edited.api_key = "sk-local-1".into();
     edited.models.retain(|m| m.id == "gpt-5");
 
     let mut edit_plan = clients::plan(def, &path, &edited, "apply", 13065).unwrap();

@@ -180,7 +180,7 @@
   "图片输入是理解图片，工具调用是由客户端执行动作；二者都需要模型能力支持。": "Image input interprets images; tool calling asks the client to execute actions. Both require model support.",
   "图片响应创建时间，Unix 秒。不要与错误限额恢复字段 reset_at 的毫秒单位混用。": "Response creation time in Unix seconds. Do not confuse it with error recovery field reset_at, which uses milliseconds.",
   "图片响应与下载": "Image responses and downloads",
-  "推荐使用 Authorization: Bearer UNIT5067d7a54d92；Key 来自「网关 Key」页，并且必须处于启用状态。": "Use Authorization: Bearer UNIT7db6d388fd64e Obtain an enabled Key from the Gateway Key page.",
+  "推荐使用 Authorization: Bearer YOUR_GATEWAY_KEY；Key 来自「网关 Key」页，并且必须处于启用状态。": "Use Authorization: Bearer YOUR_GATEWAY_KEY. Obtain an enabled Key from the Gateway Key page.",
   "推荐显式指定当前目录中的对话模型 id。省略时尝试网关默认模型；默认选择也受该 Key 的授权范围限制。": "Explicitly select a chat model id from the current catalog. If omitted, the gateway tries its default model, still subject to the Key's authorized scope.",
   "网关接受 1–10，默认 1；Antigravity 仅支持 n=1。上游返回数量不足时网关报错，不会为了凑数再次调用图片生成。": "The gateway accepts 1–10, default 1; Antigravity accepts n=1 only. If the upstream returns too few images, the gateway reports an error rather than generating again to fill the count.",
   "网关接受 1–10，默认 1；Antigravity 与 ModelScope 仅支持 n=1。上游返回数量不足时网关报错，不会为了凑数再次调用图片生成。": "The gateway accepts 1–10, default 1; Antigravity and ModelScope accept only n=1. If the upstream returns too few images, the gateway reports an error without generating again to fill the count.",

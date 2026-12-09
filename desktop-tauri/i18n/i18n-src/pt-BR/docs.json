@@ -180,7 +180,7 @@
   "图片输入是理解图片，工具调用是由客户端执行动作；二者都需要模型能力支持。": "Entrada de imagem interpreta imagens; chamadas de ferramentas pedem ações executadas pelo cliente. Ambas exigem suporte do modelo.",
   "图片响应创建时间，Unix 秒。不要与错误限额恢复字段 reset_at 的毫秒单位混用。": "Horário de criação da resposta em segundos Unix. Não confunda com reset_at de erros, que usa milissegundos.",
   "图片响应与下载": "Respostas e downloads de imagens",
-  "推荐使用 Authorization: Bearer UNIT5067d7a54d92；Key 来自「网关 Key」页，并且必须处于启用状态。": "Use Authorization: Bearer UNIT7db6d388fd64e Obtenha uma Key habilitada na página Chave do gateway.",
+  "推荐使用 Authorization: Bearer YOUR_GATEWAY_KEY；Key 来自「网关 Key」页，并且必须处于启用状态。": "Use Authorization: Bearer YOUR_GATEWAY_KEY. Obtenha uma Key habilitada na página Chave do gateway.",
   "推荐显式指定当前目录中的对话模型 id。省略时尝试网关默认模型；默认选择也受该 Key 的授权范围限制。": "Recomenda-se escolher explicitamente o id de um modelo de conversa no catálogo atual. Se omitido, tenta o padrão do gateway, respeitando a autorização da Key.",
   "网关接受 1–10，默认 1；Antigravity 仅支持 n=1。上游返回数量不足时网关报错，不会为了凑数再次调用图片生成。": "O gateway aceita 1–10, padrão 1; Antigravity aceita apenas n=1. Se o upstream devolver menos imagens, retorna erro e não gera novamente para completar.",
   "网关接受 1–10，默认 1；Antigravity 与 ModelScope 仅支持 n=1。上游返回数量不足时网关报错，不会为了凑数再次调用图片生成。": "O gateway aceita 1–10, padrão 1; Antigravity e ModelScope aceitam apenas n=1. Se faltarem imagens na resposta, retorna erro sem gerar novamente para completar a quantidade.",

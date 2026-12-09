@@ -635,7 +635,7 @@ mod tests {
         json!({
             "secret": {
                 "authMode": "chatgpt",
-                "accessToken": "offline-image-unit-fixture",
+                "accessToken": "eyJhbGciOiJub25lIn0.e30.sig",
                 "accountId": account_id,
             }
         })
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn anthropic_to_codex_strips_metadata_and_unsupported_fields() {
-        let account = sample_account("acct_UNITef_issue_777_anthropic");
+        let account = sample_account("acct_codex_issue_777_anthropic");
         let identity = seed_test_model(&account, "gpt-5.6-luna");
 
         let anthropic_body = json!({
@@ -721,7 +721,7 @@ mod tests {
 
     #[test]
     fn native_codex_request_strips_unsupported_fields_and_keeps_codex_fields() {
-        let account = sample_account("acct_UNITef_issue_777_native");
+        let account = sample_account("acct_codex_issue_777_native");
         let identity = seed_test_model(&account, "gpt-5.6-luna");
 
         let native_body = json!({

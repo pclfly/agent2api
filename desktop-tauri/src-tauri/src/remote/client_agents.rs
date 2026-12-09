@@ -84,6 +84,8 @@ fn parse_gateway_keys(value: &Value) -> Vec<GatewayKeyRecord> {
                         key: key.to_string(),
                         allowed_models: string_array(item.get("allowedModels")),
                         allowed_providers: string_array(item.get("allowedProviders")),
+                        allowed_accounts: string_array(item.get("allowedAccounts")),
+                        allowed_routing_groups: string_array(item.get("allowedRoutingGroups")),
                     })
                 })
                 .collect()
@@ -658,10 +660,10 @@ mod tests {
     fn parse_gateway_keys_skips_disabled_and_unreadable_envelopes() {
         let data = json!({
             "keys": [
-                { "id": "k1", "name": "Prod", "key": "sk-live-UNITbc43", "enabled": true, "allowedModels": ["m1"] },
-                { "id": "k2", "name": "Disabled", "key": "sk-disabled-UNITad", "enabled": false },
+                { "id": "k1", "name": "Prod", "key": "sk-live-12345678", "enabled": true, "allowedModels": ["m1"] },
+                { "id": "k2", "name": "Disabled", "key": "sk-disabled-1234", "enabled": false },
                 { "id": "k3", "name": "Broken", "key": "enc1:opaque-ciphertext", "enabled": true },
-                { "id": "env", "name": "环境变量 Key", "key": "sk-env-UNIT3ffa" }
+                { "id": "env", "name": "环境变量 Key", "key": "sk-env-99999999" }
             ]
         });
         let keys = parse_gateway_keys(&data);
@@ -679,9 +681,11 @@ mod tests {
             keys: vec![GatewayKeyRecord {
                 id: "k1".into(),
                 name: "Key 1".into(),
-                key: "sk-remote-UNIT8d".into(),
+                key: "sk-remote-abcdef".into(),
                 allowed_models: vec!["m1".into()],
                 allowed_providers: Vec::new(),
+                allowed_accounts: Vec::new(),
+                allowed_routing_groups: Vec::new(),
             }],
             allow_remote_host: true,
         };
@@ -711,7 +715,7 @@ mod tests {
             assert!(validate::require_gateway_url(&p, 0).is_ok());
             assert_eq!(
                 validate::credential(&p).unwrap().as_deref(),
-                Some("sk-remote-UNIT8d")
+                Some("sk-remote-abcdef")
             );
 
             let mut wrong = p.clone();

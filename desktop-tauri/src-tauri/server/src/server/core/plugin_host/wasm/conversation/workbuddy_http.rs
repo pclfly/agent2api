@@ -517,7 +517,7 @@ mod tests {
 
     fn valid_headers() -> Value {
         json!({
-            "Authorization": "Bearer UNIT3675604170",
+            "Authorization": "Bearer test-token-123",
             "Content-Type": "application/json",
             "Accept": "text/event-stream"
         })
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(missing_token.message, invalid_token().message);
 
         let invalid_chars = validate_headers(&json!({
-            "Authorization": "Bearer UNIT3675604170",
+            "Authorization": "Bearer test-token-123",
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "X-Department-Info": "line1\nline2"
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(invalid_chars.message, invalid_header_chars().message);
 
         let forbidden = validate_headers(&json!({
-            "Authorization": "Bearer UNIT3675604170",
+            "Authorization": "Bearer test-token-123",
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "Cookie": "sid=1"

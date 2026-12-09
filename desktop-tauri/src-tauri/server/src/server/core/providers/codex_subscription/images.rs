@@ -182,8 +182,8 @@ mod tests {
         json!({
             "secret": {
                 "authMode": "chatgpt",
-                "accessToken": "offline-image-unit-fixture",
-                "accountId": "offline-image-unit-account",
+                "accessToken": "eyJhbGciOiJub25lIn0.e30.sig",
+                "accountId": "acct_123456",
             }
         })
     }

@@ -431,8 +431,8 @@ mod gemini_redact_tests {
     fn redacts_gemini_api_key_header_and_query_param() {
         assert!(header_sensitive("x-goog-api-key"));
         assert!(header_sensitive("X-Goog-Api-Key"));
-        let redacted_url = url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=AIzaUNITFIXTURE00");
-        assert!(!redacted_url.contains("AIzaUNITFIXTURE00"));
+        let redacted_url = url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=AIzaSySecretKey123");
+        assert!(!redacted_url.contains("AIzaSySecretKey123"));
         assert!(redacted_url.contains("alt=sse"));
     }
 }

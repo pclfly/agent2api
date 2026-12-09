@@ -397,14 +397,19 @@ pub(super) fn proxy_url_string(proxy: &ResolvedProxy) -> Result<String, String> 
 }
 
 pub(super) fn resolve_proxy_env(context: &Context) -> Result<ProxyEnv, proto::WireError> {
-    if context.proxy_direct_override {
-        return Ok(ProxyEnv {
-            url: None,
-            direct: true,
-            inherit_system: false,
-        });
-    }
-    if let Some(proxy) = ResolvedProxy::from_json(&context.proxy).map_err(|reason| {
+    resolve_proxy_env_parts(
+        &context.proxy,
+        context.proxy_direct_override,
+        context.system_proxy_when_unset,
+    )
+}
+
+fn resolve_proxy_env_parts(
+    proxy_value: &Value,
+    proxy_direct_override: bool,
+    system_proxy_when_unset: bool,
+) -> Result<ProxyEnv, proto::WireError> {
+    if let Some(proxy) = ResolvedProxy::from_json(proxy_value).map_err(|reason| {
         proto::WireError::with_code(
             format!("Antigravity 账号代理不可用：{reason}"),
             "local_precondition",
@@ -422,10 +427,17 @@ pub(super) fn resolve_proxy_env(context: &Context) -> Result<ProxyEnv, proto::Wi
             inherit_system: false,
         });
     }
+    if proxy_direct_override {
+        return Ok(ProxyEnv {
+            url: None,
+            direct: true,
+            inherit_system: false,
+        });
+    }
     Ok(ProxyEnv {
         url: None,
         direct: false,
-        inherit_system: context.system_proxy_when_unset,
+        inherit_system: system_proxy_when_unset,
     })
 }
 
@@ -483,10 +495,10 @@ mod tests {
 
     #[test]
     fn parses_plain_and_keyring_token_payloads() {
-        let plain = r#"{"token":{"access_token":"ya29.UNIT38","refresh_token":"1//UNITae","expiry":"2026-12-05T00:00:00Z"},"auth_method":"consumer","id_token_email":"u@example.com"}"#;
+        let plain = r#"{"token":{"access_token":"ya29.abc","refresh_token":"1//ref","expiry":"2026-12-05T00:00:00Z"},"auth_method":"consumer","id_token_email":"u@example.com"}"#;
         let parsed = parse_native_token_text(plain).expect("plain token");
-        assert_eq!(parsed.access_token, "ya29.UNIT38");
-        assert_eq!(parsed.refresh_token, "1//UNITae");
+        assert_eq!(parsed.access_token, "ya29.abc");
+        assert_eq!(parsed.refresh_token, "1//ref");
         assert_eq!(parsed.email, "u@example.com");
         assert!(parsed.expires_at_ms.unwrap_or(0) > 0);
 
@@ -495,22 +507,45 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(plain)
         );
         let parsed2 = parse_native_token_text(&wrapped).expect("wrapped token");
-        assert_eq!(parsed2.refresh_token, "1//UNITae");
+        assert_eq!(parsed2.refresh_token, "1//ref");
     }
 
     #[test]
     fn extracts_legacy_wrapped_secret() {
         let legacy = json!({
             "pluginSecret": {
-                "refresh_token": "1//UNITe474b3",
-                "access_token": "ya29.UNIT83",
+                "refresh_token": "1//legacy-ref",
+                "access_token": "ya29.old",
                 "expires_at": 1796400000000_i64,
-                "email": "qa-profile@mail-fixture.internal"
+                "email": "old@gmail.com"
             }
         });
         let snap = extract_secret_snapshot(&legacy).expect("legacy snapshot");
-        assert_eq!(snap.refresh_token, "1//UNITe474b3");
-        assert_eq!(snap.access_token, "ya29.UNIT83");
-        assert_eq!(snap.email, "qa-profile@mail-fixture.internal");
+        assert_eq!(snap.refresh_token, "1//legacy-ref");
+        assert_eq!(snap.access_token, "ya29.old");
+        assert_eq!(snap.email, "old@gmail.com");
+    }
+
+    #[test]
+    fn resolve_proxy_env_prefers_configured_proxy_over_direct_override_flag() {
+        let proxy = json!({
+            "protocol": "http",
+            "host": "127.0.0.1",
+            "port": 7890
+        });
+        let resolved = resolve_proxy_env_parts(&proxy, true, false).expect("proxy");
+        assert_eq!(resolved.url.as_deref(), Some("http://127.0.0.1:7890/"));
+        assert!(!resolved.direct);
+        assert!(!resolved.inherit_system);
+
+        let direct = resolve_proxy_env_parts(&Value::Null, true, true).expect("direct");
+        assert_eq!(direct.url, None);
+        assert!(direct.direct);
+        assert!(!direct.inherit_system);
+
+        let unset = resolve_proxy_env_parts(&Value::Null, false, true).expect("unset");
+        assert_eq!(unset.url, None);
+        assert!(!unset.direct);
+        assert!(unset.inherit_system);
     }
 }

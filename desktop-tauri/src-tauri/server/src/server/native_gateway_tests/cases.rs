@@ -80,7 +80,7 @@ pub(super) async fn run(h: &Harness) {
             &[
                 ("anthropic-version", "2023-06-01"),
                 ("anthropic-beta", "test-feature-1,test-feature-2"),
-                ("authorization", "Bearer UNIT0bb4fee33"),
+                ("authorization", "Bearer must-not-leak"),
                 ("cookie", "must-not-leak=1"),
             ],
         )

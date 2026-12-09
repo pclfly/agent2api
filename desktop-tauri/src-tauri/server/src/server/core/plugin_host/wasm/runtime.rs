@@ -647,7 +647,7 @@ mod tests {
             "provider": "workbuddy",
             "workbuddyCaller": "spoofed-value",
             "headers": {
-                "Authorization": "Bearer sk-caller-UNITf9",
+                "Authorization": "Bearer sk-caller-a",
                 "X-API-Key": "key-123",
                 "Cookie": "sid=secret",
                 "X-Custom": "keep-me"
@@ -658,7 +658,7 @@ mod tests {
 
         let expected = expected_digest(
             b"agent2api:workbuddy-caller:v1",
-            &[("authorization", "Bearer sk-caller-UNITf9"), ("x-api-key", "key-123")],
+            &[("authorization", "Bearer sk-caller-a"), ("x-api-key", "key-123")],
         );
         let digest = cn["workbuddyCaller"].as_str().expect("workbuddyCaller should be injected");
         assert_eq!(digest, expected);
@@ -680,7 +680,7 @@ mod tests {
             intl_digest,
             expected_digest(
                 b"agent2api:workbuddy-intl-caller:v1",
-                &[("authorization", "Bearer sk-caller-UNITf9"), ("x-api-key", "key-123")],
+                &[("authorization", "Bearer sk-caller-a"), ("x-api-key", "key-123")],
             ),
         );
         assert_ne!(digest, intl_digest);
@@ -690,7 +690,7 @@ mod tests {
     fn workbuddy_rejects_spoofed_caller_without_trusted_conversation_or_auth() {
         let mut non_conv = json!({
             "workbuddyCaller": "spoofed",
-            "headers": { "authorization": "Bearer sk-caller-UNITf9" }
+            "headers": { "authorization": "Bearer sk-caller-a" }
         });
         sanitize_params("workbuddy", proto::methods::gateway::USAGE_QUERY, true, &mut non_conv);
         assert!(non_conv.get("workbuddyCaller").is_none());
@@ -698,7 +698,7 @@ mod tests {
 
         let mut untrusted = json!({
             "workbuddyCaller": "spoofed",
-            "headers": { "authorization": "Bearer sk-caller-UNITf9" }
+            "headers": { "authorization": "Bearer sk-caller-a" }
         });
         sanitize_params("workbuddy", proto::methods::gateway::CONVERSATION, false, &mut untrusted);
         assert!(untrusted.get("workbuddyCaller").is_none());

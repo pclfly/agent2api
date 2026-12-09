@@ -869,7 +869,7 @@ mod tests {
                 url: Some("https://mcp.example.com/mcp".into()),
                 headers: Some(vec![KeyValueInput {
                     key: "Authorization".into(),
-                    value: Some("Bearer UNIT70a0c013e".into()),
+                    value: Some("Bearer tok-999999999".into()),
                     keep: false,
                 }]),
                 command: None,
@@ -886,7 +886,7 @@ mod tests {
         let gemini = agents::find("gemini-cli").expect("gemini-cli");
         let gm_entry = build_client_entry(&http, gemini).expect("gemini entry");
         assert_eq!(gm_entry["httpUrl"], "https://mcp.example.com/mcp");
-        assert_eq!(gm_entry["headers"]["Authorization"], "Bearer UNIT70a0c013e");
+        assert_eq!(gm_entry["headers"]["Authorization"], "Bearer tok-999999999");
 
         let dsh = agents::find("dsh").expect("dsh");
         let dsh_entry = build_client_entry(&http, dsh).expect("dsh entry");
@@ -897,7 +897,7 @@ mod tests {
         let agy = agents::find("antigravity").expect("antigravity");
         let agy_entry = build_client_entry(&http, agy).expect("antigravity http entry");
         assert_eq!(agy_entry["serverUrl"], "https://mcp.example.com/mcp");
-        assert_eq!(agy_entry["headers"]["Authorization"], "Bearer UNIT70a0c013e");
+        assert_eq!(agy_entry["headers"]["Authorization"], "Bearer tok-999999999");
         assert!(agy_entry.get("type").is_none());
         assert!(client_support_note_for("docs", CustomMcpTransport::Sse, agy).is_some());
     }
@@ -917,7 +917,7 @@ mod tests {
                 args: Some(vec!["-y".into(), "@modelcontextprotocol/server-github".into()]),
                 env: Some(vec![KeyValueInput {
                     key: "GITHUB_TOKEN".into(),
-                    value: Some("ghp_UNITFIXTURE000000".into()),
+                    value: Some("ghp_1234567890abcdef".into()),
                     keep: false,
                 }]),
                 cwd: None,
@@ -954,6 +954,6 @@ mod tests {
 
         let claude = agents::find("claude-code").expect("claude-code");
         let entry = build_client_entry(&updated, claude).expect("entry");
-        assert_eq!(entry["env"]["GITHUB_TOKEN"], "ghp_UNITFIXTURE000000");
+        assert_eq!(entry["env"]["GITHUB_TOKEN"], "ghp_1234567890abcdef");
     }
 }

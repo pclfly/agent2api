@@ -491,18 +491,18 @@ mod tests {
     #[test]
     fn parses_keyring_json_go_base64_and_utf16le() {
         let raw_json = json!({
-            "token": { "access_token": "ya29.a", "refresh_token": "1//UNIT8716efc" },
+            "token": { "access_token": "ya29.a", "refresh_token": "1//refresh-abc" },
             "id_token_email": "Alice@Example.com"
         })
         .to_string();
 
         let id1 = parse_keyring_bytes(raw_json.as_bytes()).expect("plain json");
-        assert_eq!(id1.refresh_token, "1//UNIT8716efc");
+        assert_eq!(id1.refresh_token, "1//refresh-abc");
         assert_eq!(id1.email, "alice@example.com");
 
         let b64 = format!("go-keyring-base64:{}", STANDARD.encode(raw_json.as_bytes()));
         let id2 = parse_keyring_bytes(b64.as_bytes()).expect("go-keyring-base64");
-        assert_eq!(id2.refresh_token, "1//UNIT8716efc");
+        assert_eq!(id2.refresh_token, "1//refresh-abc");
         assert_eq!(id2.email, "alice@example.com");
 
         let utf16: Vec<u8> = raw_json
@@ -510,16 +510,16 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         let id3 = parse_keyring_bytes(&utf16).expect("utf16le");
-        assert_eq!(id3.refresh_token, "1//UNIT8716efc");
+        assert_eq!(id3.refresh_token, "1//refresh-abc");
         assert_eq!(id3.email, "alice@example.com");
     }
 
     #[test]
     fn parses_ide_unified_state_sync_protobuf() {
         let token_proto = [
-            proto_bytes(1, b"ya29.UNITb2"),
+            proto_bytes(1, b"ya29.access"),
             proto_bytes(2, b"Bearer"),
-            proto_bytes(3, b"1//UNITd347e50"),
+            proto_bytes(3, b"1//ide-refresh"),
         ]
         .concat();
         let status_proto = [
@@ -531,7 +531,7 @@ mod tests {
         let status_b64 = sync_container("userStatusSentinelKey", &status_proto);
 
         let id = parse_ide_state_rows(Some(&oauth_b64), Some(&status_b64), None).expect("ide");
-        assert_eq!(id.refresh_token, "1//UNITd347e50");
+        assert_eq!(id.refresh_token, "1//ide-refresh");
         assert_eq!(id.email, "bob@example.com");
     }
 
@@ -541,13 +541,13 @@ mod tests {
             AntigravityMatchCandidate {
                 id: "acc-1".into(),
                 enabled: true,
-                refresh_tokens: vec!["1//UNIT6d".into()],
+                refresh_tokens: vec!["1//rt-1".into()],
                 emails: vec!["alice@example.com".into()],
             },
             AntigravityMatchCandidate {
                 id: "acc-2".into(),
                 enabled: true,
-                refresh_tokens: vec!["1//UNIT87".into()],
+                refresh_tokens: vec!["1//rt-2".into()],
                 emails: vec!["bob@example.com".into()],
             },
         ];
@@ -555,14 +555,14 @@ mod tests {
             (
                 "Antigravity",
                 LocalIdentity {
-                    refresh_token: "1//UNIT6d".into(),
+                    refresh_token: "1//rt-1".into(),
                     email: String::new(),
                 },
             ),
             (
                 "Antigravity IDE",
                 LocalIdentity {
-                    refresh_token: "1//UNIT8ef3f14fa2".into(),
+                    refresh_token: "1//rotated-new-rt".into(),
                     email: "bob@example.com".into(),
                 },
             ),
