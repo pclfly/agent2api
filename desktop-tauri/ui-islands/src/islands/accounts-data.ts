@@ -243,7 +243,7 @@ export async function clearLimits(id: string, model?: string): Promise<void> {
  * 置灰是同一个事实。
  */
 export async function applyProxyPick(id: string, value: string | null, fallback: string): Promise<void> {
-  // 下拉选项重建时可能产生 null，它不代表用户选择了「直连」。
+  // 下拉选项重建时可能产生 null，它不代表用户选择了「系统代理」。
   if (typeof value !== 'string') return
   if (value === PROXY_CUSTOM_EDIT) {
     // 动作项：开弹窗（下拉的原值由调用方在渲染层恢复 —— 它是受控的，重绘即回原值）
@@ -259,10 +259,11 @@ export async function applyProxyPick(id: string, value: string | null, fallback:
     toast(t('链式代理的第一跳不支持轮询，请选择固定代理'), 'err')
     return
   }
+  const isDirect = value === PROXY_DIRECT_VALUE
   const poolId = value.startsWith(POOL_VALUE_PREFIX)
     ? value.slice(POOL_VALUE_PREFIX.length).trim()
     : ''
-  if (value !== '' && value !== PROXY_ROTATE_ALL && !poolId) return
+  if (value !== '' && value !== PROXY_ROTATE_ALL && !isDirect && !poolId) return
   if (poolId) {
     const item = (proxyPoolSnapshot() || []).find(entry => entry.id === poolId)
     if (item && item.enabled === false) {
@@ -278,7 +279,11 @@ export async function applyProxyPick(id: string, value: string | null, fallback:
   try {
     const proxy = value === PROXY_ROTATE_ALL
       ? { source: 'rotate', all: true }
-      : poolId ? { source: 'pool', proxyId: poolId } : null
+      : isDirect
+        ? { source: 'direct' }
+        : poolId
+          ? { source: 'pool', proxyId: poolId }
+          : null
     await updateAccountConfirmed(id, { [field]: proxy } as Record<string, unknown>)
     if (poolId) void refreshProxyPool().catch(() => {})
     toast(`✅ ${t('代理已更新')}`)
@@ -291,7 +296,8 @@ export async function applyProxyPick(id: string, value: string | null, fallback:
   }
 }
 
-/** 代理下拉里两个「不是出口 uid」的特殊值：代表当前自定义配置的显示项、打开设置弹窗的动作项 */
+/** 代理下拉里的特殊值：显式直连、当前自定义配置的显示项、打开设置弹窗的动作项 */
+export const PROXY_DIRECT_VALUE = '__proxy_direct__'
 export const PROXY_CUSTOM_CURRENT = '__proxy_custom__'
 export const PROXY_CUSTOM_EDIT = '__proxy_custom_edit__'
 /** 行内下拉的「轮询（故障切换）」档：全部启用候选 + 智能切换 */

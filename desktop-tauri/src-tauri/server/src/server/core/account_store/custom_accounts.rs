@@ -169,10 +169,11 @@ impl AccountStore {
 
         let proxy = object.get("proxy").map(|value| {
             crate::server::core::proxies::normalize_account_proxy(value)
-                .map(|config| config.unwrap_or_else(|| serde_json::json!({ "source": "direct" })))
                 .map_err(|error| AccountStoreError::new(error.message, error.status_code))
         }).transpose()?;
-        // 轮询档对所有自定义账号开放（与 `core::proxy_rotate` 的通用语义一致）
+        // 轮询档对所有自定义账号开放（与 `core::proxy_rotate` 的通用语义一致）。
+        // 上游 3.6.8 把轮询限制在 OpenCode Zen，但本地轮询引擎对所有账号都实现了
+        // 池轮转与游标，这里保留本地的放开口径。
 
         let _guard = self.guard();
         let existing = self.with_conn(&_guard, |conn| identity::existing(conn, provider_id, &api_key))?;
@@ -250,7 +251,16 @@ impl AccountStore {
         fields.insert("name".to_string(), Value::String(record_name.clone()));
         mark_name_custom(&mut fields, explicit, existing.as_ref());
         fields.insert("apiKey".to_string(), Value::String(api_key.clone()));
-        if let Some(proxy) = proxy { fields.insert("proxy".to_string(), proxy); }
+        if let Some(proxy) = proxy {
+            match proxy {
+                Some(config) => {
+                    fields.insert("proxy".to_string(), config);
+                }
+                None => {
+                    fields.remove("proxy");
+                }
+            }
+        }
         // 「无需鉴权」标记：真时才落键，假时**摘掉**键 —— 与模型条目的
         // capabilities 同一取向（「空表不落键」），老记录读回再写不会凭空多出
         // 一个 `"noAuth": false`。
@@ -963,6 +973,8 @@ pub struct CustomCredential {
     pub base_url_override: Option<String>,
     /// 出网代理（None = 未配置，异常原因单独保留）。
     pub proxy: Option<ResolvedProxy>,
+    /// 是否显式声明直连（绕过系统代理）。
+    pub proxy_direct: bool,
     pub proxy_error: Option<String>,
     /// 账号级自定义 User-Agent（空串 = 未设置，用默认头；见 `forward` 的覆盖点）
     pub user_agent: String,
@@ -974,8 +986,11 @@ fn credential_of_record(record: &StoredAccount) -> CustomCredential {
     // 轮询档取下一个出口：凭证快照的消费方（余额查询、拉清单）都是**真实出网**，
     // 与转发同一条口径；展示那一路（公开形态）走 `describe_account_proxy`，
     // 它不动游标（见 `core::proxies` 的两个解析入口）。
+    let raw_proxy = record.proxy();
+    let proxy_direct = crate::server::core::proxies::is_direct_config(Some(&raw_proxy));
+    // 本地双跳与轮询游标都走 resolve_account_route（无第一跳时等价于单层轮询）。
     let (proxy, proxy_error) = match crate::server::core::proxies::resolve_account_route(
-        Some(&record.proxy()),
+        Some(&raw_proxy),
         Some(&record.front_proxy()),
         Some(record.id()),
     ) {
@@ -1000,6 +1015,7 @@ fn credential_of_record(record: &StoredAccount) -> CustomCredential {
             .map(str::to_string)
             .filter(|text| !text.is_empty()),
         proxy,
+        proxy_direct,
         proxy_error,
         user_agent: crate::server::core::user_agent::override_value(
             &record.provider(),

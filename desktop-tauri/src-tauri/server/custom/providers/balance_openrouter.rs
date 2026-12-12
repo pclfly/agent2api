@@ -39,6 +39,7 @@ pub(super) async fn query(
     credential: &CustomCredential,
     query: &CustomBalanceQuery,
     proxy: Option<&ResolvedProxy>,
+    system_proxy: bool,
     label: &str,
 ) -> Result<Value, GatewayError> {
     let scheme = Scheme::OpenRouter;
@@ -56,8 +57,8 @@ pub(super) async fn query(
         let credits_url = build_url(base_url, Api::OpenRouterCredits)?;
         let credits_what = format!("{label} 账户余额");
         let (credits_try, key_info) = tokio::join!(
-            get_json(&credits_url, &key_headers, proxy, &credits_what),
-            get_json(&key_url, &key_headers, proxy, &key_what),
+            get_json(&credits_url, &key_headers, proxy, system_proxy, &credits_what),
+            get_json(&key_url, &key_headers, proxy, system_proxy, &key_what),
         );
         let key_info = key_info?;
         return match credits_try {
@@ -82,8 +83,8 @@ pub(super) async fn query(
     let credits_what = format!("{label} 账户余额");
     let management_headers = bearer(management_key);
     let (credits, key_info) = tokio::join!(
-        get_json(&credits_url, &management_headers, proxy, &credits_what),
-        get_json(&key_url, &key_headers, proxy, &key_what),
+        get_json(&credits_url, &management_headers, proxy, system_proxy, &credits_what),
+        get_json(&key_url, &key_headers, proxy, system_proxy, &key_what),
     );
     let mut warnings = Vec::new();
     match (&credits, &key_info) {

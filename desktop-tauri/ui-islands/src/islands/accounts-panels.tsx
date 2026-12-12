@@ -67,7 +67,7 @@ import { upstreamCooldownOf, upstreamSuspendedReasonOf } from '../../../ui-share
 import { LimiterStatus } from './accounts-limiter-status'
 import { limiterHit } from './accounts-limiter-model'
 import {
-  PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, PROXY_ROTATE_ALL, applyProxyPick,
+  PROXY_DIRECT_VALUE, PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, PROXY_ROTATE_ALL, applyProxyPick,
   connectionsOf, getStore, subscribe, subscribeProxyPool, groupSortRules, maskName, openBatchDialog, openGroupDialog, openSettingsDialog,
   poolError, proxyPoolSnapshot, queryGroupUsage, queryUsageOnce, setAccountEnabled, setGroupEnabled,
   tokenUsageOf, toggleGroupCollapsed, toggleNamesHidden, usageEntryOf, usageFailureOf, usageFailureStatusOf, usageUpdatedAtOf,
@@ -1548,17 +1548,30 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
   const poolItems = Array.isArray(pool) ? pool : []
   const enabledPoolItems = poolItems.filter(item => item.enabled !== false)
 
-  // 当前值映射回下拉的值域：池条目用 `pool:<id>`、其余（Clash 直引 / custom /
-  // 轮询 / 坏形状）落到补位项 —— 绝不能回落成「直连」：那会把「配置坏了」显示成「没配」
+  // 当前值映射回下拉的值域：未设 / system → ''（系统代理）；direct → 显式直连；
+  // 池条目用 `pool:<id>`、其余（Clash 直引 / custom / 轮询 / 坏形状）落到补位项 ——
+  // 绝不能回落成默认项：那会把「配置坏了」显示成「系统代理」
   let current = ''
-  if (source === 'pool' && proxy?.config?.proxyId) current = `${POOL_VALUE_PREFIX}${proxy.config.proxyId}`
+  if (source === 'direct') current = PROXY_DIRECT_VALUE
+  else if (source === 'pool' && proxy?.config?.proxyId) current = `${POOL_VALUE_PREFIX}${proxy.config.proxyId}`
   else if (source === 'rotate' && proxy?.config?.all !== false) current = PROXY_ROTATE_ALL
-  else if (proxy) current = PROXY_CUSTOM_CURRENT
+  else if (proxy && source !== 'system') current = PROXY_CUSTOM_CURRENT
 
-  const items: Array<{ value: string; label: string; disabled?: boolean }> = [
-    { value: '', label: chained ? t('移除第一跳（仅用第二跳）') : t('直连') },
-  ]
-  for (const item of enabledPoolItems) {
+  // 第一跳（链式）没有「系统代理」这一档：空值表示「移除第一跳、只走第二跳」。
+  const items: Array<{ value: string; label: string; disabled?: boolean }> = chained
+    ? [{ value: '', label: t('移除第一跳（仅用第二跳）') }]
+    : [
+      { value: '', label: t('系统代理') },
+      { value: PROXY_DIRECT_VALUE, label: t('直连') },
+    ]
+  for (const item of poolItems) {
+    // 文案是「名字（协议 主机:端口）」—— 名字是用户在「网络代理」页起的，
+    // 地址是后端解析出来的实时值（见 poolItemLabel）。同一格里多条目同名时
+    // 地址是唯一能分辨它们的读数，不能只写名字。
+    //
+    // 禁用项置灰不可选，避免保存后才因代理解析失败中断请求。
+    // 要启用请去「网络代理」页。
+    // （当前值恰好是禁用项时照常显示 —— 触发器读的是这一项的 label，含「已禁用」）
     items.push({
       value: `${POOL_VALUE_PREFIX}${item.id}`,
       label: poolItemLabel(item),
@@ -1603,7 +1616,9 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
           : source === 'custom'
             ? t('当前：{label}（未经过代理池 —— 可在「网络代理」页添加相同地址后来这里改选）', { label })
             : t('当前：{label}；选项来自「网络代理」页；「自定义代理…」打开完整设置', {
-            label: proxy ? label : t('直连'),
+            label: source === 'direct'
+              ? t('直连')
+              : (proxy && source !== 'system' ? label : t('系统代理')),
           })
   const selectedItem = items.find(item => item.value === current)
   const fallbackPoolItem = !selectedItem && source === 'pool' && proxy?.config?.proxyId
@@ -1611,11 +1626,17 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
     : undefined
   const selectedLabel = selectedItem?.label
     || (fallbackPoolItem ? poolItemLabel(fallbackPoolItem) : '')
-    || (current ? `${label}${broken ? t('（不可用）') : ''}` : t('直连'))
+    || (current === PROXY_DIRECT_VALUE
+      ? t('直连')
+      : current
+        ? `${label}${broken ? t('（不可用）') : ''}`
+        : t('系统代理'))
 
   return (
     <div className='min-w-0'>
       <Select value={current} onValueChange={value => void applyProxyPick(account.id, value, current)}>
+        {/* 代理解析失败时整格标红：组件库的 Select 触发器走 data-slot、没有
+            `.select-trigger` 类名，所以描边色直接写在工具类上。 */}
         <SelectTrigger className={cn('w-full', broken && 'border-destructive-bd')}
           title={title} aria-label={chained ? t('第一跳代理') : t('出网代理')}>
           <SelectValue>{selectedLabel}</SelectValue>
