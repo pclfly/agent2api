@@ -13,6 +13,7 @@ cargo build --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-serv
 
 - 两份 `.cargo/config.toml` 把本地 Rust 产物统一指向仓根 `target/`。不要另设 `CARGO_TARGET_DIR` 或 `--target-dir`，不要日常运行 `--workspace`、`--all`、选择桌面壳、`tauri dev/build` 或 `npm run tauri:*`。先运行 `cargo check` 和相关 Server 测试；仅交付二进制时做 release 构建，不同时编两套。Windows 产物为 `target/{debug,release}/agent2api-server.exe`。不静默覆盖增量或调试选项；如要改增量编译先征得用户同意。
 - 共享网页可按需运行 `npm --prefix desktop-tauri/ui-islands run typecheck` 或 `run build`（同一 `--prefix`）；该包没有 `test` 脚本。其他包先查实际 `package.json`。独立订阅管理页的验证入口是 `node --test extensions/subscriptions/web/test/manager.test.mjs`；不要因此打包 Tauri。
+- 同步官方更新的验证：`cargo check` 必跑；按受影响模块跑定向测试（如 `--lib balance`）；全量 `cargo test` 只在发版前或跨多子系统改动时跑。
 
 ## 安全与协作边界
 
