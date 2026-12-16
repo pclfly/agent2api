@@ -978,15 +978,8 @@ const V23_SCHEMA: &str = "
 ALTER TABLE requests ADD COLUMN credit REAL;
 ";
 
-// 分支 schema 桥接：实现全部在 `custom/db/bridge.rs`，这里只留挂载与再导出。
-// 官方 `schema.rs` 的本地 diff 因此只剩 `migrate` 控制流里的几处补丁。
 #[path = "../../../custom/db/bridge.rs"]
 mod bridge;
-use bridge::{align_fork_schema, bridge_error, check_upgrade_start};
-
-/// 必须在调用者事务中运行。24: 本地只有积分来源，官方只有客户端证据；25: 本地
-/// 有两列却没有官方图片表。官方 26..38 也可能没有自定义来源列。只补可证明缺失的
-/// 对象；不扫描/修改历史值，不把缺表的官方库认作本地空表。
 
 /// 把库升到 [`SCHEMA_VERSION`]；同版本的纯官方库也可安全补齐自定义列。
 ///
@@ -1001,8 +994,11 @@ use bridge::{align_fork_schema, bridge_error, check_upgrade_start};
 /// 的拒绝理由用 `ToSqlConversionFailure` 承载（它的 `Display` 就是原话）。
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if current == SCHEMA_VERSION {
+        return bridge::align_current(conn, current);
+    }
     if current < 0 {
-        return Err(bridge_error("负数 user_version 不是已知升级起点"));
+        return Err(bridge::bridge_error("负数 user_version 不是已知升级起点"));
     }
     if current > SCHEMA_VERSION {
         // ── 库比程序新：**拒绝打开**（本切片有意反转的一条既有决定）─────────
@@ -1038,21 +1034,13 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             .into(),
         ));
     }
-    // 这几版在两条历史间可以共用版本号。就算 current == 38 也按实际结构核验；
-    // 已对齐库只读。失败不留半个桥接，不重写/回退 user_version。
-    if current == SCHEMA_VERSION {
-        let tx = conn.unchecked_transaction()?;
-        check_upgrade_start(&tx, current)?;
-        align_fork_schema(&tx, current)?;
-        return tx.commit();
-    }
     // v13 清掉的历史正文行数（0 = 这一轮什么都没删）：循环后据此决定是否
     // VACUUM（见本函数尾部那段）。放循环外是因为 VACUUM 不能在事务里跑。
     let mut cleaned_raw_rows = 0usize;
     let mut version = current;
     while version < SCHEMA_VERSION {
         version += 1;
-        // 默认每个版本一个事务，35→36 见下文；DDL 与版本号必须一起生效或一起不生效，
+        // 默认每个版本一个事务，35→36 见 bridge::after_step；DDL 与版本号必须一起生效或一起不生效，
         // 否则中断后会出现「表已建、版本号还是旧的」（下次启动重跑 DDL，
         // 靠 IF NOT EXISTS 能过）与「版本号已新、表没建全」（**跑不过去**）
         // 两种错位，后者更糟，所以宁可牺牲「一次提交全部版本」的原子性。
@@ -1067,31 +1055,9 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         // 写事务的独占性由 SQLite 自己保证（同一连接上不允许第二条语句并发），
         // 不是靠 Rust 的独占借用。
         let tx = conn.unchecked_transaction()?;
-        check_upgrade_start(&tx, version - 1)?;
-        if version == current + 1 && current >= 25 {
-            align_fork_schema(&tx, current)?;
-        }
-        if version == 35 {
-            let premature: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema \
-                WHERE name COLLATE NOCASE IN ('local_direct_refs','local_direct_files','idx_requests_origin_ts', \
-                'idx_local_direct_refs_agent_ts','idx_local_direct_refs_conv','idx_local_direct_files_agent'))", [], |r| r.get(0))?;
-            if premature {
-                return Err(bridge_error(
-                    "v35 前已存在本机采集表/索引，不能判断日报来源",
-                ));
-            }
-        }
+        bridge::before_step(&tx, current, version)?;
         apply_version(&tx, version, &mut cleaned_raw_rows)?;
-        if version == 35 {
-            // 刚加的 origin 默认为 gateway，采集表刚建且为空；v36 没有需要修的明细。
-            // 不让它合并更早同名的日报项，也不提交一个会被重试误判为运行过的 v35。
-            // 真正从 v35 启动会直接走官方 v36（含明细和日报），不经此分支。
-            version = 36;
-        }
-        if version == SCHEMA_VERSION {
-            // IF NOT EXISTS 可能掩盖同名旧对象：不可先提交 v38、等下次开库才报错。
-            align_fork_schema(&tx, version)?;
-        }
+        version = bridge::after_step(&tx, version)?;
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
@@ -1196,7 +1162,7 @@ fn apply_version(
         // v23：requests 补「积分消耗」一列（请求日志的积分列，见 V23_SCHEMA）
         23 => conn.execute_batch(V23_SCHEMA),
         24 => conn.execute_batch(include_str!("schema_client_identification.sql")),
-        25 => align_fork_schema(conn, 24),
+        25 => bridge::align_fork_schema(conn, 24),
         26 => conn.execute_batch(include_str!("schema_maintenance.sql")),
         27 => conn.execute_batch(include_str!("schema_coding.sql")),
         28 => conn.execute_batch(include_str!("schema_model_recency.sql")),

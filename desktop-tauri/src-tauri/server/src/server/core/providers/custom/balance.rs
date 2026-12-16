@@ -1,4 +1,4 @@
-//! 自定义提供商的**余额查询**：八种方案的编排（认证、打哪个地址、读成什么）。
+//! 自定义提供商的**余额查询**：十二种方案的编排（认证、打哪个地址、读成什么）。
 //!
 //! ── 为什么自定义家也要有余额查询 ─────────────────────────────
 //! 内置家各有一条自己的余额链路（`providers/*/balance.rs`），而自定义家
@@ -11,11 +11,10 @@
 //! 预置卡片在创建时把方案写进**提供商记录**的 `balanceScheme`
 //! （见 `custom_providers` 的说明），读取链路只认这一个事实来源：
 //! 方案 = 「这一家是谁」的派生，用户不需要（也不该）在界面上选它。
-//! 手工新建的家没有这个键，也就没有余额查询 —— 猜域名只会把别人的接口
-//! 当成它的打。
+//! 手工自建且无法识别官方域的记录默认走自动探测。自动探测、NewAPI Key 和
+//! OpenRouter 的接口与凭证规则见 `custom/providers/balance_*.rs`。
 //!
-//! ── 八种方案（移植来源 OmniProxy `server/src/utils/providerBalance.ts`；
-//!    国际站与 OpenRouter 为自研补充）─────────────────────────────
+//! ── 七种基础方案（移植来源 OmniProxy `server/src/utils/providerBalance.ts`；国际站为自研补充）──
 //! | 方案 | 打哪里 | 认证 | 主读数 |
 //! |---|---|---|---|
 //! | `sub2api` | `{base}/v1/usage` | 账号 API Key（Bearer） | 剩余额度（`quota.limit/used`，单位默认 USD） |
@@ -25,22 +24,18 @@
 //! | `sensenova` | `platform.sensenova.cn` 控制面（与 base 无关） | **控制台账号密码**换 JWT（见 `sensenova_auth`） | 通用池 / Flash-Lite 池各 5 小时 / 7 天窗口剩余百分比 + 活动返赠 |
 //! | `zhipu` | `bigmodel.cn` 控制台（与 base 无关） | **控制台令牌** | 账户余额（人民币元） |
 //! | `zhipu_zai` | `api.z.ai` 控制面（与 base 无关） | 账号 API Key 铸 **SIGN 签名**（见 `zhipu_sign_jwt`） | 账户余额（美元） |
-//! | `openrouter` | `{base}/key` + `{base}/credits` | 账号 API Key（Bearer）；账户余额另需**可选**的 Management Key | Key 剩余；配了 Management Key 时取 `min(账户剩余, Key 剩余)`，USD |
 //!
-//! 前五个打的是**用户填的 base**（sub2api / new_api / deepseek / opencode /
-//! openrouter）；后三个打的是**各自的控制台域**（余额记在
+//! 前四个打的是**用户填的 base**；后三个打的是**各自的控制台域**（余额记在
 //! 控制台账户上，与推理端点不是同一个站点）—— 这是这一层唯一容易搞错的地方。
 //! 智谱两站同一条账户报告接口，但鉴权（控制台令牌 vs API Key 签名）与币种
 //! （人民币 vs 美元）都不同，所以是两个方案而不是一个方案的两个参数。
 //!
 //! ── 凭证存哪（与内置家的区别）────────────────────────────────
-//! 内置家的查询凭证多数就是转发凭证（token 一把通用）；这八家里有四家
+//! 内置家的查询凭证多数就是转发凭证（token 一把通用）；这七家里有三家
 //! 要**另一份**凭证（NewAPI 的访问令牌、商汤的控制台账号密码、智谱国内站的
-//! 控制台令牌、OpenRouter 的 Management Key），落在账号记录的 `balanceQuery`
-//! 键里（见 `custom_accounts`）。sub2api / deepseek / opencode / zhipu_zai
-//! 四家用账号自己的 API Key，不需要额外配置 —— 与用户「DeepSeek 不用额外填
-//! 东西」的口径一致。OpenRouter 的 Key 限额也用账号 API Key，Management Key
-//! 只影响账户级余额，属于可选凭证。
+//! 控制台令牌），落在账号记录的 `balanceQuery` 键里（见 `custom_accounts`）。
+//! sub2api / deepseek / opencode / zhipu_zai 四家用账号自己的 API Key，
+//! 不需要额外配置 —— 与用户「DeepSeek 不用额外填东西」的口径一致。
 //!
 //! ── 出口与超时 ──────────────────────────────────────────────
 //! 出网走**账号自己的代理**（`credential.proxy`）：余额接口打的就是这条账号
@@ -61,8 +56,8 @@ use crate::server::core::account_store::AccountStore;
 use crate::server::core::auth_http::{looks_like_html, send_raw_with_policy, ApiResponse};
 use crate::server::core::custom_providers::{
     self, BALANCE_SCHEME_DEEPSEEK, BALANCE_SCHEME_NEW_API, BALANCE_SCHEME_OPENCODE,
-    BALANCE_SCHEME_OPENROUTER, BALANCE_SCHEME_SENSENOVA, BALANCE_SCHEME_SUB2API,
-    BALANCE_SCHEME_ZHIPU, BALANCE_SCHEME_ZHIPU_CODING, BALANCE_SCHEME_ZHIPU_ZAI, BALANCE_SCHEME_ZHIPU_ZAI_CODING,
+    BALANCE_SCHEME_SENSENOVA, BALANCE_SCHEME_SUB2API, BALANCE_SCHEME_ZHIPU,
+    BALANCE_SCHEME_ZHIPU_CODING, BALANCE_SCHEME_ZHIPU_ZAI, BALANCE_SCHEME_ZHIPU_ZAI_CODING,
 };
 use crate::server::core::egress;
 use crate::server::core::proxies::ResolvedProxy;
@@ -75,7 +70,10 @@ use super::balance_parse as parse;
 use super::balance_zhipu_coding as zhipu_coding;
 use super::sensenova_auth;
 
-// 本地新增的 OpenRouter 查询与解析：实现全在 `custom/providers/`，这里只挂载。
+#[path = "../../../../../custom/providers/balance_auto.rs"]
+mod balance_auto;
+#[path = "../../../../../custom/providers/balance_new_api_key.rs"]
+mod balance_new_api_key;
 #[path = "../../../../../custom/providers/balance_openrouter.rs"]
 mod balance_openrouter;
 
@@ -110,6 +108,8 @@ pub enum Scheme {
     ZhipuZai,
     OpenRouter,
     ZhipuZaiCoding,
+    NewApiKey,
+    Auto,
 }
 
 impl Scheme {
@@ -124,8 +124,10 @@ impl Scheme {
             BALANCE_SCHEME_ZHIPU => Some(Scheme::Zhipu),
             BALANCE_SCHEME_ZHIPU_CODING => Some(Scheme::ZhipuCoding),
             BALANCE_SCHEME_ZHIPU_ZAI => Some(Scheme::ZhipuZai),
-            BALANCE_SCHEME_OPENROUTER => Some(Scheme::OpenRouter),
             BALANCE_SCHEME_ZHIPU_ZAI_CODING => Some(Scheme::ZhipuZaiCoding),
+            custom_providers::BALANCE_SCHEME_OPENROUTER => Some(Scheme::OpenRouter),
+            custom_providers::BALANCE_SCHEME_NEW_API_KEY => Some(Scheme::NewApiKey),
+            custom_providers::BALANCE_SCHEME_AUTO => Some(Scheme::Auto),
             _ => None,
         }
     }
@@ -141,8 +143,10 @@ impl Scheme {
             Scheme::Zhipu => "智谱",
             Scheme::ZhipuCoding => "智谱 Coding",
             Scheme::ZhipuZai => "智谱（z.ai 国际）",
-            Scheme::OpenRouter => "OpenRouter",
             Scheme::ZhipuZaiCoding => "智谱 Coding（z.ai 国际）",
+            Scheme::OpenRouter => "OpenRouter",
+            Scheme::NewApiKey => "NewAPI Key 额度",
+            Scheme::Auto => "自动检测",
         }
     }
 
@@ -155,7 +159,9 @@ impl Scheme {
             | Scheme::ZhipuCoding
             | Scheme::ZhipuZai
             | Scheme::ZhipuZaiCoding
-            | Scheme::OpenRouter => "账号自己的 API Key",
+            | Scheme::OpenRouter
+            | Scheme::NewApiKey
+            | Scheme::Auto => "账号自己的 API Key",
             Scheme::NewApi => "查询设置里的访问令牌（Access Token）",
             Scheme::Sensenova => "查询设置里的账号与密码",
             Scheme::Zhipu => "查询设置里的控制台令牌",
@@ -268,9 +274,9 @@ pub async fn query_usage(store: &AccountStore, account_id: &str) -> Result<Value
                     .await
             }
             Scheme::Sensenova => query_sensenova(store, &credential, &query, proxy, system_proxy, label).await,
-            Scheme::OpenRouter => {
-                balance_openrouter::query(&base_url, &credential, &query, proxy, system_proxy, label).await
-            }
+            Scheme::OpenRouter => balance_openrouter::query(&base_url, &credential, &query, proxy, system_proxy, label).await,
+            Scheme::NewApiKey => balance_new_api_key::query(&base_url, &credential, proxy, system_proxy, label).await,
+            Scheme::Auto => balance_auto::query(&provider_id, &base_url, &credential, proxy, system_proxy, label).await,
         }?;
         report["quotaSources"] = Value::Array(super::quota::sources(&provider_id, scheme, &report));
         Ok(report)
@@ -538,6 +544,8 @@ enum Api {
     NewApiStatus,
     /// `{base}/api/subscription/self`（NewAPI 订阅额度）
     NewApiSubscription,
+    /// `{base}/api/usage/token`（NewAPI 的 Key 用量查询）
+    NewApiUsageToken,
     /// `{base}/credits`（OpenRouter 账户额度）
     OpenRouterCredits,
     /// `{base}/key`（OpenRouter 当前 Key 额度）
@@ -594,6 +602,7 @@ fn build_url(base_url: &str, api: Api) -> Result<String, GatewayError> {
         Api::NewApiSelf => append_api_path(&mut parts, &["api", "user", "self"]),
         Api::NewApiStatus => append_api_path(&mut parts, &["api", "status"]),
         Api::NewApiSubscription => append_api_path(&mut parts, &["api", "subscription", "self"]),
+        Api::NewApiUsageToken => append_api_path(&mut parts, balance_new_api_key::USAGE_PATH),
         Api::OpenRouterCredits => balance_openrouter::append_openrouter_path(&mut parts, "credits"),
         Api::OpenRouterKey => balance_openrouter::append_openrouter_path(&mut parts, "key"),
     }
@@ -614,6 +623,7 @@ fn append_api_path(parts: &mut Vec<String>, suffix: &[&str]) {
     for sibling in [
         &["api", "user", "self"][..],
         &["api", "subscription", "self"][..],
+        balance_new_api_key::USAGE_PATH,
         &["api", "status"][..],
     ] {
         if ends_with(parts, sibling) {
@@ -766,7 +776,7 @@ fn describe_payload_error(payload: &Option<Value>) -> String {
     }
 }
 
-/// 账号 API Key（sub2api / deepseek / opencode 三家用它查余额）
+/// 账号 API Key（缺失时返回对应方案的凭证提示）
 fn require_api_key(
     credential: &CustomCredential,
     scheme: Scheme,
@@ -883,11 +893,5 @@ mod tests {
         assert_eq!(err_html.status_code, 502);
         assert!(err_html.message.contains("HTML"));
         assert!(err_html.message.contains("https://example.com/api/user/self"));
-    }
-
-    #[test]
-    fn scheme_from_id_recognizes_openrouter() {
-        assert_eq!(Scheme::from_id("openrouter"), Some(Scheme::OpenRouter));
-        assert_eq!(Scheme::from_id("OpenRouter"), None);
     }
 }

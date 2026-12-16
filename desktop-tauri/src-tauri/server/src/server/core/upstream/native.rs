@@ -7,6 +7,9 @@ mod sniff;
 pub(crate) use plugin::receive_plugin;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "../../../../custom/upstream/usage/native_tests.rs"]
+mod host_credit_native_tests;
 
 use std::collections::VecDeque;
 use std::io;

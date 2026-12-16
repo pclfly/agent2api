@@ -1,5 +1,5 @@
 /**
- * Agent2API · 自定义提供商的**余额查询方案**界面元数据（八种，与后端
+ * Agent2API · 自定义提供商的**余额查询方案**界面元数据（与后端
  * `providers::custom::balance` 的 `Scheme` 一一对应）。
  *
  * 它**不是岛**（不向 window 注册任何接口）：只是被几个岛（账号设置弹窗、
@@ -13,11 +13,8 @@
  * 后端只认「五个字段键」这一层契约（`custom_accounts::BALANCE_QUERY_FIELDS`）。
  *
  * ── 什么不用补 ──────────────────────────────────────────────
- * 四条只用**账号自己的 API Key**（sub2api / DeepSeek / OpenCode Go / 智谱国际
- * 站）—— 它们的 `fields` 是空数组，界面只显示一句方案说明（用户「DeepSeek
- * 不用额外填东西」的口径）；新增账号与「查询设置」两处都照这个数组渲染，不写
- * 死分支。OpenRouter 的必填凭证也只有账号 API Key，但账户级余额需要一个
- * **可选**的 Management Key，因此 `fields` 里只有这一项（不填也算配置完整）。
+ * 只用**账号自己的 API Key** 的方案（如 DeepSeek）`fields` 是空数组，界面只显示
+ * 一句方案说明；新增账号与「查询设置」两处都照这个数组渲染，不写死分支。
  *
  * ── 两个调用点的绑定方式不同（说清楚免得改坏）────────────────
  *   · 新增账号表单（`add-custom-provider.tsx`）：输入框是**非受控**的
@@ -32,6 +29,7 @@ import * as React from 'react'
 import { Button, Input, Field, FieldLabel } from '@ui'
 
 import { t } from '../i18n'
+import { CUSTOM_BALANCE_SCHEMES } from '../custom/balance-schemes'
 
 /** 方案 id（与后端 `custom_providers::BALANCE_SCHEME_*` 逐字一致，勿改拼写） */
 export type BalanceScheme =
@@ -43,8 +41,8 @@ export type BalanceScheme =
   | 'zhipu'
   | 'zhipu_coding'
   | 'zhipu_zai'
-  | 'openrouter'
   | 'zhipu_zai_coding'
+  | keyof typeof CUSTOM_BALANCE_SCHEMES
 
 /** 记录键（与后端 `custom_accounts::BALANCE_QUERY_FIELDS` 逐字一致） */
 export type BalanceFieldKey = 'userId' | 'accessToken' | 'username' | 'password' | 'token'
@@ -81,9 +79,9 @@ export type BalanceSchemeSpec = {
 }
 
 /**
- * 八个方案的界面定义。文案移植自 OmniProxy 的网关词典（`balance_*` 一批键），
+ * 方案的界面定义。文案移植自 OmniProxy 的网关词典（`balance_*` 一批键），
  * 措辞按本项目的口径微调（"提供商设置" → 「账号设置 → 查询设置」）；
- * 智谱国际站（zhipu_zai）与 OpenRouter 是本项目自研的补充，OmniProxy 没有这两条。
+ * 智谱国际站（zhipu_zai）是本项目自研的补充，OmniProxy 没有这一条。
  */
 export const BALANCE_SCHEME_SPECS: Record<BalanceScheme, BalanceSchemeSpec> = {
   sub2api: {
@@ -173,31 +171,13 @@ export const BALANCE_SCHEME_SPECS: Record<BalanceScheme, BalanceSchemeSpec> = {
     note: t('用这条账号的 API Key 生成签名后查询账户余额（美元），不需要额外配置。要求 API Key 是 z.ai 的「id.secret」形态（控制台生成的 Key 就是）。'),
     fields: [],
   },
-  // OpenRouter：账户额度（需要可选的 Management Key）是所有 Key 共享的总池，
-  // Key 额度是这把 Key 自己的上限，后端在两者都读到后取较小值；明细放在
-  // wallets 里。没配 Management Key 时只读 Key 限额，Key 没设限额则读不到余额。
-  // 免费层账号余额为 0 仍可用免费模型，但余额限制器会把它们一起跳过 —— 所以
-  // 提示里明确不要给这类账号配限制器。
-  openrouter: {
-    label: 'OpenRouter',
-    endpoint: '{base}/key + {base}/credits（Management Key）',
-    note: t('默认用这条账号的 API Key 查询当前 Key 的限额（/key）；账户级余额（也就是控制台看到的剩余金额）需要另外填 OpenRouter 的 Management Key —— 它不是转发用的 API Key，要在 OpenRouter 控制台的 Settings → Management Keys 里单独创建。填了之后才会查 /credits，并与 Key 限额取较小值。没填时余额列显示「账户余额需 Management Key」：因为账户级余额这个接口不认普通 Key，而 Key 本身没设限额时也没有别的可读数字。免费层账号余额为 0 仍可使用免费模型，不要给这类账号配置余额限制器。'),
-    fields: [
-      {
-        key: 'accessToken',
-        label: t('OpenRouter Management Key（可选）'),
-        secret: true,
-        placeholder: t('Settings → Management Keys 生成的密钥'),
-        hint: t('可选；只用于读取账户余额。留空 = 不修改，清除用右边的按钮'),
-      },
-    ],
-  },
   zhipu_zai_coding: {
     label: t('智谱 Coding（z.ai 国际）'),
     endpoint: 'api.z.ai/api/monitor/usage/quota/limit',
     note: t('用这条账号的 API Key 查询 z.ai Coding 套餐余量，不需要额外配置；读数展开成套餐 Token 与 MCP 工具窗口，并接入限制器。'),
     fields: [],
   },
+  ...CUSTOM_BALANCE_SCHEMES,
 }
 
 /** 方案 → 界面定义（未知 / 缺省给 null = 不渲染这一段） */
@@ -235,9 +215,7 @@ export function balanceQueryConfigured(query: BalanceQueryPublic | null | undefi
     return String(query?.username || '').trim() !== '' && query?.hasPassword === true
   }
   if (scheme === 'zhipu') return query?.hasToken === true
-  // OpenRouter 的 Management Key 是可选的：不填只读 Key 限额，不算未配置。
-  if (scheme === 'openrouter') return true
-  // 其余四家靠账号的 API Key：这里不判（界面上「未配置凭证」徽章由账号层给）
+  // 其余方案只要求账号的 API Key，凭证状态由账号层判定。
   return true
 }
 

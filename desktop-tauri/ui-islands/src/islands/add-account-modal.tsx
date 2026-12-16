@@ -180,7 +180,8 @@ function AddAccountFormContent({
     : state.provider === 'deepseek-web' ? t('添加 DeepSeek 账号') : t('添加 {name} 账号', { name: providerLabel })
 
   const balanceScheme = isCustom
-    ? String(pickedProvider?.balanceScheme || createPreset?.balance?.scheme || '')
+    ? String(pickedProvider?.balanceScheme || createPreset?.balance?.scheme
+      || (!state.providerHint && !state.presetKey ? 'auto' : ''))
     : ''
   const supportsUsage = isCustom ? Boolean(balanceScheme) : providerFeatures(state.provider).usage
   const uaEditable = isCustom

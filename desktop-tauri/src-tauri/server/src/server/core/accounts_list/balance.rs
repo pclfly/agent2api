@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 
 use crate::server::core::{routing, usage_records::UsageRecord};
 
+#[path = "../../../../custom/providers/balance_shared_pool.rs"]
+mod balance_shared_pool;
+
 fn number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str()?.parse().ok()).filter(|number| number.is_finite())
 }
@@ -17,8 +20,7 @@ pub(super) fn summary<'a>(members: impl Iterator<Item = &'a Value>, records: &Ha
     let mut uncountable = 0;
     let mut partial = 0;
     let mut unlimited = 0;
-    let mut shared = 0;
-    let mut sum = 0.0;
+    let mut totals = balance_shared_pool::Totals::default();
     let mut unit = String::new();
     let mut additive = None;
     let mut ratio: Option<Value> = None;
@@ -39,41 +41,30 @@ pub(super) fn summary<'a>(members: impl Iterator<Item = &'a Value>, records: &Ha
         if crate::server::core::account_order::supports_credit_expiry(routing::provider_of(account)) {
             packs.extend(expiring(usage, now));
         }
-        // 共享池（OpenRouter 的账户额度）：同一上游账户下的多把 Key 共用一份
-        // 余额，分组不能按行相加；改用 `groupPercent` 走“可用最低”概览。
-        let is_shared = usage["sharedPool"] == true;
-        if is_shared { shared += 1; }
+        let pool = totals.observe(usage);
         if usage["unlimited"] == true { unlimited += 1; continue; }
         let value = number(usage.get("totalLeft").unwrap_or(&usage["available"]));
-        let candidate = if is_shared {
-            number(&usage["groupPercent"]).map(|percent| {
-                let percent = percent.clamp(0.0, 100.0);
-                json!({ "percent": percent, "hasShortWindow": false, "adjusted": false,
-                    "windows": [{ "label": "", "percent": percent, "unlimited": false }] })
-            })
-        } else {
-            ratio_of(usage, value)
-        };
         let next_unit = usage["unit"].as_str().filter(|value| !value.trim().is_empty()).unwrap_or("积分").trim();
-        let next_additive = !is_shared && next_unit != "%" && value.is_some();
-        if is_shared && candidate.is_none() { uncountable += 1; continue; }
+        let (value, candidate) = pool.reading(usage, value, next_unit);
+        let next_additive = next_unit != "%" && value.is_some();
         if value.is_none() && candidate.is_none() { uncountable += 1; continue; }
         if additive.is_some_and(|previous| previous != next_additive)
             || next_additive && !unit.is_empty() && next_unit != unit { uncountable += 1; continue; }
         additive = Some(next_additive);
         if unit.is_empty() { unit = next_unit.to_string(); }
         counted += 1;
-        if next_additive { sum += value.unwrap_or(0.0); }
+        if next_additive { totals.add(pool, value.unwrap_or(0.0)); }
         else if candidate.as_ref().is_some_and(|candidate| ratio.as_ref().is_none_or(|previous| number(&candidate["percent"]) < number(&previous["percent"]))) {
             ratio = candidate;
         }
     }
+    let sum = totals.sum();
     let tomorrow = (now + i64::from(offset) * 60_000).div_euclid(86_400_000) * 86_400_000
         + 86_400_000 - i64::from(offset) * 60_000;
     let today = packs.iter().filter(|pack| pack["expireAt"].as_i64().unwrap_or(0) < tomorrow).cloned().collect::<Vec<_>>();
     json!({ "counted": counted, "total": total, "sum": if counted > 0 && additive != Some(false) { Some((sum * 100.0).round() / 100.0) } else { None },
         "unlimited": unlimited, "unit": unit, "failed": failed, "verificationRequired": verification_required,
-        "uncountable": uncountable, "pending": pending, "partial": partial, "sharedPool": shared,
+        "uncountable": uncountable, "pending": pending, "partial": partial, "sharedPool": totals.shared,
         "scope": if filtered { "filtered" } else { "group" }, "additive": additive != Some(false), "ratio": ratio,
         "expiring": { "count": packs.len(), "todayCount": today.len(), "amounts": amounts(&packs), "todayAmounts": amounts(&today) } })
 }
@@ -218,47 +209,8 @@ fn amounts(packs: &[Value]) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ratio_of, summary};
-    use crate::server::core::usage_records::UsageRecord;
-    use serde_json::{json, Value};
-    use std::collections::HashMap;
-
-    fn record(usage: Value) -> UsageRecord {
-        UsageRecord {
-            usage: Some(usage),
-            error: None,
-            diagnostics: None,
-            code: None,
-            remaining: None,
-            unlimited: false,
-            last_success_at: 0,
-            last_attempt_at: 0,
-            query_config: String::new(),
-            query_request_id: String::new(),
-        }
-    }
-
-    #[test]
-    fn shared_pool_accounts_are_not_summed_in_group_totals() {
-        let accounts = [
-            json!({ "id": "a1", "provider": "custom-test" }),
-            json!({ "id": "a2", "provider": "custom-test" }),
-        ];
-        let mut records = HashMap::new();
-        records.insert(
-            "a1".to_string(),
-            record(json!({ "available": 1.0, "unit": "USD", "sharedPool": true, "groupPercent": 20.0 })),
-        );
-        records.insert(
-            "a2".to_string(),
-            record(json!({ "available": 6.0, "unit": "USD", "sharedPool": true, "groupPercent": 60.0 })),
-        );
-        let value = summary(accounts.iter(), &records, false, 0, 0);
-        assert_eq!(value["additive"], json!(false));
-        assert_eq!(value["sharedPool"], json!(2));
-        assert_eq!(value["sum"], Value::Null);
-        assert_eq!(value["ratio"]["percent"], json!(20.0));
-    }
+    use super::ratio_of;
+    use serde_json::json;
 
     #[test]
     fn ratio_of_orders_short_window_before_weekly_within_each_group() {

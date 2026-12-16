@@ -8,7 +8,7 @@ import {
 } from '@ui'
 import { t } from '../i18n'
 import {
-  accountProxyField, errorMessage, esc, poolItemLabel, shared, toast,
+  errorMessage, esc, poolItemLabel, shared, toast,
   type AccountRecord, type PoolItem,
 } from './accounts-shared'
 import { proxyPoolOptions } from './accounts-data'
@@ -16,17 +16,18 @@ import { DIALOG_SEG_CLASS } from './dialog-segmented'
 import type { ClashProxySnapshot } from '../../../ui-shared/clash-proxy'
 import { readSystemProxy } from '../../../ui-shared/proxy-system'
 import { accountRequest } from './add-account-bridge'
+import { useProxyPoolSelection } from '../custom/use-proxy-pool-selection'
 
 /** 每条候选都会真实出网，一轮最多测 8 条。 */
 const ROTATE_TEST_LIMIT = 8
 
-function testSucceeded<Result extends { success?: boolean; status?: unknown }>(result: Result | null | undefined): result is Result {
+export function testSucceeded<Result extends { success?: boolean; status?: unknown }>(result: Result | null | undefined): result is Result {
   if (!result?.success) return false
   return result.status === undefined || result.status === ''
     || Number(result.status) >= 200 && Number(result.status) < 300
 }
 
-function testFailure(result?: { error?: string; status?: unknown } | null): string {
+export function testFailure(result?: { error?: string; status?: unknown } | null): string {
   return result?.error || (result?.status ? `HTTP ${String(result.status)}` : t('连接失败'))
 }
 
@@ -116,34 +117,6 @@ export function readProxyDraft(draft: ProxyDraft): ProxyPayload {
   }
 }
 
-/** 单跳回填到第一槽；双跳保持 frontProxy（第一跳）→ proxy（第二跳）的顺序。 */
-export function accountRouteDrafts(account: AccountRecord | null | undefined): {
-  first: ProxyDraft
-  second: ProxyDraft
-  secondEnabled: boolean
-} {
-  const secondEnabled = accountProxyField(account) === 'frontProxy'
-  return {
-    first: draftOfProxy(secondEnabled ? account?.frontProxy : account?.proxy),
-    second: draftOfProxy(secondEnabled ? account?.proxy : null),
-    secondEnabled,
-  }
-}
-
-/** 把第一跳与可选第二跳草稿组装为 PATCH / 测试 payload。 */
-export function readAccountProxyPatch(
-  firstDraft: ProxyDraft,
-  secondDraft: ProxyDraft,
-  secondEnabled = false,
-): { proxy: ProxyPayload; frontProxy: ProxyPayload } {
-  const first = readProxyDraft(firstDraft)
-  if (!secondEnabled) return { proxy: first, frontProxy: null }
-  const second = readProxyDraft(secondDraft)
-  if (!first || !second) throw new Error(t('启用第二跳时必须同时配置第一跳和第二跳代理'))
-  if (firstDraft.mode === 'rotate') throw new Error(t('链式代理的第一跳不支持轮询，请选择固定代理'))
-  return { proxy: second, frontProxy: first }
-}
-
 function clashOptionLabel(option: NonNullable<ClashProxySnapshot['options']>[number]): string {
   return `${option.name || option.uid} :${option.port}${option.profileActive === false ? t('（其他订阅，可能未生效）') : ''}${option.enabled === false ? t('（已在 EasyClash 中禁用）') : ''}`
 }
@@ -161,7 +134,7 @@ export function ProxyForm({
   draft: ProxyDraft
   onChange: (next: ProxyDraft) => void
   idPrefix: string
-  /** 是否给出「轮询」档（只有 OpenCode Zen 账号为真，见函数说明） */
+  /** 由调用方决定当前代理槽是否允许轮询。 */
   allowRotate?: boolean
   allowSystemImport?: boolean
   onSystemImportBusy?: (busy: boolean) => void
@@ -187,8 +160,6 @@ export function ProxyForm({
   /** 池列表：「已保存的代理」与「轮询」两档共用的选项（模块级缓存，见 accounts-data） */
   const [pool, setPool] = React.useState<PoolItem[] | null>(null)
   const [poolError, setPoolError] = React.useState('')
-  const [listenStatus, setListenStatus] = React.useState<{ ok?: boolean; text: string } | null>(null)
-  const listenRequest = React.useRef(0)
   const [clash, setClash] = React.useState<ClashProxySnapshot | null>(null)
   const [clashError, setClashError] = React.useState('')
   const options = clash?.options || []
@@ -220,36 +191,7 @@ export function ProxyForm({
         setPoolError(errorMessage(error))
       })
   }, [])
-
-  /** 选中未监听的订阅节点时自动开启监听，并回刷端口 */
-  const handlePickPool = React.useCallback((nextId: string): void => {
-    set({ proxyId: nextId })
-    setListenStatus(null)
-    const picked = (pool ?? []).find(item => item.id === nextId)
-    if (!picked || picked.source !== 'subscription' || picked.port) return
-    const req = ++listenRequest.current
-    setListenStatus({ text: t('正在为「{name}」开启监听…', { name: picked.name || nextId }) })
-    void accountRequest('POST', '/api/subscriptions/ensure-listen', { proxyId: nextId })
-      .then(async (data) => {
-        if (req !== listenRequest.current) return
-        const res = data as { port?: number; alreadyListening?: boolean } | null
-        const items = await proxyPoolOptions({ force: true })
-        if (req !== listenRequest.current) return
-        setPool(items)
-        if (res?.port) {
-          setListenStatus({
-            ok: true,
-            text: t('已自动开启监听：127.0.0.1:{port}', { port: res.port }),
-          })
-        } else {
-          setListenStatus(null)
-        }
-      })
-      .catch(error => {
-        if (req !== listenRequest.current) return
-        setListenStatus({ ok: false, text: t('开启监听失败：{error}', { error: errorMessage(error) }) })
-      })
-  }, [pool, set])
+  const { pickPool, listenStatus } = useProxyPoolSelection(pool, setPool, proxyId => set({ proxyId }))
   // 只有选中（或初始就是）引用池的那两档时才真正去读 —— 其余档的用户不必为一次
   // 多余的请求买单；读完缓存住，切到这一档不会再打网络
   React.useEffect(() => {
@@ -405,7 +347,6 @@ export function ProxyForm({
           { value: 'system', label: t('系统代理') },
           { value: 'direct', label: t('直连') },
           { value: 'pool', label: t('已保存的代理') },
-          // 轮询档只对 OpenCode Zen 出现（见 allowRotate 的说明）
           ...(allowRotate ? [{
             value: 'rotate' as const,
             label: t('轮询（换 IP）'),
@@ -433,7 +374,7 @@ export function ProxyForm({
             {/* value 恒为字符串（空串 = 还没选）：受控值从 undefined 切到字符串会被 Base UI
                 当成「非受控 → 受控」的切换，所以不给 undefined */}
             <Select value={draft.proxyId} disabled={!enabledPool.length}
-              onValueChange={value => handlePickPool(String(value))}>
+              onValueChange={value => void pickPool(String(value))}>
               <SelectTrigger id={`${idPrefix}-pool-exit`} className='min-w-[220px]'>
                 <SelectValue>
                   {pool?.find(item => item.id === draft.proxyId)
@@ -451,11 +392,7 @@ export function ProxyForm({
             </Select>
             <Button variant='outline' size='sm' onClick={() => loadPool(true)}>{t('重新读取')}</Button>
           </Field>
-          {listenStatus ? (
-            <div className={listenStatus.ok === false ? 'mt-1.5 text-xs text-destructive' : listenStatus.ok ? 'mt-1.5 text-xs text-success' : 'mt-1.5 text-xs text-muted-foreground'}>
-              {listenStatus.text}
-            </div>
-          ) : null}
+          {listenStatus}
           <div className='detail mt-1.5'>
             {poolError
               ? t('读取失败：{error}', { error: poolError })

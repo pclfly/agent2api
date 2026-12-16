@@ -54,6 +54,9 @@ export type KernelStatus = {
   listenerCount: number
   controllerPort: number | null
   testPort: number | null
+  /** 节点测速与监听探测使用的目标地址 / 超时（毫秒） */
+  testUrl?: string
+  testTimeoutMs?: number
   /** 用户显式停过（`halted` = 不自动拉起） */
   halted: boolean
   lastError: string | null
@@ -214,6 +217,8 @@ export function normalizeKernel(raw: Record<string, unknown>): KernelStatus {
     listenerCount: Number(raw.listenerCount) || 0,
     controllerPort: typeof raw.controllerPort === 'number' ? raw.controllerPort : null,
     testPort: typeof raw.testPort === 'number' ? raw.testPort : null,
+    testUrl: typeof raw.testUrl === 'string' ? raw.testUrl : '',
+    testTimeoutMs: Number(raw.testTimeoutMs) || 0,
     halted: raw.halted === true,
     lastError: raw.lastError ? String(raw.lastError) : null,
     download: {

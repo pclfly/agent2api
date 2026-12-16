@@ -310,6 +310,12 @@ pub async fn ensure_listen_for_proxy_value(proxy: Option<&Value>) -> Result<Opti
     ensure_listen_for_proxy(proxy_id.trim()).await
 }
 
+pub(crate) async fn ensure_route_listeners(proxy: Option<&Value>, front: Option<&Value>) -> Result<(), String> {
+    ensure_listen_for_proxy_value(proxy).await?;
+    ensure_listen_for_proxy_value(front).await?;
+    Ok(())
+}
+
 /// `POST /api/subscriptions/ensure-listen`：按 `proxyId` 或 `{ subId, name }` 按需开启节点监听。
 pub async fn ensure_listen(body: Bytes) -> Response {
     let payload: Value = match serde_json::from_slice(&body) {

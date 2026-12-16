@@ -15,6 +15,16 @@ cargo build --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-serv
 - 共享网页按需 `npm --prefix desktop-tauri/ui-islands run typecheck` 或 `run build`；其他包先查 `package.json`。独立订阅管理页验证：`node --test extensions/subscriptions/web/test/manager.test.mjs`，不要因此打包 Tauri。
 - 同步官方更新验证：`cargo check` 必跑；按受影响模块跑定向测试；全量 `cargo test` 只在发版前或跨多子系统改动时跑。
 
+## 自定义功能开发原则（降低官方同步成本）
+
+1. 优先复用官方能力和插件机制：能用提供商、定时任务、用量采集插件实现的，按官方契约接入。
+2. 可独立运行的逻辑放根目录 `extensions/`，如订阅、测速、故障切换、报表；通过明确接口与宿主通信。
+3. 必须参与 Server 控制流的新增 Rust 逻辑放 `desktop-tauri/src-tauri/server/custom/`，按职责分模块，用 `#[path]` 挂载。
+4. 前端定制优先放 `desktop-tauri/ui-islands/src/custom/` 的独立组件、Hook 或纯函数，复用 `@ui`；已有独立订阅页沿用上面的入口。
+5. 官方源文件只留必要的声明、调用、类型与控制流接入；跨提供商行为优先集中在共享入口。禁止复制整份官方实现、覆盖文件或通过构建时补丁隐藏差异。
+6. 自定义回归测试随模块放置，保留官方测试；重构前后核验对外行为，用 `node extensions/upstream-diff.mjs v3.6.11` 列出官方已有源码差异（换成实际基准，默认本地 `upstream/main`）。
+7. 获准同步时，先理解并保留官方最新实现，再接回本地扩展，逐项验证本地定制；按下节授权边界操作。
+
 ## 安全与协作边界
 
 - 保留既有改动、Git 历史、用户数据与正在使用的程序。不得读取/复用生产数据库、账号、配置、日志、Key、Token、Cookie、订阅凭据；不得提交/上传这些数据及运行产物；提交前查暂存内容，推送前核对全部待上传提交（含生成产物），疑似凭据未排除即停且不回显原值。不要用 `cargo clean` 删正在使用的 EXE。删除缓存、数据、安装包、重复产物，或启动/替换/停止正在使用的服务，须先取得明确授权。

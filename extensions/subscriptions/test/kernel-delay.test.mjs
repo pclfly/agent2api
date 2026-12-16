@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test from 'node:test';
-import { Kernel } from '../kernel.mjs';
+import { Kernel, normalizeTestTimeout, normalizeTestUrl } from '../kernel.mjs';
 
 const MIHOMO = process.env.MIHOMO_TEST_BIN;
 const SHARED_NAME = '同名 / 节点#?';
@@ -18,6 +18,74 @@ async function listen(server) {
 }
 
 // Real-kernel coverage is opt-in. The ordinary test run uses only a loopback controller.
+test('Clash raw proxies block wins over clash.yaml and keeps nested options', () => {
+  const work = mkdtempSync(join(tmpdir(), 'agent2api-kernel-block-'));
+  try {
+    const rawFile = join(work, 'raw.bin');
+    writeFileSync(rawFile, `proxies:
+  - name: "Nested / Node"
+    type: vless
+    server: n.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    network: ws
+    alpn:
+      - h2
+      - http/1.1
+    ws-opts:
+      path: /custom
+      headers:
+        Host: cdn.example.com
+`);
+    writeFileSync(join(work, 'clash.yaml'), 'proxies:\n  - name: Stale\n    type: http\n    server: 127.0.0.1\n    port: 1\n');
+    const kernel = Object.create(Kernel.prototype);
+    const block = kernel._blockFor(rawFile);
+    assert.ok(block.join('\n').includes('ws-opts:'));
+    assert.ok(block.join('\n').includes('path: /custom'));
+    const available = kernel.availableFor({ id: 'sub', rawFile, exclude: [], disabled: [], listen: [] });
+    assert.deepEqual(available.map((item) => item.name), ['Nested / Node']);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('test settings validate and drive healthcheck URL and timeout', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'agent2api-kernel-settings-'));
+  const calls = [];
+  const controller = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    calls.push({ url: url.searchParams.get('url'), timeout: url.searchParams.get('timeout') });
+    res.end('{"delay":42}');
+  });
+  const port = await listen(controller);
+  const kernel = new Kernel({
+    dataDir: work,
+    settings: { testUrl: 'http://probe.example/generate_204', testTimeoutMs: 1200 },
+    getSubscriptions: () => [],
+  });
+  try {
+    const saved = kernel.saveSettings({ testUrl: 'https://probe.example/204', testTimeoutMs: 2500 });
+    assert.equal(saved.testUrl, 'https://probe.example/204');
+    assert.equal(saved.testTimeoutMs, 2500);
+    assert.equal(kernel.status().testUrl, 'https://probe.example/204');
+    assert.throws(() => kernel.saveSettings({ testUrl: 'ftp://probe.example/204' }), /测速地址/);
+    assert.throws(() => kernel.saveSettings({ testUrl: 'https://u:p@probe.example/204' }), /测速地址/);
+    assert.throws(() => kernel.saveSettings({ testTimeoutMs: 500 }), /测速超时/);
+    assert.equal(normalizeTestUrl('bad'), 'http://www.gstatic.com/generate_204');
+    assert.equal(normalizeTestTimeout('bad'), 5000);
+
+    writeFileSync(kernel.stateFile, JSON.stringify({ controllerPort: port, secret: 'synthetic', listeners: [] }));
+    kernel.running = () => true;
+    const result = await kernel.testByName('sub-a', 'node');
+    assert.deepEqual(result, { ok: true, ms: 42 });
+    assert.deepEqual(calls, [{ url: 'https://probe.example/204', timeout: '2500' }]);
+  } finally {
+    await new Promise((resolve) => controller.close(resolve));
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 test('uses provider-specific health checks for same-name nodes without listeners or selector changes', { timeout: 20_000 }, async (t) => {
   if (!MIHOMO) return t.skip('set MIHOMO_TEST_BIN to run with a local Mihomo v1.19.33');
 

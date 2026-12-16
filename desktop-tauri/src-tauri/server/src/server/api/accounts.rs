@@ -1646,10 +1646,7 @@ pub async fn patch_account(state: &ServerState, id: &str, body: &Bytes) -> Respo
             Err(error) => return store_error(error),
         }
     }
-    if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(patch.get("proxy")).await {
-        return management_error(400, error);
-    }
-    if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(patch.get("frontProxy")).await {
+    if let Err(error) = crate::server::subscriptions_manager::ensure_route_listeners(patch.get("proxy"), patch.get("frontProxy")).await {
         return management_error(400, error);
     }
     match state.store().update_account(&id, &patch) {

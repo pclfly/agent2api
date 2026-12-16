@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::server::core::account_store::state::StoredAccount;
 use crate::server::core::account_store::store_util::js_truthy;
 use crate::server::core::account_store::AccountStore;
-use crate::server::core::proxies::{describe_account_proxy, describe_account_proxy_for, normalize_account_proxy, ProxyResolution};
+use crate::server::core::proxies::{describe_account_proxy, normalize_account_proxy, ProxyResolution};
 use crate::server::logging;
 
 /// 凭证键（不透明 JSON；公开出口只读取白名单标量派生字段）。
@@ -353,8 +353,7 @@ impl AccountStore {
         {
             serde_json::json!({ "state": "static", "config": config })
         } else {
-            let front_config = record.front_proxy();
-            match crate::server::core::proxies::resolve_account_route(Some(config), Some(&front_config), None) {
+            match record.static_route(config) {
                 Some(ProxyResolution::Resolved(proxy)) if proxy.host.trim().is_empty() => {
                     serde_json::json!({ "state": "failed", "message": "代理配置缺少主机地址" })
                 }
@@ -770,7 +769,7 @@ impl AccountStore {
             "rateLimits".to_string(),
             record.get("rateLimits").cloned().unwrap_or_else(|| Value::Object(Map::new())),
         );
-        public.insert("proxy".to_string(), describe_account_proxy_for(Some(&record.proxy()), Some(record.id())));
+        public.insert("proxy".to_string(), describe_account_proxy(Some(&record.proxy())));
         if record.get("nameCustom").map(js_truthy).unwrap_or(false) {
             let name = record.name();
             if !name.trim().is_empty() {

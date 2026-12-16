@@ -46,19 +46,11 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
             let Some(target) = payload.get("proxy") else {
                 return management_error(400, "批量修改代理时缺少 proxy 字段");
             };
-            if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(Some(target)).await {
+            let front = payload.get("frontProxy");
+            if let Err(error) = crate::server::subscriptions_manager::ensure_route_listeners(Some(target), front).await {
                 return management_error(400, error);
             }
-            let mut batch_patch = json!({ "proxy": target });
-            if let Some(front) = payload.get("frontProxy") {
-                if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(Some(front)).await {
-                    return management_error(400, error);
-                }
-                batch_patch["frontProxy"] = front.clone();
-            } else {
-                // 批量切换为单跳或直连时清除旧第一跳，避免残留非法孤立 frontProxy
-                batch_patch["frontProxy"] = Value::Null;
-            }
+            let batch_patch = json!({ "proxy": target, "frontProxy": front });
             state.store().batch_update(&ids, &batch_patch)
         }
         "concurrency" => {

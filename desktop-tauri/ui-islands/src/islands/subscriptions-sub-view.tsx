@@ -25,7 +25,7 @@ import { t } from '../i18n'
 import {
   addLocalSubscription, addSubscription, cancelKernelDownload, decodeSubscriptionQr, downloadKernel, downloadPercent,
   getSnapshot, kernelPhase, loadSubscriptions, refreshSubscription, removeKernel,
-  removeSubscription, restartKernel, saveSubscription, setSubscriptionEnabled,
+  removeSubscription, restartKernel, saveKernelSettings, saveSubscription, setSubscriptionEnabled,
   stopKernel, subscribe, type KernelStatus, type SubscriptionItem,
 } from './subscriptions-sub-state'
 // 精确时刻的格式化在 proxies-state（`wbApp.formatTime` 的薄封装，与池表同一套）
@@ -312,6 +312,30 @@ export function KernelDialog({ kernel, busy, onClose }: { kernel: KernelStatus |
   const percent = downloadPercent(kernel)
   const downloading = kernel?.download.state === 'downloading'
   const locked = !!busy
+  const [testUrl, setTestUrl] = React.useState(kernel?.testUrl || 'http://www.gstatic.com/generate_204')
+  const [testTimeoutMs, setTestTimeoutMs] = React.useState(String(kernel?.testTimeoutMs || 5000))
+  const [settingsBusy, setSettingsBusy] = React.useState(false)
+  const [settingsMessage, setSettingsMessage] = React.useState('')
+  const [settingsError, setSettingsError] = React.useState('')
+
+  React.useEffect(() => {
+    setTestUrl(kernel?.testUrl || 'http://www.gstatic.com/generate_204')
+    setTestTimeoutMs(String(kernel?.testTimeoutMs || 5000))
+  }, [kernel?.testUrl, kernel?.testTimeoutMs])
+
+  async function saveTestSettings(): Promise<void> {
+    if (settingsBusy || locked) return
+    setSettingsBusy(true)
+    setSettingsMessage('')
+    setSettingsError('')
+    const result = await saveKernelSettings({ testUrl: testUrl.trim(), testTimeoutMs: Number(testTimeoutMs) })
+    setSettingsBusy(false)
+    if (!result.ok) {
+      setSettingsError(result.error || t('保存失败'))
+      return
+    }
+    setSettingsMessage(t('测速设置已保存'))
+  }
 
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose() }}>
@@ -352,6 +376,29 @@ export function KernelDialog({ kernel, busy, onClose }: { kernel: KernelStatus |
             ) : null}
             {kernel?.lastError ? <p className='text-danger'>{kernel.lastError}</p> : null}
             {kernel?.download.error ? <p className='text-danger'>{kernel.download.error}</p> : null}
+            <div className='grid gap-2 rounded-md border border-hairline p-3'>
+              <div className='font-medium'>{t('测速设置')}</div>
+              <div className='grid gap-1.5'>
+                <Label htmlFor='kernel-test-url'>{t('测速地址')}</Label>
+                <Input id='kernel-test-url' value={testUrl} disabled={locked || settingsBusy}
+                  placeholder='http://www.gstatic.com/generate_204'
+                  onChange={event => { setTestUrl(event.currentTarget.value); setSettingsMessage(''); setSettingsError('') }} />
+                <p className='text-xs text-subtle'>{t('节点测速与监听端口探测都通过这个地址检查连通性；无法访问该地址的节点会被判为失败。')}</p>
+              </div>
+              <div className='grid gap-1.5'>
+                <Label htmlFor='kernel-test-timeout'>{t('测速超时（毫秒）')}</Label>
+                <Input id='kernel-test-timeout' type='number' min={1000} max={15000} step={500}
+                  value={testTimeoutMs} disabled={locked || settingsBusy}
+                  onChange={event => { setTestTimeoutMs(event.currentTarget.value); setSettingsMessage(''); setSettingsError('') }} />
+                <p className='text-xs text-subtle'>{t('范围 1000–15000 毫秒；高延迟节点可适当调大。')}</p>
+              </div>
+              {settingsError ? <p className='text-danger'>{settingsError}</p> : null}
+              {settingsMessage ? <p className='text-success'>{settingsMessage}</p> : null}
+              <div>
+                <Button size='sm' variant='outline' disabled={locked || settingsBusy}
+                  onClick={() => void saveTestSettings()}>{settingsBusy ? t('保存中…') : t('保存测速设置')}</Button>
+              </div>
+            </div>
           </div>
         </DialogBody>
         <DialogFooter>

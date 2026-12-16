@@ -8,7 +8,8 @@ import {
   creditExpirySummaryOf, creditExpiryText, expiringCreditsOf,
   type CreditExpirySummary, type ExpiringCredit,
 } from '../../../ui-shared/credit-expiry'
-import { usageHeadlineAmountOf, usageNumberOrNull, usageUnitLabel, usageWarningsOf } from '../../../ui-shared/usage-readings'
+import { usageHeadlineAmountOf, usageUnitLabel, usageWarningsOf } from '../../../ui-shared/usage-readings'
+import { createSharedPoolTotals, sharedPoolReadingOf, sharedPoolTitle } from '../custom/shared-pool-balance'
 
 type GroupRatioReading = {
   label: string
@@ -36,7 +37,7 @@ type GroupBalance = {
   partial: number
   scope: 'group' | 'filtered'
   additive: boolean
-  /** 共享额度账号数（同一上游账户下的多把 Key 共用余额，分组不累加） */
+  /** 共享额度账号数（同一上游账户下的多把 Key 共用余额；有池身份时按池去重后累加） */
   sharedPool: number
   ratio: GroupRatioSummary | null
   expiring: CreditExpirySummary
@@ -96,6 +97,7 @@ export function groupBalanceOf(members: AccountRecord[], scope: 'group' | 'filte
   }
   const expiring: ExpiringCredit[] = []
   let sum = 0
+  const sharedPools = createSharedPoolTotals()
   let mode: 'additive' | 'ratio' | null = null
   for (const account of members) {
     const entry = usageEntryOf(account)
@@ -110,28 +112,13 @@ export function groupBalanceOf(members: AccountRecord[], scope: 'group' | 'filte
     if (typeof entry !== 'object' || Array.isArray(entry)) { out.uncountable++; continue }
     if (entry.statisticsError || usageWarningsOf(entry).length > 0) out.partial++
     if (supportsCreditDetail(account)) expiring.push(...expiringCreditsOf(entry, now))
-    const shared = entry.sharedPool === true
+    const shared = sharedPoolReadingOf(entry)
     if (shared) out.sharedPool++
     if (entry.unlimited === true) { out.unlimited++; continue }
-    if (shared) {
-      // 共享池不能按行相加：只取 `groupPercent`（账户额度和 Key 额度中瓶颈那一条
-      // 的剩余比例）做“可用最低”概览，与后端 `accounts_list::balance::summary` 同口径。
-      const percent = usageNumberOrNull(entry.groupPercent)
-      if (percent === null) { out.uncountable++; continue }
-      if (mode === null) mode = 'ratio'
-      if (mode !== 'ratio') { out.uncountable++; continue }
-      out.counted++
-      const value = Math.max(0, Math.min(100, percent))
-      if (!out.ratio || value < out.ratio.percent) {
-        out.ratio = { percent: value, hasShortWindow: false, adjusted: false,
-          windows: [{ label: '', percent: value, unlimited: false }] }
-      }
-      continue
-    }
-    const headline = usageHeadlineAmountOf(entry)
+    const headline = shared ?? usageHeadlineAmountOf(entry)
     if (headline?.unlimited) { out.unlimited++; continue }
     const rawValue = headline ? headline.value : null
-    const ratio = groupRatioOf(usageWindows(entry, now), rawValue)
+    const ratio = groupRatioOf(shared ? [] : usageWindows(entry, now), rawValue)
     const unit = String(headline?.unit || entry.unit || t('积分')).trim()
     const entryMode: 'additive' | 'ratio' | null =
       rawValue === null && ratio === null ? null : unit === '%' || rawValue === null ? 'ratio' : 'additive'
@@ -140,17 +127,18 @@ export function groupBalanceOf(members: AccountRecord[], scope: 'group' | 'filte
     // 绝对值与百分比、不同单位的余额不能混加。
     if (mode !== entryMode) { out.uncountable++; continue }
     if (entryMode === 'additive' && out.unit && unit !== out.unit) { out.uncountable++; continue }
-    if (!out.unit) out.unit = unit
+    if (!out.unit && (!shared || shared.poolId)) out.unit = unit
     out.counted++
     if (entryMode === 'additive') {
-      if (rawValue !== null) sum += rawValue
+      if (shared?.poolId && rawValue !== null) sharedPools.add(shared.poolId, rawValue)
+      else if (rawValue !== null) sum += rawValue
     } else if (ratio && (!out.ratio || ratio.percent < out.ratio.percent)) {
       out.ratio = ratio
     }
   }
   out.additive = mode !== 'ratio'
   out.expiring = creditExpirySummaryOf(expiring, now)
-  if (out.additive && out.counted) out.sum = Number(sum.toFixed(2))
+  if (out.additive && out.counted) out.sum = Number(sharedPools.total(sum).toFixed(2))
   return out
 }
 
@@ -183,9 +171,9 @@ function groupBalanceTitle(balance: GroupBalance): string {
   ]
   parts.push(t('{n} 个已计入', { n: balance.counted }))
   if (balance.unlimited) parts.push(t('含 {n} 个不限额度账号，合计记为 ∞', { n: balance.unlimited }))
-  if (balance.sharedPool > 0) {
-    parts.push(t('含 {n} 个共享额度账号（同一上游账户下的 Key 共用余额），按最低剩余比例概览，不累加', { n: balance.sharedPool }))
-  } else if (!balance.additive && balance.ratio) {
+  const poolTitle = sharedPoolTitle(balance.sharedPool, balance.additive)
+  if (poolTitle) parts.push(poolTitle)
+  else if (!balance.additive && balance.ratio) {
     parts.push(balance.ratio.hasShortWindow
       ? t('按每日或短周期实际可用额度最低的账号展示，所有周期均来自同一账号')
       : t('按最低剩余比例选择账号，所有周期均来自同一账号'))

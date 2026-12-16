@@ -35,6 +35,12 @@
 | 订阅驱动转发、路由来源 | **薄接缝 v2 已落地** | `custom/route_seam/`：候选可声明 `nonDirect`，第二跳用宿主系统上游；sidecar 自带 front/chain 拒绝；设计见 `docs/route-seam-design.md` |
 | 主备选路、双跳、出口 pin、健康闸门 | **算法在 sidecar，决定权在宿主** | `route-sidecar` 做 rank 错开、主备去重、2/16 槽位与 15 分钟休眠；宿主校验并钉住地址，`nonDirect` 的第二跳固定为宿主系统上游 |
 
+## 官方源码差异清单
+
+在仓库根运行 `node extensions/upstream-diff.mjs v3.6.11`，参数为本地已有的官方版本，省略时使用本地 `upstream/main`。按路径列出从该版本到当前工作区的增删行数，包含已提交、已暂存和未暂存的差异。统计范围是 Server `src/`、网页 `ui-islands/src/`、`ui-shared/`、`ui-kit/` 与 `ui/` 的既有源码及测试；独立新增文件与 `ui/islands/`、`ui/i18n/` 构建产物另用 `git status --short` 检查。同步前后应分别选用对应的官方版本做比较。
+
+本地 Rust 模块与调用入口见 [server/custom](../desktop-tauri/src-tauri/server/custom/README.md)；自定义网页组件和纯函数在 `desktop-tauri/ui-islands/src/custom/`。
+
 ## 维持低合并成本的约定
 
 1. 新能力放独立目录或新模块，官方文件里最多留一个调用点。

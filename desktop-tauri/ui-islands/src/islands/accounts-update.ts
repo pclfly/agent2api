@@ -56,9 +56,9 @@ function normalizedGroups(groups: LimiterGroup[]): unknown[] {
 
 export function accountPatchConfirmed(account: AccountRecord, patch: Record<string, unknown>): boolean {
   return Object.entries(patch).every(([key, value]) => {
-    if (key === 'proxy') {
-      const config = account.proxy?.config || account.proxy
-      if (value === null) return !config || config.source === 'direct'
+    if (key === 'proxy' || key === 'frontProxy') {
+      const config = account[key]?.config || account[key]
+      if (value === null || (key === 'frontProxy' && objectOf(value)?.source === 'direct')) return !config || config.source === 'direct'
       const expected = objectOf(value)
       const actual = objectOf(config)
       return Boolean(expected && actual && Object.entries(expected).every(([field, item]) => sameValue(item, actual[field])))
@@ -104,7 +104,7 @@ export async function updateAccountConfirmed(id: string, patch: Record<string, u
   const previous = shared().wbApp?.getState?.()?.accounts?.accounts?.find(account => account.id === id)
   const data = await bridge.updateAccount(id, patch)
   const changed = data?.changes?.length
-  if (changed && ['proxy', 'baseUrl', 'balanceToken', 'apiKey', 'noAuth', 'balanceQuery', 'zcodePlan', 'userAgent'].some(key => {
+  if (changed && ['proxy', 'frontProxy', 'baseUrl', 'balanceToken', 'apiKey', 'noAuth', 'balanceQuery', 'zcodePlan', 'userAgent'].some(key => {
     if (!Object.prototype.hasOwnProperty.call(patch, key)) return false
     if (key === 'balanceQuery' && previous) {
       const query = objectOf(patch.balanceQuery)

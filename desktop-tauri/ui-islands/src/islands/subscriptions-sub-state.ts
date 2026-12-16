@@ -99,6 +99,8 @@ function normalizeKernelStatus(raw: any, items: SubscriptionItem[]): KernelStatu
     listenerCount: Number(raw.listenerCount || 0),
     controllerPort: null,
     testPort: null,
+    testUrl: typeof raw.testUrl === 'string' ? raw.testUrl : '',
+    testTimeoutMs: Number(raw.testTimeoutMs) || 0,
     halted: false,
     lastError: raw.error || null,
     download: {
@@ -256,6 +258,13 @@ export function restartKernel(): Promise<{ ok: boolean; error?: string }> {
 
 export function stopKernel(): Promise<{ ok: boolean; error?: string }> {
   return kernelAction('stop', '/api/kernel/stop')
+}
+
+export function saveKernelSettings(input: { testUrl: string; testTimeoutMs: number }): Promise<{ ok: boolean; error?: string }> {
+  return mutate('kernel-settings', () => api('/api/kernel/settings', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  }))
 }
 
 export function removeKernel(): Promise<{ ok: boolean; error?: string }> {

@@ -135,14 +135,15 @@ fn bridge_upgrades_both_histories_and_preserves_values_and_daily_bytes() -> rusq
 
 #[test]
 fn bridge_new_and_same_version_official_databases_get_writable_defaults() -> rusqlite::Result<()> {
-    for official in [false, true] {
-        let conn = if official {
+    for official in [None, Some(38), Some(SCHEMA_VERSION)] {
+        let conn = if let Some(start) = official {
             let c = collision_fixture(25, false, true, true)?;
             // Post-25 DDL comes from the official chain; never install credit_source in the fixture.
-            for v in 26..=38 {
+            for v in 26..=start {
                 apply_version(&c, v, &mut 0)?;
             }
-            c.pragma_update(None, "user_version", 38)?;
+            c.pragma_update(None, "user_version", start)?;
+            assert!(c.prepare("SELECT credit_source FROM requests LIMIT 0").is_err());
             c
         } else {
             Connection::open_in_memory()?

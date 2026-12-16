@@ -24,31 +24,15 @@ pub struct CreditReading {
     pub source: CreditSource,
 }
 
-// 候选版的别名及顺序不变：第一个正数，否则第一个显式零；缺失不当作零。
-const CREDIT_KEYS: &[&str] = &[
-    "credit", "credits", "credit_used", "creditUsed", "credits_used", "creditsUsed",
-    "credit_cost", "creditCost", "credit_consumed", "creditConsumed",
-    "points_consumed", "pointsConsumed", "points_used", "pointsUsed", "cost",
-];
-
-pub(in crate::server::core) fn credit_from_object(
-    object: &Map<String, Value>, usage_provider: Option<&str>,
-) -> Option<CreditReading> {
-    let mut zero = None;
-    for &key in CREDIT_KEYS {
-        let Some(reading) = credit_field(object, key, usage_provider) else { continue };
-        if reading.amount > 0.0 { return Some(reading); }
-        zero.get_or_insert(CreditReading { amount: 0.0, ..reading });
-    }
-    zero
-}
-
 pub(in crate::server::core) fn credit_field(
     object: &Map<String, Value>, key: &str, usage_provider: Option<&str>,
 ) -> Option<CreditReading> {
-    let amount = amount_field(object.get(key))?;
+    Some(attribute(object, key, super::amount_field(object.get(key))?, usage_provider))
+}
+
+pub(super) fn attribute(object: &Map<String, Value>, key: &str, amount: f64, usage_provider: Option<&str>) -> CreditReading {
     let source = if key == "cost" { cost_source(object, usage_provider) } else { native_source(object) };
-    Some(CreditReading { amount, source })
+    CreditReading { amount, source }
 }
 
 fn native_source(object: &Map<String, Value>) -> CreditSource {
@@ -73,18 +57,10 @@ fn cost_source(object: &Map<String, Value>, usage_provider: Option<&str>) -> Cre
     if explicit_usd || usage_provider == Some("cline") { CreditSource::Usd } else { CreditSource::Unknown }
 }
 
-fn amount_field(value: Option<&Value>) -> Option<f64> {
-    let raw = match value? {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    };
-    raw.filter(|number| number.is_finite() && *number >= 0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::credit_from_object;
     use serde_json::json;
 
     #[test]

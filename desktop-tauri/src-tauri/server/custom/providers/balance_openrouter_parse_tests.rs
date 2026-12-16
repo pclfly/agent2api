@@ -212,3 +212,19 @@ fn root_level_fields_are_supported() {
     let percent = doc["groupPercent"].as_f64().expect("group percent");
     assert!((percent - 66.666_666_666_666_66).abs() < 1e-9);
 }
+
+#[test]
+fn shared_pool_id_marks_distinct_upstream_pools() {
+    let credits = credits(10.0, 4.0);
+    let key = key(None, Some(4.0), None);
+    let first = parse_openrouter_with_pool(Some(&credits), Some(&key), vec![], None, Some("openrouter:pool-a"))
+        .expect("openrouter doc");
+    let second = parse_openrouter_with_pool(Some(&credits), Some(&key), vec![], None, Some("openrouter:pool-b"))
+        .expect("openrouter doc");
+    assert_eq!(first["sharedPoolId"].as_str(), Some("openrouter:pool-a"));
+    assert_eq!(second["sharedPoolId"].as_str(), Some("openrouter:pool-b"));
+    assert_ne!(first["sharedPoolId"], second["sharedPoolId"]);
+
+    let legacy = parse_openrouter(Some(&credits), Some(&key), vec![], None).expect("openrouter doc");
+    assert!(legacy.get("sharedPoolId").is_none());
+}

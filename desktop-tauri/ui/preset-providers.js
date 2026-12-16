@@ -116,9 +116,7 @@
       quirks: {
         headers: { 'HTTP-Referer': 'https://endpoint-proxy.local', 'X-Title': 'Endpoint Proxy' },
       },
-      // 余额查询方案（后端 BALANCE_SCHEME_OPENROUTER）：同时查账户额度
-      // （/credits，所有 Key 共用）和当前 Key 额度（/key，Key 自己的上限），
-      // 取两者较小值。用该账号的 API Key，不需要额外配置。
+      // /key 读 Key 额度；/credits 的账户额度可另配 Management Key。
       balance: { scheme: 'openrouter' },
     },
     {

@@ -110,19 +110,8 @@ export function customProviderOf(
   return list.find(item => item?.id === id) || null
 }
 
-/**
- * 这条账号能不能用出网「轮询」档（弹窗与批量弹窗共用的唯一判据）。
- *
- * 一次读两处：账号自己的 baseUrl 覆盖项 + 目录里那家提供商记录。
- * 缓存里还没有这一家（首屏还没拉到目录）时判定为 false —— 「档位晚一轮出现」
- * 比「点开一个保存必然 400 的档」轻。
- */
+/** 单个及批量设置中的存量账号均可选择轮询。 */
 export function supportsProxyRotate(account: AccountRecord | null | undefined): boolean {
-  // 只排除「没有账号」：那种情况连表单都不该打开（首屏列表未到、账号刚被删）。
-  // 任何存在的账号都可以轮询 —— 不按提供商、套餐或 IP 额度设限，与后端
-  // `proxy_rotate` 的通用语义一致（它只认 `{source:"rotate"}` 这个形状）。
-  // 早期曾只为 OpenCode Zen 免费档开放（那时上游按 IP 限流，轮换出口是解法），
-  // 但把使用建议当成准入规则会让其余账号永远看不到这个档。
   return Boolean(account)
 }
 

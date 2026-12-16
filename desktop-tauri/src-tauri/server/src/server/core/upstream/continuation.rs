@@ -348,15 +348,9 @@ fn verdict_of(
     }
 }
 
-// Bind the provider to each round, not the last provider seen by the request.
-// Native credits from different providers need not denote the same unit.
-type RoundUsage = (usage::UsageTokens, Option<String>);
-
-fn round_usage(telemetry: &usage::RequestTelemetry, value: Option<&Value>) -> RoundUsage {
-    let provider = telemetry.usage_provider();
-    let tokens = value.and_then(|v| usage::extract_usage_for_provider(v, provider.as_deref())).unwrap_or_default();
-    (tokens, provider)
-}
+#[path = "../../../../custom/upstream/usage/rounds.rs"]
+mod rounds;
+use rounds::{round_usage, RoundUsage};
 
 /// 多轮 usage 的合并（口径见模块头「代价」条）。
 ///
@@ -376,11 +370,8 @@ fn round_usage(telemetry: &usage::RequestTelemetry, value: Option<&Value>) -> Ro
 /// 与「第一个正数」的口径只有一份（`usage::extract_usage`），这里再造一份就等于
 /// 允许两边的字段认知分叉。
 fn sum_tokens(rounds: &[RoundUsage]) -> usage::UsageTokens {
-    use usage::{CreditReading, CreditSource};
     let mut acc = usage::UsageTokens::default();
-    let first_provider = rounds.first().and_then(|(_, p)| p.as_deref());
-    let mut source = rounds.first().and_then(|(r, _)| r.credit).map(|r| r.source).unwrap_or_default();
-    for (round, provider) in rounds {
+    for (round, _) in rounds {
         acc.prompt += round.prompt;
         acc.completion += round.completion;
         acc.total += round.total;
@@ -388,16 +379,8 @@ fn sum_tokens(rounds: &[RoundUsage]) -> usage::UsageTokens {
         acc.cache_creation += round.cache_creation;
         acc.cache_creation_1h += round.cache_creation_1h;
         acc.reasoning += round.reasoning;
-        // Keep the legacy sum. A partial or mixed sum has no verified request unit.
-        if round.credit.map(|r| r.source) != Some(source) || (source == CreditSource::Native
-            && (first_provider.is_none() || provider.as_deref() != first_provider)) {
-            source = CreditSource::Unknown;
-        }
-        if let Some(reading) = round.credit {
-            acc.credit.get_or_insert(CreditReading { amount: 0.0, source }).amount += reading.amount;
-        }
     }
-    if let Some(r) = &mut acc.credit { r.source = source; }
+    acc.credit = rounds::sum_credit(rounds);
     acc
 }
 
@@ -1402,32 +1385,5 @@ mod truncation_criteria {
 }
 
 #[cfg(test)]
-mod host_credit_round_tests {
-    use super::*;
-
-    #[test]
-    fn host_credit_round_sum_keeps_wire_numbers_but_labels_only_complete_compatible_units() {
-        let t = usage::RequestTelemetry::new();
-        for (left_provider, left, right_provider, right, expected, source) in [
-            ("a", json!({"credit":1}), "a", json!({"points_used":2}), Some(3.0), "reported"),
-            ("a", json!({"credit":1}), "b", json!({"credit":2}), Some(3.0), ""),
-            ("cline", json!({"cost":1}), "b", json!({"cost":2,"currency":"USD"}), Some(3.0), "cost"),
-            ("a", json!({"credit":1}), "cline", json!({"cost":2}), Some(3.0), ""),
-            ("a", json!({}), "a", json!({"credit":1}), Some(1.0), ""),
-            ("a", json!({"credit":1}), "a", json!({}), Some(1.0), ""),
-            ("a", json!({}), "a", json!({}), None, ""),
-        ] {
-            t.note_attempt(None, "", left_provider);
-            let first = round_usage(&t, Some(&left));
-            t.note_attempt(None, "", right_provider);
-            let merged = sum_tokens(&[first, round_usage(&t, Some(&right))]);
-            let wire = usage_json(&merged);
-            assert_eq!(wire.get("credit").and_then(Value::as_f64), expected);
-            assert!(wire.get("creditSource").is_none());
-            t.report_usage_with_credit(&wire, merged.credit);
-            let r = t.snapshot().credit;
-            assert_eq!(r.map(|r| r.amount), expected);
-            assert_eq!(r.map_or("", |r| r.source.as_str()), source);
-        }
-    }
-}
+#[path = "../../../../custom/upstream/usage/round_tests.rs"]
+mod host_credit_round_tests;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -122,6 +123,30 @@ test('health reports subscription counts', async () => {
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('listener probes use configured test URL and timeout', async () => {
+  const manager = new Manager({ dataDir: dir(), token: 't' });
+  const seen = [];
+  const proxy = http.createServer((request, response) => {
+    seen.push({ url: request.url, host: request.headers.host });
+    response.writeHead(204);
+    response.end();
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  try {
+    manager.kernel.settings = () => ({ testUrl: 'http://probe.example/generate_204', testTimeoutMs: 1200 });
+    manager.kernel.running = () => true;
+    manager.kernel.listenersFor = () => [{ name: 'node-1', port: proxy.address().port }];
+    const result = await manager.testListeners('sub-a');
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].ok, true);
+    assert.equal(result.results[0].status, 204);
+    assert.deepEqual(seen[0], { url: 'http://probe.example/generate_204', host: 'probe.example' });
+  } finally {
+    proxy.closeAllConnections?.();
+    await new Promise((resolve) => proxy.close(resolve));
   }
 });
 

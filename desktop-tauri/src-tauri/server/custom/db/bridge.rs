@@ -1,11 +1,5 @@
 //! 分支（fork）schema 桥接：把两条历史共用版本号造成的结构差异补齐。
 //!
-//! ── 为什么单独一个文件 ──────────────────────────────────────
-//! 这段逻辑是纯本地新增的（官方 `upstream/main` 里没有对应实现），原来内联在
-//! `db/schema.rs` 的 `V23_SCHEMA` 与 `migrate` 之间，共一百多行。官方每次改
-//! `schema.rs`（加版本、调控制流）都会和这一整段挨在一起，合并时反复冲突。
-//! 搬到这里后，官方文件里只剩一行 `#[path]` 挂载加一行 `use`，调用点文本不变。
-//!
 //! ── 它解决什么问题 ──────────────────────────────────────────
 //! 本地定制的 v24 给 `requests` 加了 `credit_source`，官方 v24 加的是
 //! `client_evidence`；本地 v25 又有 `client_evidence` 兼容处理，官方 v25 建的是
@@ -13,18 +7,6 @@
 //! `user_version`**：这里按实际表/列/索引识别处于哪种组合，只补可证明缺失的对象，
 //! 不扫描或改写历史值，也不把缺表的官方库认成本地空表。
 //!
-//! ── 挂载方式 ────────────────────────────────────────────────
-//! `db/schema.rs` 里：
-//!
-//! ```text
-//! #[path = "../../../custom/db/bridge.rs"]
-//! mod bridge;
-//! use bridge::{align_fork_schema, bridge_error, check_upgrade_start};
-//! ```
-//!
-//! 于是本模块是 `schema` 的后代，既能被 `migrate`/`apply_version` 调用，
-//! 自带的测试也能访问 `schema` 里私有的 `apply_version`。
-
 use rusqlite::Connection;
 
 const V25_TOOL_IMAGES: &str = include_str!("../../src/server/db/schema_tool_images.sql");
@@ -83,7 +65,7 @@ fn image_schema_present(conn: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// 必须在调用者事务中运行。24: 本地只有积分来源，官方只有客户端证据；25: 本地
-/// 有两列却没有官方图片表。官方 26..38 也可能没有自定义来源列。只补可证明缺失的
+/// 有两列却没有官方图片表。官方 26 及之后版本 也可能没有自定义来源列。只补可证明缺失的
 /// 对象；不扫描/修改历史值，不把缺表的官方库认作本地空表。
 pub(super) fn align_fork_schema(conn: &Connection, from: i64) -> rusqlite::Result<()> {
     // 两条谱系的 v23 均已具备这些表与列。只查元数据/编译查询，更不按明细重算日报。
@@ -153,6 +135,45 @@ pub(super) fn align_fork_schema(conn: &Connection, from: i64) -> rusqlite::Resul
         conn.execute_batch(V25_TOOL_IMAGES)?;
     }
     Ok(())
+}
+
+pub(super) fn align_current(conn: &Connection, current: i64) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    check_upgrade_start(&tx, current)?;
+    align_fork_schema(&tx, current)?;
+    tx.commit()
+}
+
+pub(super) fn before_step(conn: &Connection, current: i64, version: i64) -> rusqlite::Result<()> {
+    check_upgrade_start(conn, version - 1)?;
+    if version == current + 1 && current >= 25 {
+        align_fork_schema(conn, current)?;
+    }
+    if version == 35 {
+        let premature: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema \
+            WHERE name COLLATE NOCASE IN ('local_direct_refs','local_direct_files','idx_requests_origin_ts', \
+            'idx_local_direct_refs_agent_ts','idx_local_direct_refs_conv','idx_local_direct_files_agent'))", [], |r| r.get(0))?;
+        if premature {
+            return Err(bridge_error(
+                "v35 前已存在本机采集表/索引，不能判断日报来源",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn after_step(conn: &Connection, mut version: i64) -> rusqlite::Result<i64> {
+    if version == 35 {
+        // 刚加的 origin 默认为 gateway，采集表刚建且为空；v36 没有需要修的明细。
+        // 不让它合并更早同名的日报项，也不提交一个会被重试误判为运行过的 v35。
+        // 真正从 v35 启动会直接走官方 v36（含明细和日报），不经此分支。
+        version = 36;
+    }
+    if version == super::SCHEMA_VERSION {
+        // IF NOT EXISTS 可能掩盖同名旧对象：不可先提交最终版本、等下次开库才报错。
+        align_fork_schema(conn, version)?;
+    }
+    Ok(version)
 }
 
 /// 锁定事务读快照后再核对起点，避免将另一进程已推进的版本号写回旧值。

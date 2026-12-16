@@ -74,33 +74,18 @@ pub async fn test_proxy(state: &ServerState, body: &Bytes) -> Response {
             Err(reason) => return management_error(400, reason),
         }
     } else if payload.get("proxy").is_some() || payload.get("frontProxy").is_some() {
-        let config = match payload.get("proxy") {
-            Some(value) => match normalize_account_proxy(value) {
-                Ok(value) => value,
-                Err(error) => return proxy_error(error),
-            },
-            None => None,
+        let normalize = |key: &str| payload.get(key).map(normalize_account_proxy).transpose().map(Option::flatten);
+        let config = match normalize("proxy") {
+            Ok(value) => value,
+            Err(error) => return proxy_error(error),
         };
-        let front_config = match payload.get("frontProxy") {
-            Some(value) => match normalize_account_proxy(value) {
-                Ok(value) => value,
-                Err(error) => return proxy_error(error),
-            },
-            None => None,
+        let front_config = match normalize("frontProxy") {
+            Ok(value) => value,
+            Err(error) => return proxy_error(error),
         };
-        if let Some(cfg) = config.as_ref() {
-            if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(Some(cfg)).await {
-                return management_error(400, error);
-            }
-        }
-        // 上游 3.6.8：未配置 = 跟随系统代理，显式直连/代理 = 不走系统代理；
-        // 本地双跳存在第一跳时同样不走系统代理。代理本身由下面的
-        // resolve_account_route 统一解析（没有第一跳时等价于单层解析）。
         system_proxy = config.is_none() && front_config.is_none();
-        if let Some(cfg) = front_config.as_ref() {
-            if let Err(error) = crate::server::subscriptions_manager::ensure_listen_for_proxy_value(Some(cfg)).await {
-                return management_error(400, error);
-            }
+        if let Err(error) = crate::server::subscriptions_manager::ensure_route_listeners(config.as_ref(), front_config.as_ref()).await {
+            return management_error(400, error);
         }
         if let Some(resolution) = crate::server::core::proxies::resolve_account_route(
             config.as_ref(),
@@ -150,19 +135,8 @@ fn pool_references(state: &ServerState) -> std::collections::HashMap<String, Vec
             "providerLabel": if provider_label.is_empty() { Value::Null } else { Value::String(provider_label) },
             "enabled": account.get("enabled").cloned().unwrap_or(Value::Bool(true)),
         });
-        let mut seen = std::collections::HashSet::new();
-        for key in ["proxy", "frontProxy"] {
-            let Some(config) = account.get(key).and_then(|proxy| proxy.get("config")) else { continue };
-            let ids: Vec<String> = if crate::server::core::proxies::is_rotate_config(config) {
-                crate::server::core::proxy_rotate::candidate_ids(config)
-            } else {
-                proxy_pool::usage::pool_reference_id(config).map(|id| vec![id.to_string()]).unwrap_or_default()
-            };
-            for id in ids {
-                if seen.insert(id.clone()) {
-                    references.entry(id).or_default().push(entry.clone());
-                }
-            }
+        for id in crate::server::core::proxies::account_pool_ids(account) {
+            references.entry(id).or_default().push(entry.clone());
         }
     }
     references

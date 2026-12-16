@@ -212,6 +212,7 @@ function yamlFlow(text) {
   const fields = {};
   let part = '';
   let quote = '';
+  let depth = 0;
   for (const ch of text.slice(1, -1)) {
     if (quote) {
       part += ch;
@@ -219,7 +220,13 @@ function yamlFlow(text) {
     } else if (ch === '"' || ch === "'") {
       quote = ch;
       part += ch;
-    } else if (ch === ',') {
+    } else if (ch === '{' || ch === '[') {
+      depth += 1;
+      part += ch;
+    } else if (ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+      part += ch;
+    } else if (ch === ',' && depth === 0) {
       Object.assign(fields, yamlPair(part));
       part = '';
     } else {
@@ -241,18 +248,22 @@ function clashBlock(text) {
   if (start < 0) return null;
   const items = [];
   let current = null;
+  let itemIndent = null;
   for (const line of lines.slice(start)) {
     if (!line.trim() || line.trimStart().startsWith('#')) continue;
     const indent = line.length - line.trimStart().length;
     const stripped = line.trim();
     if (indent === 0 && !stripped.startsWith('-')) break;
     if (stripped.startsWith('-')) {
+      if (itemIndent === null) itemIndent = indent;
+      // 只把与首个代理项同缩进的 `-` 当成新节点；alpn 等嵌套列表项属于上一个节点。
+      if (indent !== itemIndent) continue;
       if (current) items.push(current);
       const rest = stripped.slice(1).trim();
       current = {};
       if (rest.startsWith('{') && rest.endsWith('}')) current = yamlFlow(rest);
       else if (rest.includes(':')) Object.assign(current, yamlPair(rest));
-    } else if (current && stripped.includes(':')) {
+    } else if (current && indent === itemIndent + 2 && stripped.includes(':')) {
       const index = stripped.indexOf(':');
       const key = stripped.slice(0, index).trim();
       const value = stripped.slice(index + 1);
@@ -338,6 +349,7 @@ function analyzeClash(text) {
   nodes.sort((a, b) => (a.scheme + '\0' + a.host + '\0' + String(a.port) + '\0' + a.id)
     .localeCompare(b.scheme + '\0' + b.host + '\0' + String(b.port) + '\0' + b.id));
   return {
+    _clashInput: true,
     nodes,
     counts: { parsed: nodes.length, skipped, duplicates: proxies.length - skipped - nodes.length },
     skippedLines: [],
@@ -448,11 +460,18 @@ function clashFromUri(scheme, parsed, node) {
   const sni = q('sni') || q('peer') || q('servername');
   const insecure = flag('insecure') || flag('allowinsecure') || flag('skip-cert-verify');
   const alpn = q('alpn') ? q('alpn').split(',').map((item) => item.trim()).filter(Boolean) : [];
+  const fp = q('fp') || q('fingerprint');
+  const packetEncoding = q('packetEncoding') || q('packet-encoding');
+  const truthy = (value) => value === true || value === 1 || ['true', '1', 'yes'].includes(String(value ?? '').toLowerCase());
   const proxy = { name: node.name, type: scheme, server: node.host, port: node.port };
 
   if (scheme === 'http' || scheme === 'https') {
     proxy.type = 'http';
-    if (scheme === 'https') proxy.tls = true;
+    if (scheme === 'https') {
+      proxy.tls = true;
+      if (sni) proxy.sni = sni;
+      if (insecure) proxy['skip-cert-verify'] = true;
+    }
     if (parsed.username) proxy.username = parsed.username;
     if (parsed.password) proxy.password = parsed.password;
     return proxy;
@@ -485,12 +504,20 @@ function clashFromUri(scheme, parsed, node) {
       proxy.network = 'grpc';
       proxy['grpc-opts'] = { 'grpc-service-name': String(data.path || '') };
     }
-    if (String(data.tls || '').toLowerCase() === 'tls') {
+    const vmessTls = String(data.tls || '').toLowerCase() === 'tls' || truthy(data.tls);
+    if (vmessTls) {
       proxy.tls = true;
-      if (data.sni) proxy.servername = String(data.sni);
+      const vmessSni = data.sni || data.peer || q('sni');
+      if (vmessSni) proxy.servername = String(vmessSni);
+      if (truthy(data.allowInsecure) || truthy(data.allowinsecure) || truthy(data.insecure)
+        || truthy(data['skip-cert-verify']) || insecure) {
+        proxy['skip-cert-verify'] = true;
+      }
     }
     if (data.alpn) {
       proxy.alpn = String(data.alpn).split(',').map((item) => item.trim()).filter(Boolean);
+    } else if (alpn.length) {
+      proxy.alpn = alpn;
     }
     return proxy;
   }
@@ -499,6 +526,7 @@ function clashFromUri(scheme, parsed, node) {
     proxy.udp = true;
     if (sni) proxy.sni = sni;
     if (insecure) proxy['skip-cert-verify'] = true;
+    if (fp) proxy['client-fingerprint'] = fp;
     if (alpn.length) proxy.alpn = alpn;
     networkOptions(q, proxy);
     return proxy;
@@ -516,13 +544,18 @@ function clashFromUri(scheme, parsed, node) {
         const shortId = q('sid');
         if (shortId) proxy['reality-opts']['short-id'] = shortId;
       }
-      const fingerprint = q('fp');
-      if (fingerprint) proxy['client-fingerprint'] = fingerprint;
+      if (fp) proxy['client-fingerprint'] = fp;
+      if (insecure) proxy['skip-cert-verify'] = true;
+      if (alpn.length) proxy.alpn = alpn;
     } else if (security === 'tls') {
       proxy.tls = true;
       if (sni) proxy.servername = sni;
       if (insecure) proxy['skip-cert-verify'] = true;
+      if (fp) proxy['client-fingerprint'] = fp;
+      if (alpn.length) proxy.alpn = alpn;
     }
+    if (q('encryption')) proxy.encryption = q('encryption');
+    if (packetEncoding) proxy['packet-encoding'] = packetEncoding;
     const flow = q('flow');
     if (flow) proxy.flow = flow;
     networkOptions(q, proxy);
@@ -533,6 +566,7 @@ function clashFromUri(scheme, parsed, node) {
     proxy.udp = true;
     if (sni) proxy.sni = sni;
     if (insecure) proxy['skip-cert-verify'] = true;
+    if (fp) proxy['client-fingerprint'] = fp;
     if (alpn.length) proxy.alpn = alpn;
     return proxy;
   }
@@ -616,10 +650,15 @@ export function emit(result, directory, rawLines, storeRaw, sidecarPath = null, 
   const payload = JSON.stringify(publicResult(result), null, 2) + '\n';
   if (storeRaw) writeAtomic(directory, 'nodes.secret.txt', rawLines.join('\n') + '\n', 0o600);
   writeAtomic(directory, 'nodes.json', Buffer.from(payload, 'utf8'));
-  // 内核只吃 Clash 的 `proxies:`：URI 订阅必须落一份转换后的配置，
-  // 否则这批节点只能看到、没法起监听端口（见 kernel.mjs 的 `_blockFor`）。
-  const yaml = clashYaml(result);
-  if (yaml) writeAtomic(directory, 'clash.yaml', Buffer.from(yaml, 'utf8'), 0o600);
+  // Clash 订阅的原始 proxies 块直接交给内核（宿主原样读取），不做有损重写；
+  // URI 节点列表才需要转换成内核可读的 clash.yaml。顺带清掉旧的转换文件，
+  // 避免订阅从 URI 换成 Clash 后残留过期配置。
+  if (result._clashInput) {
+    rmSync(join(directory, 'clash.yaml'), { force: true });
+  } else {
+    const yaml = clashYaml(result);
+    if (yaml) writeAtomic(directory, 'clash.yaml', Buffer.from(yaml, 'utf8'), 0o600);
+  }
   if (sidecarPath) {
     const body = JSON.stringify(sidecarNodes(result, group), null, 2) + '\n';
     const parent = dirname(resolve(sidecarPath));

@@ -123,20 +123,7 @@ impl AccountStore {
             allowed.insert("proxy".to_string(), normalized);
         }
         if let Some(value) = patch_object.get("frontProxy") {
-            let normalized = crate::server::core::proxies::normalize_account_proxy(value)
-                .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
-                .unwrap_or(Value::Null);
-            let normalized = if normalized.get("source").and_then(Value::as_str) == Some("direct") {
-                Value::Null
-            } else {
-                normalized
-            };
-            if crate::server::core::proxies::is_rotate_config(&normalized) {
-                return Err(AccountStoreError::bad_request(
-                    "链式代理的第一跳请选择固定代理，不能使用轮询",
-                ));
-            }
-            allowed.insert("frontProxy".to_string(), normalized);
+            allowed.insert("frontProxy".to_string(), StoredAccount::normalize_front_proxy(value)?);
         }
         if let Some(value) = patch_object.get("maxConcurrent") {
             // 校验先做**一次**（与单账号同一份，见 `normalize_max_concurrent`）：

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -100,6 +100,72 @@ test('URI subscriptions convert into a Clash proxies file for the kernel', () =>
   for (const secret of ['hy2-pass', 'at-pass', 'tj-pass', 'uuid-1']) {
     assert.ok(!publicText.includes(secret), `${secret} 不应出现在公开清单`);
   }
+});
+
+test('nested Clash proxies stay parseable and do not regenerate clash.yaml', () => {
+  const nested = `proxies:
+  - name: "WS 节点"
+    type: vless
+    server: ws.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    network: ws
+    alpn:
+      - h2
+      - http/1.1
+    ws-opts:
+      path: /custom
+      headers:
+        Host: cdn.example.com
+  - name: "Reality 节点"
+    type: vless
+    server: r.example.com
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    tls: true
+    reality-opts:
+      public-key: pubkey
+      short-id: abcd
+`;
+  const [result] = analyze(Buffer.from(nested));
+  assert.deepEqual(result.counts, { parsed: 2, skipped: 0, duplicates: 0 });
+  assert.deepEqual(result.nodes.map((node) => node.name).sort(), ['Reality 节点', 'WS 节点']);
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'sub-nested-'));
+  try {
+    writeFileSync(path.join(dir, 'clash.yaml'), 'proxies:\n  - name: stale\n');
+    emit(result, dir, [], false);
+    assert.equal(existsSync(path.join(dir, 'clash.yaml')), false);
+    assert.equal(JSON.parse(readFileSync(path.join(dir, 'nodes.json'), 'utf8')).counts.parsed, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('URI conversion preserves common TLS and transport fields', () => {
+  const vmess = Buffer.from(JSON.stringify({
+    v: '2', ps: 'vm', add: 'vm.example.com', port: '443', id: 'uuid-vm', aid: '0', scy: 'auto',
+    net: 'ws', type: 'none', host: 'cdn.example.com', path: '/ws', tls: 'tls',
+    sni: 'vm.example.com', alpn: 'h2,http/1.1', allowInsecure: true,
+  })).toString('base64');
+  const list = [
+    `vmess://${vmess}`,
+    'vless://uuid-vl@vl.example.com:443?security=tls&sni=vl.example.com&fp=chrome&alpn=h2&insecure=1&packetEncoding=xudp&type=ws&path=%2Fws&host=cdn.example.com#vl',
+    'trojan://pw@tj.example.com:443?sni=tj.example.com&fp=firefox&type=grpc&serviceName=svc#tj',
+    'https://u:p@hp.example.com:8443?sni=hp.example.com&insecure=1#hp',
+  ].join('\n');
+  const [result] = analyze(Buffer.from(list));
+  assert.equal(result.counts.parsed, 4);
+  const yaml = clashYaml(result);
+  assert.match(yaml, /skip-cert-verify: true/);
+  assert.match(yaml, /servername: "vm\.example\.com"/);
+  assert.match(yaml, /client-fingerprint: "chrome"/);
+  assert.match(yaml, /client-fingerprint: "firefox"/);
+  assert.match(yaml, /packet-encoding: "xudp"/);
+  assert.match(yaml, /alpn: \["h2", "http\/1\.1"\]/);
+  assert.match(yaml, /grpc-opts:/);
+  assert.match(yaml, /sni: "hp\.example\.com"/);
+  assert.match(yaml, /tls: true/);
 });
 
 test('emit writes clash.yaml next to the inventory', () => {

@@ -100,7 +100,7 @@ fn money_text(value: f64) -> String {
     }
 }
 
-/// OpenRouter：账户额度与 Key 额度取**较小值**（配了 Management Key 时）。
+/// OpenRouter：账户额度与 Key 额度同时可读时取**较小值**。
 ///
 /// ── 为什么是 min 而不是相加或只取一层 ──────────────────────
 /// 两层额度是 AND：账户余额是所有 Key 共享的总池，Key 限额是这把 Key 自己的
@@ -109,22 +109,27 @@ fn money_text(value: f64) -> String {
 /// `limit_remaining` 为 null 表示没设限额（视为 +∞），此时只受账户余额约束。
 ///
 /// ── Management Key 是可选凭证 ───────────────────────────────
-/// `/credits` 要求 OpenRouter 的 **Management Key**，普通转发 Key 读不了；
-/// `/key` 用普通 Key 就能读。没配 Management Key 时 `credits` 为 None，只读
-/// Key 限额（`account_note` 给一行中性说明），不把它当成查询失败。
+/// 未配 Management Key 时用账号 Key 尝试 `/credits`；若无权限，则只展示
+/// `/key` 读数和 `account_note`。
 ///
 /// ── 明细与分组口径 ─────────────────────────────────────────
-/// 读到账户额度时 `wallets` 给账户余额与 Key 剩余两行（Key 无限额时给「不限」），
-/// 让用户看得出瓶颈在哪；`sharedPool` + `groupPercent` 供分组汇总使用 ——
-/// 账户余额是共享池，同一账户下多把 Key 的余额**不能按行相加**，分组只能按
-/// 最低剩余比例概览（见 `accounts_list::balance::summary` 与前端
-/// `groupBalanceOf`）。没配 Management Key 时只有 Key 限额，`sharedPool`
-/// 不置位，分组仍可按 Key 相加。
+/// 读到账户额度时置 `sharedPool`；分组按 `sharedPoolId` 每池取最大值再相加。
+/// 旧记录缺少池标识时按 `groupPercent` 取最低剩余比例；只有 Key 额度时按行相加。
 pub(super) fn parse_openrouter(
+    credits: Option<&Value>,
+    key_info: Option<&Value>,
+    warnings: Vec<String>,
+    account_note: Option<String>,
+) -> Option<Value> {
+    parse_openrouter_with_pool(credits, key_info, warnings, account_note, None)
+}
+
+pub(super) fn parse_openrouter_with_pool(
     credits: Option<&Value>,
     key_info: Option<&Value>,
     mut warnings: Vec<String>,
     account_note: Option<String>,
+    shared_pool_id: Option<&str>,
 ) -> Option<Value> {
     let account = credits.and_then(parse_openrouter_account);
     if credits.is_some() && account.is_none() {
@@ -156,7 +161,7 @@ pub(super) fn parse_openrouter(
             (None, None) => (None, None),
         }
     } else {
-        // 没配 Management Key：只有 Key 限额，不是共享池；分组可以按行相加。
+        // 未读到账户额度：只有 Key 限额，分组按行相加。
         (key_remaining, key_percent)
     };
 
@@ -239,6 +244,9 @@ pub(super) fn parse_openrouter(
     if let Some(object) = doc.as_object_mut() {
         if shared_pool {
             object.insert("sharedPool".to_string(), json!(true));
+            if let Some(id) = shared_pool_id.map(str::trim).filter(|id| !id.is_empty()) {
+                object.insert("sharedPoolId".to_string(), json!(id));
+            }
         }
         if let Some(percent) = group_percent {
             object.insert("groupPercent".to_string(), json!(percent));

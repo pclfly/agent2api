@@ -103,6 +103,9 @@ impl Mock {
                 }
             },
         );
+        let app = app.route("/v1/usage", axum::routing::get(|| async {
+            axum::Json(json!({"remaining": 3.0, "unit": "USD"}))
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {

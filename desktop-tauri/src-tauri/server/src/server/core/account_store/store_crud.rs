@@ -991,50 +991,7 @@ impl AccountStore {
             }
         }
 
-        if let Some(value) = patch.get("frontProxy") {
-            let next = crate::server::core::proxies::normalize_account_proxy(value)
-                .map_err(|error| AccountStoreError::new(error.message, error.status_code))?
-                .unwrap_or(Value::Null);
-            let next = if next.get("source").and_then(Value::as_str) == Some("direct") {
-                Value::Null
-            } else {
-                next
-            };
-            if crate::server::core::proxies::is_rotate_config(&next) {
-                return Err(AccountStoreError::bad_request(
-                    "链式代理的第一跳请选择固定代理，不能使用轮询",
-                ));
-            }
-            let before = value_or_nullish(record.get("frontProxy"), Value::Null);
-            if next != before {
-                record.set_front_proxy(next.clone());
-                let label = if next.is_null() {
-                    "第一跳代理 → 关闭".to_string()
-                } else {
-                    let described = describe_account_proxy(Some(&next));
-                    let label = described
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or("已设置");
-                    format!("第一跳代理 → {label}")
-                };
-                changes.push(label);
-            }
-        }
-
-        if patch.contains_key("proxy") || patch.contains_key("frontProxy") {
-            let front = record.front_proxy();
-            let back = record.proxy();
-            let has_front = !front.is_null()
-                && front.get("source").and_then(Value::as_str) != Some("direct");
-            let has_back = !back.is_null()
-                && back.get("source").and_then(Value::as_str) != Some("direct");
-            if has_front && !has_back {
-                return Err(AccountStoreError::bad_request(
-                    "启用第二跳时必须同时配置第一跳和第二跳代理",
-                ));
-            }
-        }
+        record.apply_front_proxy(patch, &mut changes)?;
 
         if let Some(value) = patch.get("maxConcurrent") {
             // 单账号并发上限：0 = 不限，封顶 999（校验与批量入口同一份，见

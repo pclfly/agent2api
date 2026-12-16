@@ -81,7 +81,7 @@ export async function runPoolTests(items: PoolNode[], run: AbortController, reco
       const item = items[next++]
       onStart(poolKey(item))
       let status: number, body: any
-      try { ({ status, body } = await poolRequest(conn, '/api/pool/test', { subId: item.subId, name: item.name }, signal, 10_000)) }
+      try { ({ status, body } = await poolRequest(conn, '/api/pool/test', { subId: item.subId, name: item.name }, signal, 20_000)) }
       catch (error) {
         signal.throwIfAborted()
         // 单项超时不拖累其他节点；管理服务断连、授权或响应格式异常则明确中断。

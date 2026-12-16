@@ -9,6 +9,8 @@
 
 use serde_json::Value;
 
+use sha2::{Digest, Sha256};
+
 use crate::server::core::account_store::custom_accounts::{CustomBalanceQuery, CustomCredential};
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
@@ -21,17 +23,31 @@ use super::{
 #[path = "balance_openrouter_parse.rs"]
 mod parse;
 
-use parse::parse_openrouter;
+use parse::{parse_openrouter, parse_openrouter_with_pool};
+
+/// 共享池身份：只存哈希，不把 Management Key 原值带进 usage 记录。
+///
+/// 同一把 Management Key 指向同一个 OpenRouter 上游账户（多把 Key 共用账户余额），
+/// 必须归为同一共享池去重；不同 Management Key / 不同账号归为不同池，分组按
+/// 各自余额累加。没配 Management Key 而兼容端点仍返回 `/credits` 时，用账号 id
+/// 作为独立池标识（无法跨账号证明同源）。
+fn shared_pool_id(management_key: &str, account_id: &str) -> String {
+    let material = if management_key.is_empty() {
+        format!("account\0{account_id}")
+    } else {
+        format!("management\0{management_key}")
+    };
+    let digest = format!("{:x}", Sha256::digest(material.as_bytes()));
+    format!("openrouter:{}", &digest[..16])
+}
 
 /// OpenRouter：当前 Key 额度（`/key`）+ 可选的账户额度（`/credits`）。
 ///
 /// `/key` 用账号自己的 API Key 就能读，返回这把 Key 的限额（`limit` /
-/// `limit_remaining`）；`/credits` 是账户级共享池，OpenRouter 要求
-/// **Management Key**，普通转发 Key 读不了。因此 Management Key 是可选凭证：
-/// 配了才查账户余额，并与 Key 额度取较小值；没配时只读 Key 额度，不会把
-/// 「没配管理密钥」当成查询失败。
+/// `limit_remaining`）；`/credits` 是账户级共享池。未配 Management Key 时
+/// 用账号 Key 并行尝试 `/credits`，若无权限则只展示 `/key` 和中性说明。
 ///
-/// 两个接口并行查（配了 Management Key 时）：一个失败时保留另一个读数，
+/// 配了 Management Key 时两个接口并行查：一个失败时保留另一个读数，
 /// 把失败原因放进 `warnings`；两个都失败才返回错误（401/403 优先返回 Key
 /// 接口那条 —— 它对用户最可操作）。
 pub(super) async fn query(
@@ -48,6 +64,7 @@ pub(super) async fn query(
     let key_headers = bearer(&key);
     let key_what = format!("{label} Key 额度");
     let management_key = query.access_token.trim();
+    let pool_id = shared_pool_id(management_key, &credential.account_id);
     if management_key.is_empty() {
         // 没配 Management Key：仍先用账号自己的 Key 试一次 `/credits` ——
         // OpenRouter 官方要求管理密钥，但兼容 OpenRouter 的自建/中转端点往往
@@ -62,7 +79,7 @@ pub(super) async fn query(
         );
         let key_info = key_info?;
         return match credits_try {
-            Ok(credits) => parse_openrouter(Some(&credits), Some(&key_info), Vec::new(), None)
+            Ok(credits) => parse_openrouter_with_pool(Some(&credits), Some(&key_info), Vec::new(), None, Some(&pool_id))
                 .ok_or_else(|| invalid_response(label)),
             Err(error) if matches!(error.status_code, 401 | 403) => {
                 let account_note = Some("账户余额需 Management Key".to_string());
@@ -105,7 +122,7 @@ pub(super) async fn query(
         (Ok(_), Err(error)) => warnings.push(format!("Key 额度读取失败：{}", error.message)),
         (Ok(_), Ok(_)) => {}
     }
-    parse_openrouter(credits.as_ref().ok(), key_info.as_ref().ok(), warnings, None)
+    parse_openrouter_with_pool(credits.as_ref().ok(), key_info.as_ref().ok(), warnings, None, Some(&pool_id))
         .ok_or_else(|| invalid_response(label))
 }
 
@@ -154,6 +171,18 @@ pub(super) fn append_openrouter_path(parts: &mut Vec<String>, endpoint: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_pool_id_groups_by_management_key_and_account() {
+        let same_management = shared_pool_id("mgmt-key-1", "account-a");
+        assert_eq!(same_management, shared_pool_id("mgmt-key-1", "account-b"));
+        assert_ne!(same_management, shared_pool_id("mgmt-key-2", "account-a"));
+        assert!(!same_management.contains("mgmt-key-1"));
+
+        let account_only = shared_pool_id("", "account-a");
+        assert_ne!(account_only, shared_pool_id("", "account-b"));
+        assert_ne!(account_only, same_management);
+    }
 
     #[test]
     fn build_url_maps_openrouter_balance_endpoints() {

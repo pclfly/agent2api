@@ -995,12 +995,7 @@ fn credential_of_record(record: &StoredAccount) -> CustomCredential {
     // 它不动游标（见 `core::proxies` 的两个解析入口）。
     let raw_proxy = record.proxy();
     let proxy_direct = crate::server::core::proxies::is_direct_config(Some(&raw_proxy));
-    // 本地双跳与轮询游标都走 resolve_account_route（无第一跳时等价于单层轮询）。
-    let (proxy, proxy_error) = match crate::server::core::proxies::resolve_account_route(
-        Some(&raw_proxy),
-        Some(&record.front_proxy()),
-        Some(record.id()),
-    ) {
+    let (proxy, proxy_error) = match record.forwarding_route(&raw_proxy) {
         Some(crate::server::core::proxies::ProxyResolution::Resolved(proxy))
             if !proxy.host.trim().is_empty() && proxy.port.is_some_and(|port| port > 0) => (Some(proxy), None),
         Some(crate::server::core::proxies::ProxyResolution::Failed(err)) => (None, Some(err)),

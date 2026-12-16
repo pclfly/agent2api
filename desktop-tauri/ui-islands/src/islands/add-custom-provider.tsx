@@ -686,7 +686,7 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
   const preset = context.presetKey
     ? shared().wbPresetProviders?.presetOf?.(context.presetKey)
     : null
-  const createScheme = presetSchemeOf(context.presetKey)
+  const createScheme = presetSchemeOf(context.presetKey) || (context.presetKey ? '' : 'auto')
   const effectiveScheme = target ? (target.balanceScheme || '') : createScheme
   const uaEditable = customUserAgentEditable(target || preset)
   const settingsResult = context.readSettings({

@@ -2,10 +2,11 @@
 // 触发 extensions/subscriptions/sync.mjs，并把可用的 http/socks 节点导出给
 // route-sidecar（nodesFile）。不修改官方 Server，也不碰官方设置页。
 import http from 'node:http';
+import tls from 'node:tls';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { Kernel } from '../kernel.mjs';
+import { Kernel, normalizeTestTimeout, normalizeTestUrl } from '../kernel.mjs';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -535,18 +536,76 @@ export class Manager {
   }
 
   _probeProxy(port) {
-    return new Promise((resolve) => {
-      const started = Date.now();
-      const request = http.request({
-        host: '127.0.0.1', port, method: 'GET',
-        path: 'http://www.gstatic.com/generate_204',
-        headers: { host: 'www.gstatic.com' }, timeout: 5000,
-      }, (response) => {
-        response.resume();
-        resolve({ ok: response.statusCode >= 200 && response.statusCode < 400, ms: Date.now() - started, status: response.statusCode });
+    const settings = typeof this.kernel?.settings === 'function' ? this.kernel.settings() : {};
+    const target = new URL(normalizeTestUrl(settings.testUrl));
+    const timeoutMs = normalizeTestTimeout(settings.testTimeoutMs);
+    const started = Date.now();
+    if (target.protocol === 'http:') {
+      return new Promise((resolve) => {
+        const request = http.request({
+          host: '127.0.0.1', port, method: 'GET',
+          path: `${target.protocol}//${target.host}${target.pathname}${target.search}`,
+          headers: { host: target.host }, timeout: timeoutMs,
+        }, (response) => {
+          response.resume();
+          resolve({ ok: response.statusCode >= 200 && response.statusCode < 400, ms: Date.now() - started, status: response.statusCode });
+        });
+        request.on('timeout', () => { request.destroy(); resolve({ ok: false, ms: Date.now() - started, error: 'timeout' }); });
+        request.on('error', (error) => resolve({ ok: false, ms: Date.now() - started, error: error.message }));
+        request.end();
       });
-      request.on('timeout', () => { request.destroy(); resolve({ ok: false, ms: Date.now() - started, error: 'timeout' }); });
-      request.on('error', (error) => resolve({ ok: false, ms: Date.now() - started, error: error.message }));
+    }
+    return new Promise((resolve) => {
+      let finished = false;
+      let timer = null;
+      let request = null;
+      let socket = null;
+      const finish = (value) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        try { request?.destroy(); } catch { /* ignore */ }
+        try { socket?.destroy(); } catch { /* ignore */ }
+        resolve(value);
+      };
+      const fail = (error, status) => finish({
+        ok: false, ms: Date.now() - started, ...(status === undefined ? {} : { status }), error,
+      });
+      timer = setTimeout(() => fail('timeout'), timeoutMs);
+      const hostForHeader = target.port ? target.host : target.hostname;
+      const authority = `${target.hostname.includes(':') ? `[${target.hostname}]` : target.hostname}:${target.port || 443}`;
+      request = http.request({ host: '127.0.0.1', port, method: 'CONNECT', path: authority, headers: { host: authority }, timeout: timeoutMs });
+      request.on('timeout', () => fail('timeout'));
+      request.on('error', (error) => fail(error.message));
+      request.on('connect', (response, tunnel) => {
+        if (response.statusCode !== 200) {
+          response.resume?.();
+          fail(`CONNECT ${response.statusCode}`, response.statusCode);
+          return;
+        }
+        const options = { socket: tunnel, ALPNProtocols: ['http/1.1'] };
+        if (!/^[\d.]+$/.test(target.hostname) && !target.hostname.includes(':')) options.servername = target.hostname;
+        const secured = tls.connect(options);
+        socket = secured;
+        secured.once('secureConnect', () => {
+          secured.write(`GET ${target.pathname || '/'}${target.search} HTTP/1.1\r\nHost: ${hostForHeader}\r\nUser-Agent: agent2api-probe\r\nConnection: close\r\n\r\n`);
+        });
+        let buffer = '';
+        secured.on('data', (chunk) => {
+          buffer += chunk.toString('latin1');
+          const lineEnd = buffer.indexOf('\r\n');
+          if (lineEnd >= 0) {
+            const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(buffer.slice(0, lineEnd));
+            if (!match) { fail('invalid_response'); return; }
+            const status = Number(match[1]);
+            finish({ ok: status >= 200 && status < 400, ms: Date.now() - started, status });
+          } else if (buffer.length > 4096) {
+            fail('invalid_response');
+          }
+        });
+        secured.on('error', (error) => fail(error.message));
+        secured.on('close', () => { if (!finished) fail('connection_closed'); });
+      });
       request.end();
     });
   }
