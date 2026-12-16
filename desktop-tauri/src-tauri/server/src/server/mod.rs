@@ -142,12 +142,14 @@ pub mod config;
 pub mod config_migration;
 mod compression;
 pub mod core;
+pub mod crash_report;
 pub mod db;
 pub mod errors;
 pub mod http;
 pub mod logging;
 pub mod logs_store;
 mod listener;
+mod tls;
 mod shutdown;
 pub use core::runtime_capacity::{active_work_counts, ActiveWorkCounts};
 pub use shutdown::ServerHandle;
@@ -160,6 +162,7 @@ pub(crate) mod route_seam;
 #[path = "../../custom/subscriptions_manager/mod.rs"]
 pub(crate) mod subscriptions_manager;
 mod static_files;
+pub mod trusted_proxies;
 pub use static_files::EmbeddedUiAssets;
 
 #[cfg(test)]
@@ -280,6 +283,15 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// 当前进程直接提供的协议。桌面壳始终使用 HTTP，外部反代不影响本机配置。
+    pub fn local_scheme(&self) -> &'static str {
+        if !self.local_panel && std::env::var_os("AGENT2API_TLS_CERT").is_some_and(|path| !path.is_empty()) {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// 构造服务状态，并完成启动期的准备工作。
     ///
     /// 顺序很重要（对照 server.mjs 336-353 行）：
@@ -483,6 +495,8 @@ impl ServerState {
         // 但写入静默丢弃、读取返回空（日志丢一条不影响任何业务，降级值见
         // `LogStore` 各方法的说明）。
         logging::init_store(db.clone(), verbose);
+        // 初始化可信反代白名单（配置有值或包含无效条目时在启动阶段记日志）。
+        let _ = trusted_proxies::current();
         // 调试模式的原始报文存储：无论开关是否打开都初始化 —— 开关是**逐请求**
         // 判定的（改完设置下一个请求就生效），存储没就绪会让开启后的第一批
         // 请求无处可落。

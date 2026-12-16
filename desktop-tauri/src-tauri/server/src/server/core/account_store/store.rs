@@ -782,6 +782,10 @@ impl AccountStore {
         }
         Ok(Some(next))
     }
+
+    pub(crate) fn cleanup_deleted_accounts(&self, ids: &[String]) {
+        crate::server::core::plugin_host::wasm::tasks::prune_accounts(ids);
+    }
 }
 
 /// 桌面端实时账号的凭证（读取那一刻的值）；不是桌面端账号或读不到时 None。
